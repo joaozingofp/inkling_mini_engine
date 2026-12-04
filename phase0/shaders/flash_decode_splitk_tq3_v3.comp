@@ -1,0 +1,299 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Gate 0.4A v3: S=64 Pair-Packed 3-bit Lloyd-Max Split-KV Decode (0 LDS, 0 Scratch)
+// Exact same 3,072 B/page (3.000 bits/elem, 1.591 GiB @ 264k) as v1/v2.
+// v3 upgrades over v2 (154.91 GB/s):
+//   1. Uniform SMEM Q loads (s_load_b128) -> eliminates 192 VALU v_readlane_b32 instructions!
+//   2. Packed f16vec2 v_pk_fma_f16 for K-dot & 32-tok V-partial sums -> cuts 774 FP32 FMAs in half!
+//   3. Batched 4-pair ds_bpermute_b32 decode -> collapses 128 lgkmcnt(0) stalls to 32!
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint  seq_len;
+    uint  q_pos;
+    uint  num_splits;
+    float inv_sqrt_d;     // 1.0 / sqrt(128.0)
+    float alibi_slope;
+} pc;
+
+// Pre-scaled Q rotated by 128-pt FWHT: [24 Q heads, 16 uvec4 = 64 f16vec2 pairs = 128 FP16]
+// (inv_sqrt_d folded into Q once during Fused_RoPE_KVStore_TQ, or scaled in FP32 after K-dot!)
+layout(set = 0, binding = 0, std430) readonly buffer QBuf {
+    uvec4 q_rot4[];       // 16 uvec4 per Q head -> wave-uniform s_load_b128!
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer KCodeBuf { uvec4 k_planes[]; };
+layout(set = 0, binding = 2, std430) readonly buffer VCodeBuf { uvec4 v_planes[]; };
+layout(set = 0, binding = 3, std430) readonly buffer KNormBuf { float16_t k_norms[]; };
+layout(set = 0, binding = 4, std430) readonly buffer VNormBuf { float16_t v_norms[]; };
+
+layout(set = 0, binding = 5, std430) writeonly buffer OPartBuf  { vec4 o_part[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer MLPartBuf { vec2 ml_part[]; };
+
+const float C_TABLE[4] = float[4](0.2451, 0.7560, 1.3440, 2.1519);
+
+f16vec2 u32_to_f16x2(uint u) {
+    return f16vec2(unpackHalf2x16(u));
+}
+
+void main() {
+    uint split_id = gl_WorkGroupID.x;
+    uint kv_head  = gl_WorkGroupID.y;
+    uint lane     = gl_LocalInvocationID.x;
+    uint qh0      = kv_head * 3u;
+
+    // 1-VGPR Wave32 register LUT: lane 0..15 -> packHalf2x16(C[lane&3], C[lane>>2])
+    uint lut_idx  = lane & 15u;
+    uint lut_pair = packHalf2x16(vec2(C_TABLE[lut_idx & 3u], C_TABLE[lut_idx >> 2u]));
+
+    uint total_pages = (pc.seq_len + 63u) >> 6;
+    uint pages_per_split = (total_pages + pc.num_splits - 1u) / pc.num_splits;
+    uint p_start = split_id * pages_per_split;
+    uint p_end   = min(p_start + pages_per_split, total_pages);
+
+    float m0 = -1e30, m1 = -1e30, m2 = -1e30;
+    float l0 = 0.0,   l1 = 0.0,   l2 = 0.0;
+    vec4  o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
+
+    uint qb0 = (qh0 + 0u) * 16u;
+    uint qb1 = (qh0 + 1u) * 16u;
+    uint qb2 = (qh0 + 2u) * 16u;
+    const float LOG2E = 1.4426950408889634;
+
+    for (uint pg = p_start; pg < p_end; ++pg) {
+        uint page_kv_base = (pg * 8u + kv_head);
+
+        for (uint half_id = 0u; half_id < 2u; ++half_id) {
+            uint tok_base = pg * 64u + half_id * 32u;
+            if (tok_base >= pc.seq_len) break;
+            uint valid_toks = min(32u, pc.seq_len - tok_base);
+
+            uint k_base = (page_kv_base * 2u + half_id) * 96u + lane;
+            uvec4 kb0 = k_planes[k_base + 0u];
+            uvec4 kb1 = k_planes[k_base + 32u];
+            uvec4 kb2 = k_planes[k_base + 64u];
+
+            uint norm_base = page_kv_base * 64u + half_id * 32u;
+            float kn_lane = (lane < valid_toks) ? (float(k_norms[norm_base + lane]) * pc.inv_sqrt_d) : 0.0;
+            float vn_lane = (lane < valid_toks) ? float(v_norms[norm_base + lane]) : 0.0;
+
+            // K dot product: 8 groups x 2 sub-batches of 4 pairs (16 dims/group = 128 dims)
+            // Uses wave-uniform SMEM s_load_b128 for Q + batched ds_bpermute + v_pk_fma_f16!
+            f16vec2 d0_h = f16vec2(0.0), d1_h = f16vec2(0.0), d2_h = f16vec2(0.0);
+
+            uint k_mags[8] = uint[8](kb0.x, kb0.y, kb0.z, kb0.w, kb1.x, kb1.y, kb1.z, kb1.w);
+            uint k_sgns[4] = uint[4](kb2.x, kb2.y, kb2.z, kb2.w);
+
+            [[dont_unroll]] for (uint g = 0u; g < 8u; ++g) {
+                uint mw = k_mags[g];
+                uint sw = k_sgns[g >> 1u];
+                uint s_shift_base = ((g & 1u) == 0u) ? 15u : 7u;
+
+                // Sub-batch 0: 4 pairs (8 dims) -> 4 batched ds_bpermute + 3 s_load_b128 + 12 v_pk_fma_f16
+                uint m0_ = bitfieldExtract(mw,  0, 4);
+                uint m1_ = bitfieldExtract(mw,  4, 4);
+                uint m2_ = bitfieldExtract(mw,  8, 4);
+                uint m3_ = bitfieldExtract(mw, 12, 4);
+
+                uint l0_ = subgroupShuffle(lut_pair, m0_);
+                uint l1_ = subgroupShuffle(lut_pair, m1_);
+                uint l2_ = subgroupShuffle(lut_pair, m2_);
+                uint l3_ = subgroupShuffle(lut_pair, m3_);
+
+                uvec4 qa0 = q_rot4[qb0 + g * 2u + 0u];
+                uvec4 qa1 = q_rot4[qb1 + g * 2u + 0u];
+                uvec4 qa2 = q_rot4[qb2 + g * 2u + 0u];
+
+                f16vec2 k0 = u32_to_f16x2(l0_ ^ ((sw << (s_shift_base - 0u)) & 0x80008000u));
+                f16vec2 k1 = u32_to_f16x2(l1_ ^ ((sw << (s_shift_base - 1u)) & 0x80008000u));
+                f16vec2 k2 = u32_to_f16x2(l2_ ^ ((sw << (s_shift_base - 2u)) & 0x80008000u));
+                f16vec2 k3 = u32_to_f16x2(l3_ ^ ((sw << (s_shift_base - 3u)) & 0x80008000u));
+
+                d0_h = fma(u32_to_f16x2(qa0.x), k0, d0_h);
+                d0_h = fma(u32_to_f16x2(qa0.y), k1, d0_h);
+                d0_h = fma(u32_to_f16x2(qa0.z), k2, d0_h);
+                d0_h = fma(u32_to_f16x2(qa0.w), k3, d0_h);
+
+                d1_h = fma(u32_to_f16x2(qa1.x), k0, d1_h);
+                d1_h = fma(u32_to_f16x2(qa1.y), k1, d1_h);
+                d1_h = fma(u32_to_f16x2(qa1.z), k2, d1_h);
+                d1_h = fma(u32_to_f16x2(qa1.w), k3, d1_h);
+
+                d2_h = fma(u32_to_f16x2(qa2.x), k0, d2_h);
+                d2_h = fma(u32_to_f16x2(qa2.y), k1, d2_h);
+                d2_h = fma(u32_to_f16x2(qa2.z), k2, d2_h);
+                d2_h = fma(u32_to_f16x2(qa2.w), k3, d2_h);
+
+                // Sub-batch 1: next 4 pairs (8 dims)
+                uint m4_ = bitfieldExtract(mw, 16, 4);
+                uint m5_ = bitfieldExtract(mw, 20, 4);
+                uint m6_ = bitfieldExtract(mw, 24, 4);
+                uint m7_ = bitfieldExtract(mw, 28, 4);
+
+                uint l4_ = subgroupShuffle(lut_pair, m4_);
+                uint l5_ = subgroupShuffle(lut_pair, m5_);
+                uint l6_ = subgroupShuffle(lut_pair, m6_);
+                uint l7_ = subgroupShuffle(lut_pair, m7_);
+
+                uvec4 qb_0 = q_rot4[qb0 + g * 2u + 1u];
+                uvec4 qb_1 = q_rot4[qb1 + g * 2u + 1u];
+                uvec4 qb_2 = q_rot4[qb2 + g * 2u + 1u];
+
+                f16vec2 k4 = u32_to_f16x2(l4_ ^ ((sw << (s_shift_base - 4u)) & 0x80008000u));
+                f16vec2 k5 = u32_to_f16x2(l5_ ^ ((sw << (s_shift_base - 5u)) & 0x80008000u));
+                f16vec2 k6 = u32_to_f16x2(l6_ ^ ((sw << (s_shift_base - 6u)) & 0x80008000u));
+                f16vec2 k7 = u32_to_f16x2(l7_ ^ ((sw << (s_shift_base - 7u)) & 0x80008000u));
+
+                d0_h = fma(u32_to_f16x2(qb_0.x), k4, d0_h);
+                d0_h = fma(u32_to_f16x2(qb_0.y), k5, d0_h);
+                d0_h = fma(u32_to_f16x2(qb_0.z), k6, d0_h);
+                d0_h = fma(u32_to_f16x2(qb_0.w), k7, d0_h);
+
+                d1_h = fma(u32_to_f16x2(qb_1.x), k4, d1_h);
+                d1_h = fma(u32_to_f16x2(qb_1.y), k5, d1_h);
+                d1_h = fma(u32_to_f16x2(qb_1.z), k6, d1_h);
+                d1_h = fma(u32_to_f16x2(qb_1.w), k7, d1_h);
+
+                d2_h = fma(u32_to_f16x2(qb_2.x), k4, d2_h);
+                d2_h = fma(u32_to_f16x2(qb_2.y), k5, d2_h);
+                d2_h = fma(u32_to_f16x2(qb_2.z), k6, d2_h);
+                d2_h = fma(u32_to_f16x2(qb_2.w), k7, d2_h);
+            }
+
+            // Issue V loads early so GDDR6 latency hides behind softmax!
+            uvec4 vb0 = v_planes[k_base + 0u];
+            uvec4 vb1 = v_planes[k_base + 32u];
+            uvec4 vb2 = v_planes[k_base + 64u];
+
+            float d0 = float(d0_h.x) + float(d0_h.y);
+            float d1 = float(d1_h.x) + float(d1_h.y);
+            float d2 = float(d2_h.x) + float(d2_h.y);
+
+            // DEAD_ENDS #6: int32 distance + FP32 bias
+            int dist = int(pc.q_pos) - int(tok_base + lane);
+            float bias = -pc.alibi_slope * float(dist);
+            float s0_lane = (lane < valid_toks) ? (d0 * kn_lane + bias) : -1e30;
+            float s1_lane = (lane < valid_toks) ? (d1 * kn_lane + bias) : -1e30;
+            float s2_lane = (lane < valid_toks) ? (d2 * kn_lane + bias) : -1e30;
+
+            float new_m0 = max(m0, subgroupMax(s0_lane));
+            float new_m1 = max(m1, subgroupMax(s1_lane));
+            float new_m2 = max(m2, subgroupMax(s2_lane));
+
+            float alpha0 = exp2((m0 - new_m0) * LOG2E);
+            float alpha1 = exp2((m1 - new_m1) * LOG2E);
+            float alpha2 = exp2((m2 - new_m2) * LOG2E);
+
+            float p0_lane = (lane < valid_toks) ? exp2((s0_lane - new_m0) * LOG2E) : 0.0;
+            float p1_lane = (lane < valid_toks) ? exp2((s1_lane - new_m1) * LOG2E) : 0.0;
+            float p2_lane = (lane < valid_toks) ? exp2((s2_lane - new_m2) * LOG2E) : 0.0;
+
+            l0 = l0 * alpha0 + subgroupAdd(p0_lane);
+            l1 = l1 * alpha1 + subgroupAdd(p1_lane);
+            l2 = l2 * alpha2 + subgroupAdd(p2_lane);
+            m0 = new_m0; m1 = new_m1; m2 = new_m2;
+
+            o0 *= alpha0; o1 *= alpha1; o2 *= alpha2;
+
+            // Pack (w_h, w_h) as f16vec2 for 2x-throughput v_pk_fma_f16 inside 32-tok V partial!
+            uint w0_u = packHalf2x16(vec2(p0_lane * vn_lane));
+            uint w1_u = packHalf2x16(vec2(p1_lane * vn_lane));
+            uint w2_u = packHalf2x16(vec2(p2_lane * vn_lane));
+
+            f16vec2 vo0_a = f16vec2(0.0), vo0_b = f16vec2(0.0);
+            f16vec2 vo1_a = f16vec2(0.0), vo1_b = f16vec2(0.0);
+            f16vec2 vo2_a = f16vec2(0.0), vo2_b = f16vec2(0.0);
+
+            uint v0_w[4] = uint[4](vb0.x, vb0.y, vb0.z, vb0.w);
+            uint v1_w[4] = uint[4](vb1.x, vb1.y, vb1.z, vb1.w);
+            uint vs0[2]  = uint[2](vb2.x, vb2.y);
+            uint vs1[2]  = uint[2](vb2.z, vb2.w);
+
+            [[dont_unroll]] for (uint c = 0u; c < 4u; ++c) {
+                uint m0w = v0_w[c];
+                uint m1w = v1_w[c];
+                uint sw0 = vs0[c >> 1u];
+                uint sw1 = vs1[c >> 1u];
+                uint sb  = ((c & 1u) == 0u) ? 15u : 7u;
+
+                // Two 4-token batches -> 8 batched ds_bpermute_b32 before FMA!
+                [[unroll]] for (uint hb = 0u; hb < 2u; ++hb) {
+                    uint k0 = hb * 4u;
+                    uint t0 = c * 8u + k0;
+
+                    uint a0 = subgroupShuffle(lut_pair, bitfieldExtract(m0w, int((k0 + 0u) * 4u), 4));
+                    uint b0 = subgroupShuffle(lut_pair, bitfieldExtract(m1w, int((k0 + 0u) * 4u), 4));
+                    uint a1 = subgroupShuffle(lut_pair, bitfieldExtract(m0w, int((k0 + 1u) * 4u), 4));
+                    uint b1 = subgroupShuffle(lut_pair, bitfieldExtract(m1w, int((k0 + 1u) * 4u), 4));
+                    uint a2 = subgroupShuffle(lut_pair, bitfieldExtract(m0w, int((k0 + 2u) * 4u), 4));
+                    uint b2 = subgroupShuffle(lut_pair, bitfieldExtract(m1w, int((k0 + 2u) * 4u), 4));
+                    uint a3 = subgroupShuffle(lut_pair, bitfieldExtract(m0w, int((k0 + 3u) * 4u), 4));
+                    uint b3 = subgroupShuffle(lut_pair, bitfieldExtract(m1w, int((k0 + 3u) * 4u), 4));
+
+                    // Token 0
+                    f16vec2 va0 = u32_to_f16x2(a0 ^ ((sw0 << (sb - (k0 + 0u))) & 0x80008000u));
+                    f16vec2 vb0_ = u32_to_f16x2(b0 ^ ((sw1 << (sb - (k0 + 0u))) & 0x80008000u));
+                    f16vec2 hw0 = u32_to_f16x2(subgroupBroadcast(w0_u, t0 + 0u));
+                    f16vec2 hw1 = u32_to_f16x2(subgroupBroadcast(w1_u, t0 + 0u));
+                    f16vec2 hw2 = u32_to_f16x2(subgroupBroadcast(w2_u, t0 + 0u));
+                    vo0_a = fma(hw0, va0, vo0_a); vo0_b = fma(hw0, vb0_, vo0_b);
+                    vo1_a = fma(hw1, va0, vo1_a); vo1_b = fma(hw1, vb0_, vo1_b);
+                    vo2_a = fma(hw2, va0, vo2_a); vo2_b = fma(hw2, vb0_, vo2_b);
+
+                    // Token 1
+                    f16vec2 va1 = u32_to_f16x2(a1 ^ ((sw0 << (sb - (k0 + 1u))) & 0x80008000u));
+                    f16vec2 vb1_ = u32_to_f16x2(b1 ^ ((sw1 << (sb - (k0 + 1u))) & 0x80008000u));
+                    hw0 = u32_to_f16x2(subgroupBroadcast(w0_u, t0 + 1u));
+                    hw1 = u32_to_f16x2(subgroupBroadcast(w1_u, t0 + 1u));
+                    hw2 = u32_to_f16x2(subgroupBroadcast(w2_u, t0 + 1u));
+                    vo0_a = fma(hw0, va1, vo0_a); vo0_b = fma(hw0, vb1_, vo0_b);
+                    vo1_a = fma(hw1, va1, vo1_a); vo1_b = fma(hw1, vb1_, vo1_b);
+                    vo2_a = fma(hw2, va1, vo2_a); vo2_b = fma(hw2, vb1_, vo2_b);
+
+                    // Token 2
+                    f16vec2 va2 = u32_to_f16x2(a2 ^ ((sw0 << (sb - (k0 + 2u))) & 0x80008000u));
+                    f16vec2 vb2_ = u32_to_f16x2(b2 ^ ((sw1 << (sb - (k0 + 2u))) & 0x80008000u));
+                    hw0 = u32_to_f16x2(subgroupBroadcast(w0_u, t0 + 2u));
+                    hw1 = u32_to_f16x2(subgroupBroadcast(w1_u, t0 + 2u));
+                    hw2 = u32_to_f16x2(subgroupBroadcast(w2_u, t0 + 2u));
+                    vo0_a = fma(hw0, va2, vo0_a); vo0_b = fma(hw0, vb2_, vo0_b);
+                    vo1_a = fma(hw1, va2, vo1_a); vo1_b = fma(hw1, vb2_, vo1_b);
+                    vo2_a = fma(hw2, va2, vo2_a); vo2_b = fma(hw2, vb2_, vo2_b);
+
+                    // Token 3
+                    f16vec2 va3 = u32_to_f16x2(a3 ^ ((sw0 << (sb - (k0 + 3u))) & 0x80008000u));
+                    f16vec2 vb3_ = u32_to_f16x2(b3 ^ ((sw1 << (sb - (k0 + 3u))) & 0x80008000u));
+                    hw0 = u32_to_f16x2(subgroupBroadcast(w0_u, t0 + 3u));
+                    hw1 = u32_to_f16x2(subgroupBroadcast(w1_u, t0 + 3u));
+                    hw2 = u32_to_f16x2(subgroupBroadcast(w2_u, t0 + 3u));
+                    vo0_a = fma(hw0, va3, vo0_a); vo0_b = fma(hw0, vb3_, vo0_b);
+                    vo1_a = fma(hw1, va3, vo1_a); vo1_b = fma(hw1, vb3_, vo1_b);
+                    vo2_a = fma(hw2, va3, vo2_a); vo2_b = fma(hw2, vb3_, vo2_b);
+                }
+            }
+
+            o0 += vec4(vec2(vo0_a), vec2(vo0_b));
+            o1 += vec4(vec2(vo1_a), vec2(vo1_b));
+            o2 += vec4(vec2(vo2_a), vec2(vo2_b));
+        }
+    }
+
+    uint out0 = ((qh0 + 0u) * pc.num_splits + split_id) * 32u + lane;
+    uint out1 = ((qh0 + 1u) * pc.num_splits + split_id) * 32u + lane;
+    uint out2 = ((qh0 + 2u) * pc.num_splits + split_id) * 32u + lane;
+    o_part[out0] = o0;
+    o_part[out1] = o1;
+    o_part[out2] = o2;
+
+    if (lane == 0u) {
+        ml_part[(qh0 + 0u) * pc.num_splits + split_id] = vec2(m0, l0);
+        ml_part[(qh0 + 1u) * pc.num_splits + split_id] = vec2(m1, l1);
+        ml_part[(qh0 + 2u) * pc.num_splits + split_id] = vec2(m2, l2);
+    }
+}

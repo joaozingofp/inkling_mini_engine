@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_realtime_clock : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) volatile coherent buffer VFlagBuf {
+    uint flag;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer OutBuf {
+    uint out_polls;
+    uint out_seen;
+    uint out_us;
+};
+
+layout(push_constant) uniform PC {
+    uint64_t flag_addr;
+    uint64_t out_addr;
+    uint target;
+    uint poll_ticks; // 100 = 1.0 us @ 100 MHz
+    uint max_polls;
+    uint mode;       // 0 = gl_SemanticsAcquire(Device), 1 = gl_SemanticsVolatile + Acquire(QueueFamily)
+} pc;
+
+void main() {
+    if (gl_LocalInvocationID.x != 0u) return;
+    VFlagBuf fb = VFlagBuf(pc.flag_addr);
+    OutBuf ob = OutBuf(pc.out_addr);
+
+    uint64_t t0 = clockRealtimeEXT();
+    uint64_t t_cur = t0;
+    uint seen = 0u;
+    uint p = 0u;
+    for (; p < pc.max_polls; ++p) {
+        if (pc.mode == 0u) {
+            seen = atomicLoad(fb.flag, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+        } else {
+            seen = atomicLoad(fb.flag, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsVolatile);
+        }
+        if (seen >= pc.target) break;
+        uint64_t next_t = t_cur + uint64_t(pc.poll_ticks);
+        while (t_cur < next_t) {
+            t_cur = clockRealtimeEXT();
+        }
+    }
+    uint64_t t1 = clockRealtimeEXT();
+    ob.out_polls = p;
+    ob.out_seen = seen;
+    ob.out_us = uint((t1 - t0) / 100ul);
+}

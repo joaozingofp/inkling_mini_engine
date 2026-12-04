@@ -1,0 +1,225 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Compile A/B:
+//   glslangValidator -V --target-env vulkan1.3 -DBR=64  prefill_fa2_bc32.comp -o prefill_fa2_64x32.spv
+//   glslangValidator -V --target-env vulkan1.3 -DBR=128 prefill_fa2_bc32.comp -o prefill_fa2_128x32.spv
+#ifndef BR
+#define BR 64
+#endif
+
+#define BC 32
+#define HD 128
+#define LDS_STRIDE 136  // 128 + 8 FP16 padding eliminates 32-bank LDS conflicts on gfx1102
+#define NUM_WAVES (BR / 16)
+#define WG_THREADS (NUM_WAVES * 32)
+
+layout(local_size_x = WG_THREADS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint  q_sub_offset;   // Wayland sub-tiling offset (DEAD_ENDS #37: Q_sub = 128..256)
+    uint  q_len;
+    uint  kv_len;
+    float inv_sqrt_d;
+    float alibi_slope;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer QBuf { float16_t q_gmem[]; }; // [24, q_len, 128]
+layout(set = 0, binding = 1, std430) readonly  buffer KBuf { float16_t k_gmem[]; }; // [8, kv_len, 128]
+layout(set = 0, binding = 2, std430) readonly  buffer VBuf { float16_t v_gmem[]; }; // [8, kv_len, 128]
+layout(set = 0, binding = 3, std430) writeonly buffer OBuf { float16_t o_gmem[]; }; // [24, q_len, 128]
+
+// Shared KV staging (8.5 KiB) + S/P/O-rescale scratch (BR * 32 * 4 B = 8 KiB or 16 KiB)
+shared float16_t kv_lds[BC * LDS_STRIDE];
+shared float     s_lds[BR * BC];
+shared float16_t p_lds[BR * BC];
+
+#if BR == 128
+// Variant 2 (LDS-Q): 34 KiB Q staging
+shared float16_t q_lds[BR * LDS_STRIDE];
+#endif
+
+void load_tile_to_lds_kv(uint kv_head, uint kv_row_base, bool is_v) {
+    uint tid = gl_LocalInvocationID.x;
+    uint total_elems = BC * HD; // 4096 FP16 elements
+    uint g_head_base = kv_head * pc.kv_len * HD;
+
+    for (uint idx = tid; idx < total_elems; idx += WG_THREADS) {
+        uint r = idx / HD;
+        uint c = idx % HD;
+        uint g_row = kv_row_base + r;
+        float16_t val = float16_t(0.0);
+        if (g_row < pc.kv_len) {
+            val = is_v ? v_gmem[g_head_base + g_row * HD + c]
+                       : k_gmem[g_head_base + g_row * HD + c];
+        }
+        kv_lds[r * LDS_STRIDE + c] = val;
+    }
+}
+
+void main() {
+    uint q_blk   = gl_WorkGroupID.x;
+    uint q_head  = gl_WorkGroupID.y;
+    uint kv_head = q_head / 3u;
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5;   // 0..3 (BR=64) or 0..7 (BR=128)
+    uint lane    = tid & 31u;
+
+    uint q_wg_row   = pc.q_sub_offset + q_blk * BR;
+    uint q_wave_row = q_wg_row + wave_id * 16u;
+    uint q_head_base = q_head * pc.q_len * HD;
+
+#if BR == 128
+    // Stage 128x128 Q block once into LDS
+    for (uint idx = tid; idx < BR * HD; idx += WG_THREADS) {
+        uint r = idx / HD;
+        uint c = idx % HD;
+        uint gr = q_wg_row + r;
+        q_lds[r * LDS_STRIDE + c] = (gr < pc.q_len) ? q_gmem[q_head_base + gr * HD + c] : float16_t(0.0);
+    }
+    barrier();
+#endif
+
+    // 8 FP32 16x16 O accumulators per wave (64 VGPRs -> stays under 116-120 VGPR budget)
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o_acc[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        o_acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    // Per-row online softmax state (rows 0..15 of this wave; lane r holds row r when lane < 16)
+    float m_row[16];
+    float l_row[16];
+    [[unroll]] for (uint r = 0u; r < 16u; ++r) {
+        m_row[r] = -1e30;
+        l_row[r] = 0.0;
+    }
+
+    // Causal upper bound for this WG's Q block
+    uint kv_limit = min(pc.kv_len, q_wg_row + BR);
+
+    for (uint kv_row = 0u; kv_row < kv_limit; kv_row += BC) {
+        // 1. Load K[kv_row..kv_row+31, 0..127] into shared memory
+        load_tile_to_lds_kv(kv_head, kv_row, false);
+        barrier();
+
+        // 2. S = Q * K^T (16x32 = two 16x16 FP32 WMMA tiles)
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s1 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        for (uint kd = 0u; kd < HD; kd += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q_frag;
+#if BR == 128
+            coopMatLoad(q_frag, q_lds, (wave_id * 16u) * LDS_STRIDE + kd, LDS_STRIDE,
+                        gl_CooperativeMatrixLayoutRowMajor);
+#else
+            // Variant 1 (L0-Q): stream Q directly from L0-cached global memory
+            coopMatLoad(q_frag, q_gmem, q_head_base + q_wave_row * HD + kd, HD,
+                        gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> k_frag0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> k_frag1;
+            coopMatLoad(k_frag0, kv_lds,  0u * LDS_STRIDE + kd, LDS_STRIDE,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(k_frag1, kv_lds, 16u * LDS_STRIDE + kd, LDS_STRIDE,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+
+            s0 = coopMatMulAdd(q_frag, k_frag0, s0);
+            s1 = coopMatMulAdd(q_frag, k_frag1, s1);
+        }
+
+        // Store S (16x32 FP32) into this wave's slice of s_lds
+        uint s_base = wave_id * 16u * BC;
+        coopMatStore(s0, s_lds, s_base +  0u, BC, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(s1, s_lds, s_base + 16u, BC, gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+
+        // 3. Online softmax across BC=32 columns (lane = column 0..31, 16 rows) + int32/FP32 bias
+        float alpha_row[16];
+        for (uint r = 0u; r < 16u; ++r) {
+            int q_pos = int(q_wave_row + r);
+            int k_pos = int(kv_row + lane);
+            int dist  = q_pos - k_pos;
+
+            float val = s_lds[s_base + r * BC + lane] * pc.inv_sqrt_d;
+            if (dist < 0 || uint(k_pos) >= pc.kv_len) {
+                val = -1e30;
+            } else {
+                val -= pc.alibi_slope * float(dist);
+            }
+
+            float blk_m = subgroupMax(val);
+            float new_m = max(m_row[r], blk_m);
+            float alpha = exp(m_row[r] - new_m);
+            float p     = (val > -1e29) ? exp(val - new_m) : 0.0;
+            float blk_l = subgroupAdd(p);
+
+            m_row[r]     = new_m;
+            l_row[r]     = l_row[r] * alpha + blk_l;
+            alpha_row[r] = alpha;
+            p_lds[s_base + r * BC + lane] = float16_t(p);
+        }
+        memoryBarrierShared();
+
+        // Rescale O accumulators via wave's 16x32 s_lds scratch (portable SPIR-V, 0 extra LDS)
+        // Phase 1 optimization: replace with in-register v_mul_f32 once ACO lane map is verified
+        for (uint j = 0u; j < 8u; j += 2u) {
+            coopMatStore(o_acc[j + 0u], s_lds, s_base +  0u, BC, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(o_acc[j + 1u], s_lds, s_base + 16u, BC, gl_CooperativeMatrixLayoutRowMajor);
+            memoryBarrierShared();
+            for (uint r = 0u; r < 16u; ++r) {
+                s_lds[s_base + r * BC + lane] *= alpha_row[r];
+            }
+            memoryBarrierShared();
+            coopMatLoad(o_acc[j + 0u], s_lds, s_base +  0u, BC, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(o_acc[j + 1u], s_lds, s_base + 16u, BC, gl_CooperativeMatrixLayoutRowMajor);
+        }
+
+        // 4. Load V[kv_row..kv_row+31, 0..127] into shared memory & accumulate O += P * V
+        barrier();
+        load_tile_to_lds_kv(kv_head, kv_row, true);
+        barrier();
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> p_frag0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> p_frag1;
+        coopMatLoad(p_frag0, p_lds, s_base +  0u, BC, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(p_frag1, p_lds, s_base + 16u, BC, gl_CooperativeMatrixLayoutRowMajor);
+
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint vd = j * 16u;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> v_frag0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> v_frag1;
+            coopMatLoad(v_frag0, kv_lds,  0u * LDS_STRIDE + vd, LDS_STRIDE,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(v_frag1, kv_lds, 16u * LDS_STRIDE + vd, LDS_STRIDE,
+                        gl_CooperativeMatrixLayoutRowMajor);
+
+            o_acc[j] = coopMatMulAdd(p_frag0, v_frag0, o_acc[j]);
+            o_acc[j] = coopMatMulAdd(p_frag1, v_frag1, o_acc[j]);
+        }
+        barrier();
+    }
+
+    // 5. Finalize O = O / l_row and write FP16 to global memory
+    uint s_base = wave_id * 16u * BC;
+    for (uint j = 0u; j < 8u; j += 2u) {
+        coopMatStore(o_acc[j + 0u], s_lds, s_base +  0u, BC, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(o_acc[j + 1u], s_lds, s_base + 16u, BC, gl_CooperativeMatrixLayoutRowMajor);
+        memoryBarrierShared();
+        for (uint r = 0u; r < 16u; ++r) {
+            uint gr = q_wave_row + r;
+            if (gr < pc.q_len) {
+                float inv_l = (l_row[r] > 0.0) ? (1.0 / l_row[r]) : 0.0;
+                uint col = j * 16u + lane;
+                o_gmem[q_head_base + gr * HD + col] = float16_t(s_lds[s_base + r * BC + lane] * inv_l);
+            }
+        }
+        memoryBarrierShared();
+    }
+}

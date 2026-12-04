@@ -1,0 +1,169 @@
+idea_id: "battle-06-ssd-capability-precision-and-knowledge-tier"
+verdict: "ACCEPT" # ACCEPT | REJECT | TEST_IN_PHASE_0 | DEFER
+winning_path: >-
+  Priority-ordered SSD-backed capability tier atop the locked Battle #1-#5 engine (ARCHITECTURE_SPEC.md):
+  (1) ACCEPT (#1): Persistent 256-Token-Chunked KV Cartridges (exact Battle #4 4 x P=64 bit-planed
+  Rescaled Lloyd-Max TurboQuant K3/V3 [1,200 KiB Chain A + 400 KiB Chain B] / K4/V3 [1,392 + 464 KiB]
+  pages aligned to 4 KiB O_DIRECT & 128 B GDDR6, with Chain A [visits 0..5] and Chain B [visits 6..7]
+  matching [DEAD_ENDS #41]; mandatory 160 MiB trailing 40-visit local 1k FP16 ring + 16 MiB FP16
+  128-sink/384-recent anchors + 1.05 MiB uint32 token IDs + A/B ping-pong 4 KiB CRC32C manifest
+  sealing (model_sha256, adapter_sha256, kv_profile, pass_count, fwht_sign_seed_u64); loaded via
+  O_DIRECT io_uring -> 64 MiB CPU-only MAP_HUGETLB bounce slice [avoiding VM_IO/VM_PFNMAP -EFAULT]
+  -> 128 MiB Vulkan staging ring -> <=4 page-table-guided vkCmdCopyBuffer scatter regions/chunk
+  into the 4.40/6.25 GiB Bidirectional 2 MiB Arena in ~0.45-0.65 s with 0 re-rotation/re-quant and
+  append-only >=4,096-tok / >=60 s TBW-safe flushes ~0.25-1.0 TB/yr).
+  (2) ACCEPT (#2): Scoped Hot-Swappable Multi-LoRA Skill Bank (r<=16 FP16, 14.53 MiB total = 12.75
+  MiB Attention Q/K/V/O + 1.78 MiB Router/Cross-Pass; BAN full-MoE 972 MiB LoRAs): lossless
+  load-time merge of Router/Cross-Pass LoRAs into existing 14.2 MiB PINNED_STATIC FP16 VRAM buffers
+  (0 B extra VRAM, +0 VGPRs, +0 dispatches, +0.00 ms decode), and unmerged FP16 side-branch for
+  quantized Q/K/V/O via deterministic atomic-free LoRA_Down_A (48/16 WGs, <=48 VGPRs, 0 LDS, +96
+  dispatches -> 492 << 1,500) + zero-extra-VGPR 16-SGPR z[0..15] v_dot2_f32_f16 Bz epilogue inside
+  Fused_QKV_GEMV / OProj_GEMV (<=64 VGPRs/16 waves, +0.12 ms/tok, load-time A'=A*H^T Path B compatible;
+  58-116 MiB DDR4 warm cache).
+  (3) DEFER (#3, Phase 2/3 Beyond-264k Replacement): Turn-Level SSD RAG (Core-0 BM25/compact index run
+  strictly between turns, <50-64 MiB DDR4, 0 ms/tok decode stall, 0 decode NVMe HoL, feeding 264k
+  KV Cartridges + Prompt-Lookup).
+  (4) REJECT: Train-Free TF-Engram logit-blending, Per-Token DiskANN/PageANN kNN-LM Datastore, and
+  Cold Archival FP16/MXFP8 Dense Layers for 4-Pass Escalation.
+module_verdicts:
+  kv_cartridges_256tok:
+    verdict: "ACCEPT"
+    priority_rank: 1
+    vram_delta_mb: 0
+    ddr4_delta_mb: 0
+    decode_latency_delta: "0.00 ms/tok (0 decode NVMe IOPS); ~0.45-0.65 s 264k restore (~350x-500x TTFT)"
+    rationale: >-
+      Exact bit-planed 4 x P=64 split-chain (visits 0..5 / 6..7) mirrors Battle #4/#5 VRAM layout
+      for 0 GPU re-rotation/re-quantization and instant -25% 2-pass skip. Mandatory 160 MiB local
+      ring tail avoids 0.45-3.5 s re-warm loss; 64 MiB MAP_HUGETLB bounce fixes O_DIRECT-on-vkMapMemory
+      -EFAULT; page-table scatter handles non-2MiB-divisible 1,200/1,392 KiB extents; adapter_sha256
+      header seal blocks Q/K/V LoRA mismatch; append-only >=4,096-tok/>=60 s WORM keeps SSD wear
+      <0.2%/yr of 600 TBW.
+  multi_lora_skill_bank:
+    verdict: "ACCEPT"
+    priority_rank: 2
+    vram_delta_mb: 16 # 12.75 MiB Attn Q/K/V/O FP16 (aligned <=16 MiB = 3-4 NVFP4 slots); 0 B extra for Router LoRA
+    ddr4_delta_mb: 116 # 58-116 MiB warm cache for 4-8 adapters
+    decode_latency_delta: "+0.12 ms/tok (+0.85% @ 8k) for Attn r=16; +0.00 ms for Router-only merge"
+    rationale: >-
+      Scoped Dense Attn (12.75 MiB) + Router/Cross-Pass (1.78 MiB) ONLY; REJECT full-MoE 972 MiB
+      LoRAs (-227 VRAM slots -> 1,416 < 1,536 core lock breach). Weight merge into NVFP4/rotated-INT4
+      corrupts deltas, so Attention uses deterministic atomic-free LoRA_Down_A + 16-SGPR Bz epilogue
+      (<=64 VGPRs/16 waves, +96 dispatches -> 492 << 1,500; A'=A*H^T compatible with Path B). Router/
+      cross-pass LoRAs merge losslessly into existing 14.2 MiB PINNED_STATIC FP16 VRAM buffers at
+      swap time (<0.2 ms, 0 B extra VRAM, +0 dispatches).
+  turn_level_ssd_rag:
+    verdict: "DEFER"
+    priority_rank: 3
+    vram_delta_mb: 0
+    ddr4_delta_mb: 64
+    decode_latency_delta: "0.00 ms/tok (runs strictly between user turns on Core 0)"
+    rationale: >-
+      Replacement beyond-264k external retrieval path superseding both TF-Engram and per-token kNN-LM.
+      Appends 4k-16k retrieved chunks into the 264k KV Cartridge for full 48-layer deep attention,
+      0 decode NVMe HoL contention, 0 KL drift, and 1.7x-2.1x Prompt-Lookup synergy.
+  tf_engram_phrase_memory:
+    verdict: "REJECT"
+    priority_rank: 4
+    vram_delta_mb: 0
+    ddr4_delta_mb: 245 # would have used ~240 MiB if deferred
+    decode_latency_delta: "~0.00 ms/tok I/O overlap, but non-zero KL/boilerplate logit pollution"
+    rationale: >-
+      While 1 pre-Layer-0 4-16 KiB O_DIRECT read overlaps behind 14-30 ms GPU compute, DeepSeek
+      Engram requires co-trained Layer 1-2 gated projectors; train-free hidden injection corrupts
+      frozen Inkling norms, leaving only post-LM-head surface N-gram logit blending which breaks
+      0.000 base KL, pollutes coding/prose logits with generic prefixes, offers 0% semantic recall,
+      and is strictly dominated by KV Cartridges + Prompt-Lookup (<=264k) + Turn-Level SSD RAG (>264k).
+  diskann_pageann_knn_lm:
+    verdict: "REJECT"
+    priority_rank: 5
+    vram_delta_mb: 0
+    ddr4_delta_mb: 3200 # 1.53-6.40 GiB PQ64 OOMs Headless 4-Pass 3.33 GiB free DDR4
+    decode_latency_delta: "+1.5-6.0 ms/query idle, +4-18 ms p99 Wayland NVMe HoL stall (FAIL <10% idle)"
+    rationale: >-
+      Post-Layer-23/47 h_final query has 0% forward-pass overlap; 8-15 dependent random 4 KiB hops
+      collide with 4.273/7.832 MiB Wayland cold-expert reads via NVMe NAND-channel HoL blocking,
+      blowing [GROUND_TRUTH §3 #2]'s <10% idle gap and Wayland 16.6 ms frames; 1.53-6.40 GiB PQ64
+      OOMs 16 GB DDR4 (3.33 GiB free Headless 4P); breaks M=3/4 Prompt-Lookup ([DEAD_ENDS #42]);
+      drifts under 2-Pass h_final and active LoRAs; and requires >=70 min/10M-tok prefill indexing.
+  archival_fp16_mxfp8_dense_4pass:
+    verdict: "REJECT"
+    priority_rank: 6
+    vram_delta_mb: 1171 # +578 MiB FP16 Attn (-135 slots) + +635 MiB FP16 LM head (-148 slots)
+    ddr4_delta_mb: 0
+    decode_latency_delta: "+5.7-8.3 ms/tok pinned GDDR6, or +197-566 ms/tok (1.7-5.0 tok/s) PCIe/NVMe"
+    rationale: >-
+      Inkling L0-19 Q/K/V/O (453M params) were natively QAT-trained in NVFP4 ([GROUND_TRUTH §2]) and
+      all routers + rank-64 cross-pass gates are ALREADY PINNED_STATIC FP16 (LM head Q8 <0.002 KL).
+      Upgrading yields <0.1% gain while +578 MiB to +1.21 GiB (-135 to -283 NVFP4 slots) shatters
+      Wayland 4-Pass's 1,536-expert core lock (1,472 / 1,324 < 1,536 [DEAD_ENDS #41]) and burns
+      +1.62-2.26 GB/tok across 60 visits.
+decisive_math_or_evidence: >-
+  (1) Single Consumer NVMe & Linux mm/gup.c Physics: Issuing O_DIRECT/IORING_OP_READ_FIXED onto a
+  vkMapMemory pointer (VM_IO|VM_PFNMAP) fails pin_user_pages_fast() with -EFAULT/-EINVAL; routing
+  through a 64 MiB slice of the existing CPU-only MAP_HUGETLB pool (35 GB/s memcpy -> 128 MiB
+  Vulkan staging ring -> page-table-guided vkCmdCopyBuffer scatter) loads 1.75-2.00 GiB in
+  ~0.45-0.65 s (~350x-500x faster than ~210-240 s 264k prefill) with 0 extra DDR4 and 0 GPU ALU.
+  Omitting the 160 MiB local 1k ring tail to save 35 ms costs 11.06 TFLOPs + ~10 GiB cold streaming
+  (0.45-3.5 s = 12.8x-100x net loss). Post-L47 DiskANN hops (4-18 ms HoL stall behind 4.273/7.832 MiB
+  cold experts) breach <10% idle gap and 1.53-6.40 GiB PQ64 OOMs Headless 4-Pass (3.33 GiB free).
+  (2) gfx1102 LoRA Determinism & VGPR/Cache Bounds: r=16 Attn Q/K/V/O = 12.75 MiB binary FP16 +
+  1.78 MiB Router = 14.53 MiB (banning 972 MiB full-MoE LoRA which breaks Wayland 1,536 core lock
+  at 1,416). Computing A*x inside 320-WG Fused_QKV_GEMV multiplies A reads 320x (3.39 GB/tok L2
+  thrash); fusing 72 WGs via global_atomic_add_f32 onto 48 floats (192 B) causes L2 serialization
+  and non-deterministic FP32 rounding violating [DEAD_ENDS #45]. Deterministic LoRA_Down_A (48/16 WGs,
+  ~1.5-2.5 us, +96 dispatches -> 492 << 1,500 [GROUND_TRUTH §3 #2]) + 16-SGPR Bz epilogue holds
+  <=64 VGPRs/16 waves (+0.12 ms/tok), while lossless FP16 Router/Gate merge costs 0 B VRAM / +0 us.
+  (3) Native Precision & Core Lock: Wayland 4-Pass K3/V3 holds only 1,607 NVFP4 slots (+71 cushion
+  over 1,536 core lock [DEAD_ENDS #41]); Archival FP16 Attn (+578 MiB = -135 slots -> 1,472 < 1,536)
+  and +LM head (-283 slots -> 1,324 < 1,536) both break the core lock for <0.1% gain on QAT-native
+  NVFP4/MXFP8 weights ([GROUND_TRUTH §2]).
+minority_dissent_preserved: >-
+  (1) systems-io-eng's optional local-ring omission strictly for cold static repo-prefix cartridges
+  if stored alongside a pre-warmed 1k tail is rejected as default (due to 12.8x-100x slower
+  0.45-3.5 s re-warm vs 35 ms read), but remains a valid flag (--omit-local-ring) for archival
+  zero-turn cold snapshots.
+  (2) systems-io-eng's pre-Layer-0 <=1 4-16 KiB async O_DIRECT io_uring transport (0.00 ms critical-
+  path stall, non-blocking soft skip) is preserved purely as a dormant transport primitive ONLY IF
+  a future co-trained DeepSeek-style Engram Layer 1-2 projector is trained in cloud Phase 3; raw
+  train-free TF-Engram logit blending remains REJECTED.
+  (3) kernel-architect's atomic Stage-A LoRA fusion can be A/B-tested only if RGP proves deterministic
+  integer/fixed-order reduction is not required, but atomic-free LoRA_Down_A (+96 dispatches) is
+  the locked default for greedy reproducibility ([DEAD_ENDS #45]).
+hard_constraints_check:
+  vgpr_per_simd_under_128kb: true
+  vram_plus_ram_within_8gb_16gb: true
+  pcie_4x8_math_verified: true
+  no_igpu_desktop_safe: true
+expected_delta:
+  decode_tok_s: "Unchanged base decode (71-77 @ 8k, 46-49 Headless / 24-34 Wayland @ 264k) with 0.00 ms KV Cartridge tax; -0.85% (~-0.12 ms/tok) when r=16 Attn LoRA active (+0.00 ms for Router-only LoRA); avoids -25% to -50% crash from DiskANN/Archival FP16"
+  prefill_tok_s: "264k Project-Switch TTFT: ~210-240 s live prefill -> ~0.45-0.65 s KV Cartridge restore (~350x-500x speedup); LoRA swap <= 8 ms NVMe / <= 2 ms DDR4"
+  vram_delta_mb: 16 # +12.75 MiB (<=16 MiB aligned = 3-4 NVFP4 slots) for active r=16 Attn LoRA; 0 MiB extra for KV Cartridges (reuses Battle #4 Arena) & Router LoRA (merges into existing 14.2 MiB PINNED_STATIC FP16 buffer)
+  quality_risk: "low"
+falsifiable_next_test: >-
+  <=2-hour Phase 0 Battle #6 Hardware Verification Suite on RX 7600 + R5 5600X + single PCIe 4.0 NVMe
+  ([GUIDE §9.1-9.5]):
+  (1) KV Cartridge O_DIRECT Bounce, Scatter-Load & Bit-Exact Continuity Gate: Serialize a 264,192-tok
+  K4/V3 (.kvc) cartridge (Chain A 0..5 + Chain B 6..7 + 16 MiB anchors + 160 MiB local 1k ring +
+  1.05 MiB token IDs + A/B CRC32C header w/ adapter_sha256). Drop caches, load via O_DIRECT io_uring
+  -> 64 MiB MAP_HUGETLB bounce -> 128 MiB Vulkan staging -> <=4-region/chunk vkCmdCopyBuffer scatter
+  into 4.40/6.25 GiB Arena (testing both 3-pass load and 2-pass Chain-A-only skip). Pass: 0 -EFAULT,
+  full load <=0.75 s, Cached/Dirty delta <16 MiB, 0 vkAllocateMemory, max_abs_logit_diff == 0.0 vs
+  live prefill over 100 generated tokens; 100k-tok append-only >=4,096-tok/>=60 s flush writes
+  <=1.0 GiB (nvme smart-log) with 100% SIGKILL A/B header recovery.
+  (2) Scoped Multi-LoRA (r=16, 14.53 MiB) RGA ISA & Determinism Gate: Compile lora_down_a.comp and
+  fused_qkv_lora16.comp (16-SGPR Bz + v_dot2_f32_f16) via rga -s vk-offline --asic gfx1102 +
+  RADV_DEBUG=shaders,nocache. Pass: ScratchSize == 0, VGPRs <= 64 (16 waves/SIMD32), LDS == 0,
+  decode overhead <=1.5% (<=+0.25 ms/tok @ 8k), deterministic 0-ULP greedy parity across 1,000 runs,
+  hot-swap <=8 ms NVMe / <=2 ms DDR4 with 0 dropped 60 Hz KWin frames, and A'=A*H^T algebraic match
+  <1e-4 for deferred Path B.
+  (3) Single-NVMe Contention Falsification (bpftrace): Replay Wayland 4.273/7.832 MiB cold-expert
+  io_uring load concurrently with 10-hop 4 KiB DiskANN proxy. Pass: Confirms >=3.0-4.0 ms p95 /
+  >=6.0 ms p99 unhideable serial stall (validating REJECT) vs 0.00 ms/tok Turn-Level SSD RAG.
+new_dead_ends_to_log:
+  - "Issuing O_DIRECT / io_uring IORING_OP_READ_FIXED directly into a vkMapMemory-mapped Vulkan HOST_VISIBLE staging pointer: Vulkan TTM mappings are VM_IO|VM_PFNMAP without normal struct page backing and fail pin_user_pages_fast() with -EFAULT/-EINVAL. Read O_DIRECT into a 64 MiB bounce slice of the CPU-only MAP_HUGETLB pool before memcpy into the 128 MiB Vulkan staging ring."
+  - "Omitting the 160 MiB trailing 40-visit local 1k FP16 ring from KV cartridges or issuing unsplit single vkCmdCopyBuffer across dynamic 2 MiB slab boundaries or flushing cartridges per-token/without adapter_sha256 sealing: omitting the 160 MiB ring saves 35 ms NVMe but costs 0.45-3.5 s re-warm (12.8x-100x net loss) and breaks 0.000 KL continuity; 1,200/1,392 KiB Chain-A chunks cross non-contiguous 2 MiB Arena slabs (must scatter per P=64 page table); missing adapter_sha256 lets Q_lora silently query K_base/V_base; per-token flushes burn consumer NVMe TBW (use append-only >=4,096-tok/>=60 s A/B CRC32C commits)."
+  - "Full 3,072-expert MoE LoRAs (972 MiB FP16) or merging FP16 LoRAs into quantized NVFP4/rotated-INT4 weights or Stage-A LoRA global_atomic_add_f32 / 320-WG redundant A reads: 972 MiB evicts 227 VRAM slots (breaking Wayland core lock at 1,416 < 1,536); quantized merging crushes small deltas to zero; 320-WG QKV A-compute reads 3.39 GB/tok; 72-WG global_atomic_add_f32 onto 192 B causes L2 contention and non-deterministic FP32 rounding ([DEAD_ENDS #45]); runtime Router LoRA side-branch wastes VGPRs/BW when routers are already PINNED_STATIC FP16 (merge routers losslessly into 14.2 MiB FP16 working buffer at swap time; use deterministic LoRA_Down_A + 16-SGPR Bz epilogue for Attn)."
+  - "Per-token DiskANN / PageANN kNN-LM Datastore on single consumer NVMe + 16 GB DDR4 ([GROUND_TRUTH §1, §3 #2]): post-Layer-47 h_final queries have 0% forward-pass overlap, stalling 4-18 ms p99 via NVMe NAND-channel HoL blocking behind 4.273/7.832 MiB Wayland cold experts; 20M-100M PQ64 indexes (1.53-6.40 GiB) OOM Headless 4-Pass (3.33 GiB free DDR4); breaks M=3/4 Prompt-Lookup ([DEAD_ENDS #42]); drifts under 2-Pass/LoRAs. Use Turn-Level SSD RAG instead."
+  - "Train-Free SSD Phrase Memory (TF-Engram) logit-blending or unaligned frozen hidden injection: unaligned Layer 0-1 injection breaks frozen Inkling norms, while surface N-gram logit blending breaks 0.000 base KL, pollutes code/prose with generic boilerplate, yields 0% semantic recall, and is dominated by KV Cartridges + Prompt-Lookup + Turn-Level SSD RAG."
+  - "Cold Archival FP16/MXFP8 Dense Layers for 4-Pass Escalation ([GROUND_TRUTH §2], [DEAD_ENDS #41]): Inkling L0-19 Q/K/V/O were QAT-trained in NVFP4 and routers/rank-64 cross-pass gates are already PINNED_STATIC FP16; +578 MiB to +1.21 GiB (-135 to -283 VRAM slots) shatters Wayland 4-Pass's 1,536-slot core lock (1,472 / 1,324 < 1,536) and adds +5.7-8.3 ms/tok GDDR6 or 197-566 ms/tok PCIe/NVMe streaming for <0.1% gain."

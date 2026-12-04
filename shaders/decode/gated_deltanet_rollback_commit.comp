@@ -1,0 +1,85 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "deltanet_math.glslh"
+
+// Gate 0.8D / Production 1C-1D: Gated DeltaNet 0-ULP MTP Rollback Commit
+// - Dispatched ONLY when MTP verification rejects (a = commit_count < initial_m, a in {1,2,3}).
+// - Grid=(32, H_v=32, 30|31): commits all 30 GDN layers (+ optional MTP GDN slice) in ONE dispatch!
+// - Reads untouched S_commit (S_buf[cur]) and replays m = 0 .. commit_count-1 from FP32 replay buf
+//   using the EXACT same deltanet_update_row() FMA sequence as gated_deltanet_decode.comp -> 0-ULP!
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_GDN_VH = 32u;
+layout(constant_id = 1) const uint SPEC_GDN_KH = 16u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4WO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t s_commit_addr; // [L, H_v, 128, 32] vec4 (untouched pre-step state)
+    uint64_t s_work_addr;   // [L, H_v, 128, 32] vec4 (destination committed state before cur ^= 1)
+    uint64_t k_replay_addr; // [L, 3, H_k, 32] vec4
+    uint64_t v_replay_addr; // [L, 3, H_v, 32] vec4
+    uint64_t a_replay_addr; // [L, 3, H_v] float
+    uint64_t b_replay_addr; // [L, 3, H_v] float
+    uint     commit_count;  // a in {1, 2, 3}
+    uint     replay_stride_m; // 3 (or 4)
+} pc;
+
+void main() {
+    uint row_blk = gl_WorkGroupID.x;
+    uint vh      = gl_WorkGroupID.y;
+    uint layer   = gl_WorkGroupID.z;
+    uint lane    = gl_LocalInvocationID.x;
+
+    uint gqa_ratio = SPEC_GDN_VH / SPEC_GDN_KH;
+    uint kh        = vh / gqa_ratio;
+
+    Vec4RO s_in  = Vec4RO(pc.s_commit_addr);
+    Vec4WO s_out = Vec4WO(pc.s_work_addr);
+    Vec4RO k_buf = Vec4RO(pc.k_replay_addr);
+    Vec4RO v_buf = Vec4RO(pc.v_replay_addr);
+    F32RO  a_buf = F32RO(pc.a_replay_addr);
+    F32RO  b_buf = F32RO(pc.b_replay_addr);
+
+    uint s_base = ((layer * SPEC_GDN_VH + vh) * 128u + row_blk * 4u) * 32u + lane;
+
+    vec4 s0 = s_in.data[s_base + 0u * 32u];
+    vec4 s1 = s_in.data[s_base + 1u * 32u];
+    vec4 s2 = s_in.data[s_base + 2u * 32u];
+    vec4 s3 = s_in.data[s_base + 3u * 32u];
+
+    uint k_layer_base = layer * pc.replay_stride_m * SPEC_GDN_KH;
+    uint v_layer_base = layer * pc.replay_stride_m * SPEC_GDN_VH;
+
+    for (uint m = 0u; m < pc.commit_count; ++m) {
+        uint k_idx  = (k_layer_base + m * SPEC_GDN_KH + kh) * 32u + lane;
+        uint vh_idx = v_layer_base + m * SPEC_GDN_VH + vh;
+
+        vec4 k_vec = k_buf.data[k_idx];
+        vec4 v_vec = v_buf.data[vh_idx * 32u + row_blk];
+        float alpha = a_buf.data[vh_idx];
+        float beta  = b_buf.data[vh_idx];
+
+        deltanet_update_row(s0, k_vec, alpha, beta, v_vec.x);
+        deltanet_update_row(s1, k_vec, alpha, beta, v_vec.y);
+        deltanet_update_row(s2, k_vec, alpha, beta, v_vec.z);
+        deltanet_update_row(s3, k_vec, alpha, beta, v_vec.w);
+    }
+
+    s_out.data[s_base + 0u * 32u] = s0;
+    s_out.data[s_base + 1u * 32u] = s1;
+    s_out.data[s_base + 2u * 32u] = s2;
+    s_out.data[s_base + 3u * 32u] = s3;
+}

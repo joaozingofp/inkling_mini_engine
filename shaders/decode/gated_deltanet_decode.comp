@@ -1,0 +1,104 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "deltanet_math.glslh"
+
+// Gate 0.8D / Production 1C: Gated DeltaNet FP32 Recurrent Decode (M=1..4)
+// - State layout: [num_layers, H_v=32, d_v=128, d_k=128] FP32 (2.000 MiB/layer, 60.000 MiB total)
+// - Wave32 tiling: WG=(32,1,1), R_v=4 rows/WG, grid=(32, H_v=32, num_layers) -> 1,024 WGs/layer (16 waves/SIMD32)
+// - Reads S_in (S_commit) ONCE into 16 VGPRs (4 x vec4), loops m=0..active_m-1 strictly in registers,
+//   writes S_out (S_work) ONCE (4x state-traffic amortization for M=4, S_commit untouched for 0-ULP rollback!).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_GDN_VH = 32u;
+layout(constant_id = 1) const uint SPEC_GDN_KH = 16u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4WO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t s_in_addr;    // [L, H_v, 128, 32] vec4 (S_commit, strictly read-only!)
+    uint64_t s_out_addr;   // [L, H_v, 128, 32] vec4 (S_work)
+    uint64_t q_addr;       // [L, M, H_k, 32] vec4 (L2-normed & pre-scaled by 1/sqrt(128))
+    uint64_t k_addr;       // [L, M, H_k, 32] vec4 (L2-normed)
+    uint64_t v_addr;       // [L, M, H_v, 32] vec4 (128 floats = 32 vec4 per head)
+    uint64_t alpha_addr;   // [L, M, H_v] float (exp(-exp(A_log) * softplus(a + dt_bias)))
+    uint64_t beta_addr;    // [L, M, H_v] float (sigmoid(b))
+    uint64_t o_out_addr;   // [L, M, H_v, 32] vec4 (4 rows packed per WG write)
+    uint     active_m;     // 1..4
+    uint     layer_stride_m; // M stride in q/k/v/alpha/beta/o buffers (e.g. 4)
+    uint     pad0;
+    uint     pad1;
+} pc;
+
+void main() {
+    uint row_blk = gl_WorkGroupID.x; // 0..31 (4 rows per WG -> 128 d_v rows)
+    uint vh      = gl_WorkGroupID.y; // 0..31
+    uint layer   = gl_WorkGroupID.z; // 0 for 1L, 0..29 for 30L batch
+    uint lane    = gl_LocalInvocationID.x;
+
+    uint gqa_ratio = SPEC_GDN_VH / SPEC_GDN_KH; // 2
+    uint kh        = vh / gqa_ratio;
+
+    Vec4RO s_in  = Vec4RO(pc.s_in_addr);
+    Vec4WO s_out = Vec4WO(pc.s_out_addr);
+    Vec4RO q_buf = Vec4RO(pc.q_addr);
+    Vec4RO k_buf = Vec4RO(pc.k_addr);
+    Vec4RO v_buf = Vec4RO(pc.v_addr);
+    F32RO  a_buf = F32RO(pc.alpha_addr);
+    F32RO  b_buf = F32RO(pc.beta_addr);
+    Vec4WO o_buf = Vec4WO(pc.o_out_addr);
+
+    // State base: [layer][vh][row_blk * 4][lane] in vec4 units (4096 vec4 per head)
+    uint s_base = ((layer * SPEC_GDN_VH + vh) * 128u + row_blk * 4u) * 32u + lane;
+
+    // Burst-load 4 rows of FP32 state ONCE (4 x global_load_b128 -> s_clause)
+    vec4 s0 = s_in.data[s_base + 0u * 32u];
+    vec4 s1 = s_in.data[s_base + 1u * 32u];
+    vec4 s2 = s_in.data[s_base + 2u * 32u];
+    vec4 s3 = s_in.data[s_base + 3u * 32u];
+
+    uint qk_layer_base = layer * pc.layer_stride_m * SPEC_GDN_KH;
+    uint vo_layer_base = layer * pc.layer_stride_m * SPEC_GDN_VH;
+
+    for (uint m = 0u; m < pc.active_m; ++m) {
+        uint qk_idx = (qk_layer_base + m * SPEC_GDN_KH + kh) * 32u + lane;
+        uint vh_idx = vo_layer_base + m * SPEC_GDN_VH + vh;
+
+        vec4 k_vec = k_buf.data[qk_idx];
+        vec4 q_vec = q_buf.data[qk_idx];
+        vec4 v_vec = v_buf.data[vh_idx * 32u + row_blk]; // wave-uniform s_load_b128!
+        float alpha = a_buf.data[vh_idx];                // wave-uniform s_load_b32
+        float beta  = b_buf.data[vh_idx];                // wave-uniform s_load_b32
+
+        deltanet_update_row(s0, k_vec, alpha, beta, v_vec.x);
+        deltanet_update_row(s1, k_vec, alpha, beta, v_vec.y);
+        deltanet_update_row(s2, k_vec, alpha, beta, v_vec.z);
+        deltanet_update_row(s3, k_vec, alpha, beta, v_vec.w);
+
+        float o0 = deltanet_query_row(s0, q_vec);
+        float o1 = deltanet_query_row(s1, q_vec);
+        float o2 = deltanet_query_row(s2, q_vec);
+        float o3 = deltanet_query_row(s3, q_vec);
+
+        if (lane == 0u) {
+            o_buf.data[vh_idx * 32u + row_blk] = vec4(o0, o1, o2, o3);
+        }
+    }
+
+    // Burst-store updated FP32 state ONCE to S_work (4 x global_store_b128 -> s_clause)
+    s_out.data[s_base + 0u * 32u] = s0;
+    s_out.data[s_base + 1u * 32u] = s1;
+    s_out.data[s_base + 2u * 32u] = s2;
+    s_out.data[s_base + 3u * 32u] = s3;
+}

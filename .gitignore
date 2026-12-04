@@ -1,0 +1,27 @@
+# Build artifacts & compiled binaries
+build/
+phase0/build/
+phase0/qwen4_engram_probe
+phase0/qwen4_avx2_probe
+phase0/qwen4_avx2_q3_probe
+phase0/qwen4_engram_qd64_probe
+*.spv
+*.o
+*.a
+*.so
+
+# Scratch & large model/runtime storage blobs
+phase0_scratch*/
+*.bin
+*.q4k
+*.engram
+*.kvc
+*.q4fx
+*.q4rtr
+*.safetensors
+*.gguf
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/

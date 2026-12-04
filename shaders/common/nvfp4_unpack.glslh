@@ -1,0 +1,81 @@
+#ifndef QWEN4_NVFP4_UNPACK_GLSLH
+#define QWEN4_NVFP4_UNPACK_GLSLH
+
+// Production overflow/denormal-free NVFP4 (e2m1 + 1B e4m3fn) and signed FP8 (e4m3fn)
+// unpack helpers for RX 7600 (gfx1102) under DenormPreserve 16 (DEAD_ENDS #18).
+//
+// Invariants:
+// - e2m1 normal-range unpack multiplies by 2^10 (1024.0): 0x0200 * 1024 = 0x2800 = 0.03125
+//   -> exact values in +/-{0, 0.03125, 0.0625, 0.09375, 0.125, 0.1875, 0.25, 0.375}, zero denorms.
+// - e4m3fn unsigned scale unpack multiplies by 2^4 (16.0) via shift<<7 * 4096.0:
+//   0x7F/0xFF masked strictly to 0.0; max 0x7E = 448.0 -> 7168.0 << 65504.0.
+//   Total factor: 2^10 * 2^4 = 2^14 = 16384.0 (exact, zero FP16 overflow/FTZ).
+// - MANDATORY FP32 scale-apply widening: ALWAYS widen accumulated FP16 block dot to FP32
+//   BEFORE multiplying by scl_x16: fma(float(dot_f16), float(scl_x16), acc_f32).
+
+f16vec2 unpack_2_e2m1_norm(uint byte_val) {
+    uint n0 = byte_val & 0xFu;
+    uint n1 = (byte_val >> 4) & 0xFu;
+    uint h0 = ((n0 & 7u) << 9) | ((n0 & 8u) << 12);
+    uint h1 = ((n1 & 7u) << 9) | ((n1 & 8u) << 12);
+    return unpackFloat2x16(h0 | (h1 << 16)) * f16vec2(float16_t(1024.0));
+}
+
+// Unpack two unsigned e4m3fn scale bytes packed in low 16 bits -> f16vec2(scl0 * 16.0, scl1 * 16.0)
+f16vec2 unpack_2_e4m3_scale_x16(uint u16_val) {
+    uint b0 = u16_val & 0x7Fu;
+    uint b1 = (u16_val >> 8) & 0x7Fu;
+    uint h0 = (b0 == 0x7Fu) ? 0u : (b0 << 7);
+    uint h1 = (b1 == 0x7Fu) ? 0u : (b1 << 7);
+    return unpackFloat2x16(h0 | (h1 << 16)) * f16vec2(float16_t(4096.0));
+}
+
+// Unpack one unsigned e4m3fn scale byte -> float(scl * 16.0)
+float unpack_1_e4m3_scale_x16_f32(uint b) {
+    uint mag = b & 0x7Fu;
+    uint h = (mag == 0x7Fu) ? 0u : (mag << 7);
+    f16vec2 p = unpackFloat2x16(h) * f16vec2(float16_t(4096.0));
+    return float(p.x);
+}
+
+// Unpack two signed e4m3fn bytes packed in low 16 bits -> f16vec2(e4m3 / 32.0) in [-14.0 .. +14.0]
+// Smallest subnormal m=1 -> 2^-17 * 8 = 2^-14 = 0x0400 (exact normal FP16 under DenormPreserve 16!).
+// Caller accumulates block dot in FP16/FP32 and applies (dot_f32 * 32.0f) * float(block_scale).
+f16vec2 unpack_2_e4m3_signed_norm(uint u16_val) {
+    uint b0 = u16_val & 0xFFu;
+    uint b1 = (u16_val >> 8) & 0xFFu;
+    uint m0 = b0 & 0x7Fu;
+    uint m1 = b1 & 0x7Fu;
+    uint h0 = (m0 == 0x7Fu) ? 0u : ((m0 << 7) | ((b0 & 0x80u) << 8));
+    uint h1 = (m1 == 0x7Fu) ? 0u : ((m1 << 7) | ((b1 & 0x80u) << 8));
+    return unpackFloat2x16(h0 | (h1 << 16)) * f16vec2(float16_t(8.0));
+}
+
+// 32-weight NVFP4 dot product against 16 f16vec2 activations using packed v_pk_fma_f16
+// with mandatory FP32 widening before applying block-16 scales (scl_x16).
+float dot32_pk_f16(uvec4 p, f16vec2 scl_x16, f16vec2 xv[16]) {
+    f16vec2 b0 = f16vec2(float16_t(0.0));
+    f16vec2 b1 = f16vec2(float16_t(0.0));
+    b0 = fma(unpack_2_e2m1_norm(p.x & 0xFFu),         xv[0],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.x >> 8) & 0xFFu),  xv[1],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.x >> 16) & 0xFFu), xv[2],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.x >> 24) & 0xFFu), xv[3],  b0);
+    b0 = fma(unpack_2_e2m1_norm(p.y & 0xFFu),         xv[4],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.y >> 8) & 0xFFu),  xv[5],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.y >> 16) & 0xFFu), xv[6],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.y >> 24) & 0xFFu), xv[7],  b0);
+
+    b1 = fma(unpack_2_e2m1_norm(p.z & 0xFFu),         xv[8],  b1);
+    b1 = fma(unpack_2_e2m1_norm((p.z >> 8) & 0xFFu),  xv[9],  b1);
+    b1 = fma(unpack_2_e2m1_norm((p.z >> 16) & 0xFFu), xv[10], b1);
+    b1 = fma(unpack_2_e2m1_norm((p.z >> 24) & 0xFFu), xv[11], b1);
+    b1 = fma(unpack_2_e2m1_norm(p.w & 0xFFu),         xv[12], b1);
+    b1 = fma(unpack_2_e2m1_norm((p.w >> 8) & 0xFFu),  xv[13], b1);
+    b1 = fma(unpack_2_e2m1_norm((p.w >> 16) & 0xFFu), xv[14], b1);
+    b1 = fma(unpack_2_e2m1_norm((p.w >> 24) & 0xFFu), xv[15], b1);
+
+    float acc = (float(b0.x) + float(b0.y)) * float(scl_x16.x);
+    return fma(float(b1.x) + float(b1.y), float(scl_x16.y), acc);
+}
+
+#endif

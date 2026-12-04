@@ -1,0 +1,234 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Gate 0.4A v2: S=64 Bit-Planed/Pair-Packed 3-bit Lloyd-Max Split-KV Decode (0 LDS, 0 Scratch)
+// EXACT same memory footprint as v1: 3 x uvec4 = 48 B/lane = 3,072 B/page (3.000 bits/elem, 1.591 GiB @ 264k).
+// Two key RDNA 3 (gfx1102) upgrades eliminating the v1 57.4 GB/s VALU wall:
+//   1. K is token-major across lanes (lane t = token t, all 128 dims) -> ZERO subgroupAdd in K-loop!
+//   2. Pair-packed 3 x uvec4 layout: p0 = 32 x 4-bit mag pairs (dims 0..63), p1 = 32 x 4-bit mag pairs
+//      (dims 64..127), p2 = 128 sign bits (bits 0..15 = even dims, 16..31 = odd dims per u32).
+//      Decodes 2 elements in 1 ds_bpermute_b32 (0 B LDS, parallel LDS pipe!) + 1 XOR -> f16vec2.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint  seq_len;        // up to 264192
+    uint  q_pos;          // int32 distance anchor
+    uint  num_splits;     // S = 64
+    float inv_sqrt_d;     // 1.0 / sqrt(128.0)
+    float alibi_slope;    // FP32 relative-position bias slope
+} pc;
+
+// Q rotated by 128-pt FWHT: [24 Q heads, 64 f16vec2 pairs]
+layout(set = 0, binding = 0, std430) readonly buffer QBuf {
+    uint q_rot[];         // packed f16vec2 pairs: index = q_head * 64 + pair_id
+};
+
+// K3: [page][kv_head][half 0..1][plane 0..2][tok_lane 0..31] -> uvec4 (3,072 B/page)
+// V3: [page][kv_head][half 0..1][plane 0..2][dim_lane 0..31] -> uvec4 (3,072 B/page)
+layout(set = 0, binding = 1, std430) readonly buffer KCodeBuf { uvec4 k_planes[]; };
+layout(set = 0, binding = 2, std430) readonly buffer VCodeBuf { uvec4 v_planes[]; };
+layout(set = 0, binding = 3, std430) readonly buffer KNormBuf { float16_t k_norms[]; };
+layout(set = 0, binding = 4, std430) readonly buffer VNormBuf { float16_t v_norms[]; };
+
+layout(set = 0, binding = 5, std430) writeonly buffer OPartBuf  { vec4 o_part[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer MLPartBuf { vec2 ml_part[]; };
+
+const float C_TABLE[4] = float[4](0.2451, 0.7560, 1.3440, 2.1519);
+
+// Unpack 16 pairs (32 dims) from one 32-bit mag word (8 pairs = 4-bit nibbles) x 2?
+// Wait: 1 u32 holds 8 x 4-bit mag pairs = 16 dims!
+// So 1 uvec4 (4 u32) holds 32 x 4-bit mag pairs = 64 dims!
+// And 1 u32 of p2 holds 32 sign bits = 16 pairs (bits 0..15 = even dims, bits 16..31 = odd dims)!
+// So p2.xy covers p0 (64 dims), and p2.zw covers p1 (64 dims)!
+void k_dot_16dims(uint mag_word, uint sign_word, uint lut_f16x2,
+                  uint q0_u, uint q1_u, uint q2_u,
+                  uint q0_p, uint q1_p, uint q2_p,
+                  inout float d0, inout float d1, inout float d2) {
+    // Wait: we pass Q pairs directly via subgroupBroadcast per-word below.
+}
+
+void main() {
+    uint split_id = gl_WorkGroupID.x;
+    uint kv_head  = gl_WorkGroupID.y;
+    uint lane     = gl_LocalInvocationID.x;
+    uint qh0      = kv_head * 3u;
+
+    // 1-VGPR Wave32 register LUT: lane 0..15 holds packHalf2x16(C[lane&3], C[lane>>2])
+    uint lut_idx = lane & 15u;
+    uint lut_pair = packHalf2x16(vec2(C_TABLE[lut_idx & 3u], C_TABLE[lut_idx >> 2u]));
+
+    // Load 4 dims (= 2 packed f16vec2 u32s) of Q per lane for all 3 GQA heads (6 VGPRs total!)
+    // Pre-scale Q by inv_sqrt_d and keep packed as f16vec2 in 6 VGPRs so we can broadcast via 1-cycle v_readlane_b32!
+    uint q_base0 = (qh0 + 0u) * 64u + lane * 2u;
+    uint q_base1 = (qh0 + 1u) * 64u + lane * 2u;
+    uint q_base2 = (qh0 + 2u) * 64u + lane * 2u;
+    uint q0_a = packHalf2x16(unpackHalf2x16(q_rot[q_base0 + 0u]) * pc.inv_sqrt_d);
+    uint q0_b = packHalf2x16(unpackHalf2x16(q_rot[q_base0 + 1u]) * pc.inv_sqrt_d);
+    uint q1_a = packHalf2x16(unpackHalf2x16(q_rot[q_base1 + 0u]) * pc.inv_sqrt_d);
+    uint q1_b = packHalf2x16(unpackHalf2x16(q_rot[q_base1 + 1u]) * pc.inv_sqrt_d);
+    uint q2_a = packHalf2x16(unpackHalf2x16(q_rot[q_base2 + 0u]) * pc.inv_sqrt_d);
+    uint q2_b = packHalf2x16(unpackHalf2x16(q_rot[q_base2 + 1u]) * pc.inv_sqrt_d);
+
+    uint total_pages = (pc.seq_len + 63u) >> 6;
+    uint pages_per_split = (total_pages + pc.num_splits - 1u) / pc.num_splits;
+    uint p_start = split_id * pages_per_split;
+    uint p_end   = min(p_start + pages_per_split, total_pages);
+
+    float m0 = -1e30, m1 = -1e30, m2 = -1e30;
+    float l0 = 0.0,   l1 = 0.0,   l2 = 0.0;
+    vec4  o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
+
+    for (uint pg = p_start; pg < p_end; ++pg) {
+        uint page_kv_base = (pg * 8u + kv_head);
+
+        for (uint half_id = 0u; half_id < 2u; ++half_id) {
+            uint tok_base = pg * 64u + half_id * 32u;
+            if (tok_base >= pc.seq_len) break;
+            uint valid_toks = min(32u, pc.seq_len - tok_base);
+
+            // 3 coalesced buffer_load_b128 for K (lane = token 0..31, all 128 dims!)
+            uint k_base = (page_kv_base * 2u + half_id) * 96u + lane;
+            uvec4 kb0 = k_planes[k_base + 0u];   // dims 0..63 mag pairs (4 x 8 pairs)
+            uvec4 kb1 = k_planes[k_base + 32u];  // dims 64..127 mag pairs (4 x 8 pairs)
+            uvec4 kb2 = k_planes[k_base + 64u];  // 128 sign bits (4 x 16 pairs)
+
+            uint norm_base = page_kv_base * 64u + half_id * 32u;
+            float kn_lane = (lane < valid_toks) ? float(k_norms[norm_base + lane]) : 0.0;
+            float vn_lane = (lane < valid_toks) ? float(v_norms[norm_base + lane]) : 0.0;
+
+            // K dot product: ZERO subgroupAdd! Lane t computes all 128 dims of token t directly!
+            float d0 = 0.0, d1 = 0.0, d2 = 0.0;
+
+            // Process 8 groups of 16 dims (= 4 lanes of Q each, 8 mag pairs per u32)
+            uint k_mags[8] = uint[8](kb0.x, kb0.y, kb0.z, kb0.w, kb1.x, kb1.y, kb1.z, kb1.w);
+            // Sign words: each u32 of kb2 holds 16 pairs (lo 16 bits = even dims, hi 16 bits = odd dims).
+            // Group g (0..7) uses 8 pairs: even g uses bits [0..7, 16..23], odd g uses bits [8..15, 24..31].
+            uint k_sgns[4] = uint[4](kb2.x, kb2.y, kb2.z, kb2.w);
+
+            [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+                uint mw = k_mags[g];
+                uint sw = k_sgns[g >> 1u];
+                uint s_shift_base = ((g & 1u) == 0u) ? 15u : 7u;
+
+                // 4 Q lanes x 2 pairs/lane = 8 pairs (16 dims)
+                [[unroll]] for (uint qoff = 0u; qoff < 4u; ++qoff) {
+                    uint ql = g * 4u + qoff;
+                    // Pair A (even pair of lane ql)
+                    uint p_idx0 = qoff * 2u;
+                    uint mag0 = bitfieldExtract(mw, int(p_idx0 * 4u), 4);
+                    uint kv0_u = subgroupShuffle(lut_pair, mag0) ^ ((sw << (s_shift_base - p_idx0)) & 0x80008000u);
+                    f16vec2 kv0 = f16vec2(unpackHalf2x16(kv0_u));
+
+                    f16vec2 sq0a = f16vec2(unpackHalf2x16(subgroupBroadcast(q0_a, ql)));
+                    f16vec2 sq1a = f16vec2(unpackHalf2x16(subgroupBroadcast(q1_a, ql)));
+                    f16vec2 sq2a = f16vec2(unpackHalf2x16(subgroupBroadcast(q2_a, ql)));
+                    d0 += float(sq0a.x) * float(kv0.x) + float(sq0a.y) * float(kv0.y);
+                    d1 += float(sq1a.x) * float(kv0.x) + float(sq1a.y) * float(kv0.y);
+                    d2 += float(sq2a.x) * float(kv0.x) + float(sq2a.y) * float(kv0.y);
+
+                    // Pair B (odd pair of lane ql)
+                    uint p_idx1 = qoff * 2u + 1u;
+                    uint mag1 = bitfieldExtract(mw, int(p_idx1 * 4u), 4);
+                    uint kv1_u = subgroupShuffle(lut_pair, mag1) ^ ((sw << (s_shift_base - p_idx1)) & 0x80008000u);
+                    f16vec2 kv1 = f16vec2(unpackHalf2x16(kv1_u));
+
+                    f16vec2 sq0b = f16vec2(unpackHalf2x16(subgroupBroadcast(q0_b, ql)));
+                    f16vec2 sq1b = f16vec2(unpackHalf2x16(subgroupBroadcast(q1_b, ql)));
+                    f16vec2 sq2b = f16vec2(unpackHalf2x16(subgroupBroadcast(q2_b, ql)));
+                    d0 += float(sq0b.x) * float(kv1.x) + float(sq0b.y) * float(kv1.y);
+                    d1 += float(sq1b.x) * float(kv1.x) + float(sq1b.y) * float(kv1.y);
+                    d2 += float(sq2b.x) * float(kv1.x) + float(sq2b.y) * float(kv1.y);
+                }
+            }
+
+            // DEAD_ENDS #6: int32 distance + FP32 bias (0 divergence, every lane = its own token!)
+            int dist = int(pc.q_pos) - int(tok_base + lane);
+            float bias = -pc.alibi_slope * float(dist);
+            float s0_lane = (lane < valid_toks) ? (d0 * kn_lane + bias) : -1e30;
+            float s1_lane = (lane < valid_toks) ? (d1 * kn_lane + bias) : -1e30;
+            float s2_lane = (lane < valid_toks) ? (d2 * kn_lane + bias) : -1e30;
+
+            // Load V early to overlap GDDR6 latency with online softmax!
+            uvec4 vb0 = v_planes[k_base + 0u];   // 32 tok mag pairs for (dim 4l, 4l+1)
+            uvec4 vb1 = v_planes[k_base + 32u];  // 32 tok mag pairs for (dim 4l+2, 4l+3)
+            uvec4 vb2 = v_planes[k_base + 64u];  // 128 sign bits: xy = (4l,4l+1), zw = (4l+2,4l+3)
+
+            // Subgroup-wide online softmax update
+            float new_m0 = max(m0, subgroupMax(s0_lane));
+            float new_m1 = max(m1, subgroupMax(s1_lane));
+            float new_m2 = max(m2, subgroupMax(s2_lane));
+
+            float alpha0 = exp(m0 - new_m0);
+            float alpha1 = exp(m1 - new_m1);
+            float alpha2 = exp(m2 - new_m2);
+
+            float p0_lane = (lane < valid_toks) ? exp(s0_lane - new_m0) : 0.0;
+            float p1_lane = (lane < valid_toks) ? exp(s1_lane - new_m1) : 0.0;
+            float p2_lane = (lane < valid_toks) ? exp(s2_lane - new_m2) : 0.0;
+
+            l0 = l0 * alpha0 + subgroupAdd(p0_lane);
+            l1 = l1 * alpha1 + subgroupAdd(p1_lane);
+            l2 = l2 * alpha2 + subgroupAdd(p2_lane);
+            m0 = new_m0; m1 = new_m1; m2 = new_m2;
+
+            o0 *= alpha0; o1 *= alpha1; o2 *= alpha2;
+
+            float w0_lane = p0_lane * vn_lane;
+            float w1_lane = p1_lane * vn_lane;
+            float w2_lane = p2_lane * vn_lane;
+
+            // V accumulation: 4 chunks of 8 tokens (unrolled for 1-cycle v_readlane_b32!)
+            uint v0_w[4] = uint[4](vb0.x, vb0.y, vb0.z, vb0.w);
+            uint v1_w[4] = uint[4](vb1.x, vb1.y, vb1.z, vb1.w);
+            uint vs0[2]  = uint[2](vb2.x, vb2.y);
+            uint vs1[2]  = uint[2](vb2.z, vb2.w);
+
+            [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                uint m0w = v0_w[c];
+                uint m1w = v1_w[c];
+                uint sw0 = vs0[c >> 1u];
+                uint sw1 = vs1[c >> 1u];
+                uint s_base = ((c & 1u) == 0u) ? 15u : 7u;
+
+                [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                    uint t = c * 8u + k;
+                    float w0 = subgroupBroadcast(w0_lane, t);
+                    float w1 = subgroupBroadcast(w1_lane, t);
+                    float w2 = subgroupBroadcast(w2_lane, t);
+
+                    uint vv_lo_u = subgroupShuffle(lut_pair, bitfieldExtract(m0w, int(k * 4u), 4))
+                                 ^ ((sw0 << (s_base - k)) & 0x80008000u);
+                    uint vv_hi_u = subgroupShuffle(lut_pair, bitfieldExtract(m1w, int(k * 4u), 4))
+                                 ^ ((sw1 << (s_base - k)) & 0x80008000u);
+                    vec2 vv_lo = unpackHalf2x16(vv_lo_u);
+                    vec2 vv_hi = unpackHalf2x16(vv_hi_u);
+
+                    o0.xy = fma(vec2(w0), vv_lo, o0.xy);
+                    o0.zw = fma(vec2(w0), vv_hi, o0.zw);
+                    o1.xy = fma(vec2(w1), vv_lo, o1.xy);
+                    o1.zw = fma(vec2(w1), vv_hi, o1.zw);
+                    o2.xy = fma(vec2(w2), vv_lo, o2.xy);
+                    o2.zw = fma(vec2(w2), vv_hi, o2.zw);
+                }
+            }
+        }
+    }
+
+    uint out0 = ((qh0 + 0u) * pc.num_splits + split_id) * 32u + lane;
+    uint out1 = ((qh0 + 1u) * pc.num_splits + split_id) * 32u + lane;
+    uint out2 = ((qh0 + 2u) * pc.num_splits + split_id) * 32u + lane;
+    o_part[out0] = o0;
+    o_part[out1] = o1;
+    o_part[out2] = o2;
+
+    if (lane == 0u) {
+        ml_part[(qh0 + 0u) * pc.num_splits + split_id] = vec2(m0, l0);
+        ml_part[(qh0 + 1u) * pc.num_splits + split_id] = vec2(m1, l1);
+        ml_part[(qh0 + 2u) * pc.num_splits + split_id] = vec2(m2, l2);
+    }
+}

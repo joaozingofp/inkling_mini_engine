@@ -1,0 +1,291 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Gate 0.4B v3: Bc = 32 Prefill FA-2 — VGPR<=120 (8 waves/SIMD) + LDS-Q A/B
+// Variants:
+//   -DBR=64  -DLDS_Q=0  (13.0 KiB LDS, L0-Q)
+//   -DBR=64  -DLDS_Q=1  (30.0 KiB LDS, LDS-Q -> 4 WGs/WGP, 0 global Q loads in loop!)
+//   -DBR=128 -DLDS_Q=1  (51.0 KiB LDS, LDS-Q -> 2 WGs/WGP = 4 waves/SIMD!)
+#ifndef BR
+#define BR 64
+#endif
+
+#ifndef LDS_Q
+#define LDS_Q 1
+#endif
+
+#define BC 32
+#define HD 128
+#define LDS_STRIDE 136
+#define V_LDS_STRIDE 36
+#define NUM_WAVES (BR / 16)
+#define WG_THREADS (NUM_WAVES * 32)
+
+layout(local_size_x = WG_THREADS, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint  q_sub_offset;
+    uint  q_len;
+    uint  kv_len;
+    float inv_sqrt_d;
+    float alibi_slope;
+} pc;
+
+layout(set = 0, binding = 0, std430) readonly  buffer QBuf { float16_t q_gmem[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer KBuf { uvec4     k_gmem4[]; };
+layout(set = 0, binding = 2, std430) readonly  buffer VBuf { uvec4     v_gmem4[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer OBuf { float16_t o_gmem[]; };
+
+shared float16_t kv_lds[128 * V_LDS_STRIDE]; // 9.0 KiB
+shared float16_t p_lds[BR * BC];             // 4.0 KiB (BR=64) or 8.0 KiB (BR=128)
+#if LDS_Q == 1
+shared float16_t q_lds[BR * LDS_STRIDE];     // 17.0 KiB (BR=64) or 34.0 KiB (BR=128)
+#endif
+
+void load_k_to_lds(uint kv_head, uint kv_row_base) {
+    uint tid = gl_LocalInvocationID.x;
+    uint g_head_base4 = kv_head * pc.kv_len * 16u;
+    bool full_tile = (kv_row_base + BC <= pc.kv_len);
+    if (full_tile) {
+        [[unroll]] for (uint idx = tid; idx < 512u; idx += WG_THREADS) {
+            uint r = idx >> 4u;
+            uint c4 = idx & 15u;
+            uvec4 v = k_gmem4[g_head_base4 + (kv_row_base + r) * 16u + c4];
+            uint dst = r * LDS_STRIDE + c4 * 8u;
+            f16vec2 p0 = f16vec2(unpackHalf2x16(v.x));
+            f16vec2 p1 = f16vec2(unpackHalf2x16(v.y));
+            f16vec2 p2 = f16vec2(unpackHalf2x16(v.z));
+            f16vec2 p3 = f16vec2(unpackHalf2x16(v.w));
+            kv_lds[dst + 0u] = p0.x; kv_lds[dst + 1u] = p0.y;
+            kv_lds[dst + 2u] = p1.x; kv_lds[dst + 3u] = p1.y;
+            kv_lds[dst + 4u] = p2.x; kv_lds[dst + 5u] = p2.y;
+            kv_lds[dst + 6u] = p3.x; kv_lds[dst + 7u] = p3.y;
+        }
+    } else {
+        for (uint idx = tid; idx < 512u; idx += WG_THREADS) {
+            uint r = idx >> 4u;
+            uint c4 = idx & 15u;
+            uint g_row = kv_row_base + r;
+            uvec4 v = (g_row < pc.kv_len) ? k_gmem4[g_head_base4 + g_row * 16u + c4] : uvec4(0u);
+            uint dst = r * LDS_STRIDE + c4 * 8u;
+            f16vec2 p0 = f16vec2(unpackHalf2x16(v.x));
+            f16vec2 p1 = f16vec2(unpackHalf2x16(v.y));
+            f16vec2 p2 = f16vec2(unpackHalf2x16(v.z));
+            f16vec2 p3 = f16vec2(unpackHalf2x16(v.w));
+            kv_lds[dst + 0u] = p0.x; kv_lds[dst + 1u] = p0.y;
+            kv_lds[dst + 2u] = p1.x; kv_lds[dst + 3u] = p1.y;
+            kv_lds[dst + 4u] = p2.x; kv_lds[dst + 5u] = p2.y;
+            kv_lds[dst + 6u] = p3.x; kv_lds[dst + 7u] = p3.y;
+        }
+    }
+}
+
+void load_v_transposed_to_lds(uint kv_head, uint kv_row_base) {
+    uint tid = gl_LocalInvocationID.x;
+    uint g_head_base4 = kv_head * pc.kv_len * 16u;
+    bool full_tile = (kv_row_base + BC <= pc.kv_len);
+    if (full_tile) {
+        [[unroll]] for (uint idx = tid; idx < 512u; idx += WG_THREADS) {
+            uint r = idx >> 4u;
+            uint c4 = idx & 15u;
+            uvec4 v = v_gmem4[g_head_base4 + (kv_row_base + r) * 16u + c4];
+            uint d0 = c4 * 8u;
+            f16vec2 p0 = f16vec2(unpackHalf2x16(v.x));
+            f16vec2 p1 = f16vec2(unpackHalf2x16(v.y));
+            f16vec2 p2 = f16vec2(unpackHalf2x16(v.z));
+            f16vec2 p3 = f16vec2(unpackHalf2x16(v.w));
+            kv_lds[(d0 + 0u) * V_LDS_STRIDE + r] = p0.x;
+            kv_lds[(d0 + 1u) * V_LDS_STRIDE + r] = p0.y;
+            kv_lds[(d0 + 2u) * V_LDS_STRIDE + r] = p1.x;
+            kv_lds[(d0 + 3u) * V_LDS_STRIDE + r] = p1.y;
+            kv_lds[(d0 + 4u) * V_LDS_STRIDE + r] = p2.x;
+            kv_lds[(d0 + 5u) * V_LDS_STRIDE + r] = p2.y;
+            kv_lds[(d0 + 6u) * V_LDS_STRIDE + r] = p3.x;
+            kv_lds[(d0 + 7u) * V_LDS_STRIDE + r] = p3.y;
+        }
+    } else {
+        for (uint idx = tid; idx < 512u; idx += WG_THREADS) {
+            uint r = idx >> 4u;
+            uint c4 = idx & 15u;
+            uint g_row = kv_row_base + r;
+            uvec4 v = (g_row < pc.kv_len) ? v_gmem4[g_head_base4 + g_row * 16u + c4] : uvec4(0u);
+            uint d0 = c4 * 8u;
+            f16vec2 p0 = f16vec2(unpackHalf2x16(v.x));
+            f16vec2 p1 = f16vec2(unpackHalf2x16(v.y));
+            f16vec2 p2 = f16vec2(unpackHalf2x16(v.z));
+            f16vec2 p3 = f16vec2(unpackHalf2x16(v.w));
+            kv_lds[(d0 + 0u) * V_LDS_STRIDE + r] = p0.x;
+            kv_lds[(d0 + 1u) * V_LDS_STRIDE + r] = p0.y;
+            kv_lds[(d0 + 2u) * V_LDS_STRIDE + r] = p1.x;
+            kv_lds[(d0 + 3u) * V_LDS_STRIDE + r] = p1.y;
+            kv_lds[(d0 + 4u) * V_LDS_STRIDE + r] = p2.x;
+            kv_lds[(d0 + 5u) * V_LDS_STRIDE + r] = p2.y;
+            kv_lds[(d0 + 6u) * V_LDS_STRIDE + r] = p3.x;
+            kv_lds[(d0 + 7u) * V_LDS_STRIDE + r] = p3.y;
+        }
+    }
+}
+
+void main() {
+    uint q_blk   = gl_WorkGroupID.x;
+    uint q_head  = gl_WorkGroupID.y;
+    uint kv_head = q_head / 3u;
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5;
+    uint lane    = tid & 31u;
+
+    uint q_wg_row    = pc.q_sub_offset + q_blk * BR;
+    uint q_wave_row  = q_wg_row + wave_id * 16u;
+    uint q_head_base = q_head * pc.q_len * HD;
+
+#if LDS_Q == 1
+    for (uint idx = tid; idx < BR * HD; idx += WG_THREADS) {
+        uint r = idx >> 7u;
+        uint c = idx & 127u;
+        uint gr = q_wg_row + r;
+        q_lds[r * LDS_STRIDE + c] = (gr < pc.q_len) ? q_gmem[q_head_base + gr * HD + c] : float16_t(0.0);
+    }
+    barrier();
+#endif
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o_acc[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        o_acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    float m_r[8];
+    float l_r[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        m_r[i] = -1e30;
+        l_r[i] = 0.0;
+    }
+    uint row_parity = lane >> 4u;
+    uint col16      = lane & 15u;
+    uint s_base     = wave_id * 16u * BC;
+
+    const float LOG2E = 1.4426950408889634;
+    float scale_log2 = pc.inv_sqrt_d * LOG2E;
+    float slope_log2 = pc.alibi_slope * LOG2E;
+
+    uint kv_limit = min(pc.kv_len, q_wg_row + BR);
+
+    for (uint kv_row = 0u; kv_row < kv_limit; kv_row += BC) {
+        load_k_to_lds(kv_head, kv_row);
+        barrier();
+
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s0 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s1 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        // Keep kd loop rolled ([[dont_unroll]]) to cap live fragment VGPRs <= 116-120!
+        [[dont_unroll]] for (uint kd = 0u; kd < HD; kd += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q_frag;
+#if LDS_Q == 1
+            coopMatLoad(q_frag, q_lds, (wave_id * 16u) * LDS_STRIDE + kd, LDS_STRIDE,
+                        gl_CooperativeMatrixLayoutRowMajor);
+#else
+            coopMatLoad(q_frag, q_gmem, q_head_base + q_wave_row * HD + kd, HD,
+                        gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> k_frag0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> k_frag1;
+            coopMatLoad(k_frag0, kv_lds,  0u * LDS_STRIDE + kd, LDS_STRIDE,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(k_frag1, kv_lds, 16u * LDS_STRIDE + kd, LDS_STRIDE,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+
+            s0 = coopMatMulAdd(q_frag, k_frag0, s0);
+            s1 = coopMatMulAdd(q_frag, k_frag1, s1);
+        }
+
+        // Fast-path softmax in log2 domain (saves 24 v_mul_f32/tile!)
+        bool is_causal_interior = (kv_row + BC <= q_wave_row);
+        int k_pos0 = int(kv_row + col16);
+        int k_pos1 = int(kv_row + col16 + 16u);
+
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            uint r = i * 2u + row_parity;
+            int q_pos = int(q_wave_row + r);
+            int d0 = q_pos - k_pos0;
+            int d1 = q_pos - k_pos1;
+
+            float v0 = s0[i] * scale_log2 - slope_log2 * float(d0);
+            float v1 = s1[i] * scale_log2 - slope_log2 * float(d1);
+            if (!is_causal_interior) {
+                if (d0 < 0 || uint(k_pos0) >= pc.kv_len) v0 = -1e30;
+                if (d1 < 0 || uint(k_pos1) >= pc.kv_len) v1 = -1e30;
+            }
+
+            float bm = max(v0, v1);
+            bm = max(bm, subgroupShuffleXor(bm, 1u));
+            bm = max(bm, subgroupShuffleXor(bm, 2u));
+            bm = max(bm, subgroupShuffleXor(bm, 4u));
+            bm = max(bm, subgroupShuffleXor(bm, 8u));
+
+            float new_m = max(m_r[i], bm);
+            float alpha = exp2(m_r[i] - new_m);
+            float p0 = exp2(v0 - new_m);
+            float p1 = exp2(v1 - new_m);
+
+            float bl = p0 + p1;
+            bl += subgroupShuffleXor(bl, 1u);
+            bl += subgroupShuffleXor(bl, 2u);
+            bl += subgroupShuffleXor(bl, 4u);
+            bl += subgroupShuffleXor(bl, 8u);
+
+            m_r[i] = new_m;
+            l_r[i] = l_r[i] * alpha + bl;
+
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                o_acc[j][i] *= alpha;
+            }
+
+            p_lds[s_base + r * BC + col16]       = float16_t(p0);
+            p_lds[s_base + r * BC + col16 + 16u] = float16_t(p1);
+        }
+
+        barrier();
+        load_v_transposed_to_lds(kv_head, kv_row);
+        barrier();
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> p_frag0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> p_frag1;
+        coopMatLoad(p_frag0, p_lds, s_base +  0u, BC, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(p_frag1, p_lds, s_base + 16u, BC, gl_CooperativeMatrixLayoutRowMajor);
+
+        // Keep j-loop unrolled in pairs or rolled? Test [[unroll]] vs sequential pairs:
+        // Explicitly sequence j = 0..7 with one v_frag0/v_frag1 live at a time via [[dont_unroll]]
+        //? Wait: o_acc[j] needs constant index in SPIR-V! So unroll 8 with barrier/minimal live range?
+        // Actually in GLSL coopmat array indexing MUST be constant! Let's check VGPRs with rolled kd first!
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint vd = j * 16u;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> v_frag0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> v_frag1;
+            coopMatLoad(v_frag0, kv_lds, vd * V_LDS_STRIDE +  0u, V_LDS_STRIDE,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            o_acc[j] = coopMatMulAdd(p_frag0, v_frag0, o_acc[j]);
+            coopMatLoad(v_frag1, kv_lds, vd * V_LDS_STRIDE + 16u, V_LDS_STRIDE,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+            o_acc[j] = coopMatMulAdd(p_frag1, v_frag1, o_acc[j]);
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        uint gr = q_wave_row + i * 2u + row_parity;
+        if (gr < pc.q_len) {
+            float inv_l = (l_r[i] > 0.0) ? (1.0 / l_r[i]) : 0.0;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                uint col = j * 16u + col16;
+                o_gmem[q_head_base + gr * HD + col] = float16_t(o_acc[j][i] * inv_l);
+            }
+        }
+    }
+}

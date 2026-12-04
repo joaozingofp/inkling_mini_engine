@@ -1,0 +1,244 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "nvfp4_unpack.glslh"
+
+// Gate 0.8D / Production 1C: QSA Sparse Decode Attention over Top-512 Native NVFP4 KV Blocks
+// - 16Q / 2KV (8:1 GQA), head_dim = 256, Top-512 blocks = 2,048 native NVFP4 KV tokens.
+// - WG=(256,1,1) = 8 Wave32s (ALL 8 GQA Q-heads sharing 1 KV head in ONE WG!).
+// - High-speed Cooperative 1x NVFP4->FP16 Unpack into 4,096 B LDS (<= 5,120 B granule):
+//     256 threads unpack 1 block (128 threads -> K[4,256], 128 threads -> V[4,256]) ONCE -> 8x less VALU!
+// - Block-level online softmax rescales O_acc[0..7] ONCE per 4 tokens (4x fewer v_mul_f32!)
+//   and accumulates all 4 V tokens with packed v_pk_fma_f16 before widening once to FP32 O_acc!
+// - Supports -DUSE_LDS_STAGE=1 (4,096 B cooperative unpack) and -DUSE_LDS_STAGE=0 (0 B LDS A/B).
+#ifndef USE_LDS_STAGE
+#define USE_LDS_STAGE 1
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64RO {
+    uint64_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32RO {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F16Vec2RO {
+    f16vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2WO {
+    vec2 data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t q_addr;          // [M, 16, 128] f16vec2 (head_dim=256)
+    uint64_t kv_page_bda_addr;// [num_pages] uint64_t BDA of 36 KiB pages (2 KV heads x 16 blocks x 1,152 B)
+    uint64_t sel_blk_addr;    // [M, 512] uint32_t ascending selected block IDs
+    uint64_t o_part_addr;     // [M, 16, S, 256] float
+    uint64_t ml_part_addr;    // [M, 16, S] vec2 (m_i, l_i)
+    uint     num_sel_blocks;  // min(ceil(seq_len/4), 512)
+    uint     num_splits;      // S (1..64)
+    uint     pos_base;        // starting token position
+    float    inv_sqrt_d;      // 1 / sqrt(256) = 0.0625
+} pc;
+
+#if USE_LDS_STAGE == 1
+// 1 block of 4 tokens x 256 dims x 2 (K, V) x 2 B = exact 4,096 B LDS (<= 5,120 B granule!)
+// Stored as f16vec2[4][128] so every wave reads 4 x f16vec2 (128-bit) bank-conflict-free!
+shared f16vec2 s_k[4 * 128]; // 2,048 B
+shared f16vec2 s_v[4 * 128]; // 2,048 B
+#endif
+
+void main() {
+    uint split_id = gl_WorkGroupID.x; // 0..S-1
+    uint kv_head  = gl_WorkGroupID.y; // 0..1
+    uint m        = gl_WorkGroupID.z; // 0..M-1
+    uint tid      = gl_LocalInvocationID.x;
+    uint wave_id  = tid >> 5;         // 0..7 (8 GQA Q-heads!)
+    uint lane     = tid & 31u;        // 0..31 (8 dims/lane)
+    uint q_head   = kv_head * 8u + wave_id;
+
+    F16Vec2RO q_buf   = F16Vec2RO(pc.q_addr);
+    U64RO     pg_tb   = U64RO(pc.kv_page_bda_addr);
+    U32RO     sel_buf = U32RO(pc.sel_blk_addr);
+    F32WO     o_wo    = F32WO(pc.o_part_addr);
+    Vec2WO    ml_wo   = Vec2WO(pc.ml_part_addr);
+
+    // Load lane's 8 Q dims into 4 VGPRs (4 x f16vec2)
+    uint q_off = (m * 16u + q_head) * 128u + lane * 4u;
+    f16vec2 q0 = q_buf.data[q_off + 0u];
+    f16vec2 q1 = q_buf.data[q_off + 1u];
+    f16vec2 q2 = q_buf.data[q_off + 2u];
+    f16vec2 q3 = q_buf.data[q_off + 3u];
+
+    float o_acc[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) o_acc[i] = 0.0;
+    float m_i = -1e30;
+    float l_i = 0.0;
+
+    uint blks_per_split = (pc.num_sel_blocks + pc.num_splits - 1u) / pc.num_splits;
+    uint b_beg = min(split_id * blks_per_split, pc.num_sel_blocks);
+    uint b_end = min(b_beg + blks_per_split, pc.num_sel_blocks);
+
+    int q_pos = int(pc.pos_base + m);
+    const float LOG2E = 1.4426950408889634;
+    float scale_log2 = pc.inv_sqrt_d * LOG2E;
+    uint sel_base = m * 512u;
+
+#if USE_LDS_STAGE == 1
+    // Thread role for cooperative 1x NVFP4->FP16 unpack:
+    // tid 0..127 -> K (4 tokens x 32 u32 words); tid 128..255 -> V (4 tokens x 32 u32 words)
+    bool is_v_loader = (tid >= 128u);
+    uint sub_idx = tid & 127u;         // 0..127 = t * 32 + l
+    uint ld_t    = sub_idx >> 5;       // 0..3
+    uint ld_l    = sub_idx & 31u;      // 0..31
+    uint ld_sw   = ld_l >> 3;          // 0..3
+    uint ld_sb   = ((ld_l >> 1) & 3u) * 8u;
+    uint nib_off = (is_v_loader ? 128u : 0u) + sub_idx;
+    uint scl_off = (is_v_loader ? 272u : 256u) + ld_t * 4u + ld_sw;
+
+    for (uint bi = b_beg; bi < b_end; ++bi) {
+        uint bid = sel_buf.data[sel_base + bi];
+        uint pg = bid >> 4;
+        uint binp = bid & 15u;
+        uint64_t blk_bda = pg_tb.data[pg] + uint64_t(kv_head * 16u + binp) * 1152ul;
+        U32RO b_ro = U32RO(blk_bda);
+
+        // 1x cooperative load & NVFP4->FP16 unpack across all 256 threads (zero redundant unpack!)
+        uint word = b_ro.data[nib_off];
+        uint sw   = b_ro.data[scl_off];
+        float scl = unpack_1_e4m3_scale_x16_f32((sw >> ld_sb) & 0xFFu);
+        f16vec2 u0 = unpack_2_e2m1_norm(word & 0xFFu);
+        f16vec2 u1 = unpack_2_e2m1_norm((word >> 8) & 0xFFu);
+        f16vec2 u2 = unpack_2_e2m1_norm((word >> 16) & 0xFFu);
+        f16vec2 u3 = unpack_2_e2m1_norm((word >> 24) & 0xFFu);
+        // Widen to FP32 before scale apply (§1.1 #1) then pack to FP16 for LDS sharing
+        f16vec2 p0 = f16vec2(float16_t(float(u0.x) * scl), float16_t(float(u0.y) * scl));
+        f16vec2 p1 = f16vec2(float16_t(float(u1.x) * scl), float16_t(float(u1.y) * scl));
+        f16vec2 p2 = f16vec2(float16_t(float(u2.x) * scl), float16_t(float(u2.y) * scl));
+        f16vec2 p3 = f16vec2(float16_t(float(u3.x) * scl), float16_t(float(u3.y) * scl));
+
+        uint dst = sub_idx * 4u;
+        if (!is_v_loader) {
+            s_k[dst + 0u] = p0; s_k[dst + 1u] = p1; s_k[dst + 2u] = p2; s_k[dst + 3u] = p3;
+        } else {
+            s_v[dst + 0u] = p0; s_v[dst + 1u] = p1; s_v[dst + 2u] = p2; s_v[dst + 3u] = p3;
+        }
+        barrier();
+
+        // Compute all 4 Q.K scores via packed v_pk_fma_f16!
+        int tok_base = int(bid * 4u);
+        float sc[4];
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            uint ko = t * 128u + lane * 4u;
+            f16vec2 dk = fma(s_k[ko + 0u], q0, f16vec2(float16_t(0.0)));
+            dk = fma(s_k[ko + 1u], q1, dk);
+            dk = fma(s_k[ko + 2u], q2, dk);
+            dk = fma(s_k[ko + 3u], q3, dk);
+            float d = subgroupAdd(float(dk.x) + float(dk.y)) * scale_log2;
+            sc[t] = (tok_base + int(t) <= q_pos) ? d : -1e30;
+        }
+
+        // Once-per-block online softmax & O_acc rescale (4x fewer v_mul_f32!)
+        float m_blk = max(max(sc[0], sc[1]), max(sc[2], sc[3]));
+        float m_new = max(m_i, m_blk);
+        float alpha = exp2(m_i - m_new);
+        float pr0 = (tok_base + 0 <= q_pos) ? exp2(sc[0] - m_new) : 0.0;
+        float pr1 = (tok_base + 1 <= q_pos) ? exp2(sc[1] - m_new) : 0.0;
+        float pr2 = (tok_base + 2 <= q_pos) ? exp2(sc[2] - m_new) : 0.0;
+        float pr3 = (tok_base + 3 <= q_pos) ? exp2(sc[3] - m_new) : 0.0;
+        m_i = m_new;
+        l_i = fma(l_i, alpha, (pr0 + pr1) + (pr2 + pr3));
+
+        // Packed v_pk_fma_f16 accumulation of 4 V tokens, then widen once to FP32 O_acc!
+        f16vec2 wp0 = f16vec2(float16_t(pr0));
+        f16vec2 wp1 = f16vec2(float16_t(pr1));
+        f16vec2 wp2 = f16vec2(float16_t(pr2));
+        f16vec2 wp3 = f16vec2(float16_t(pr3));
+
+        uint vo0 = 0u * 128u + lane * 4u;
+        uint vo1 = 1u * 128u + lane * 4u;
+        uint vo2 = 2u * 128u + lane * 4u;
+        uint vo3 = 3u * 128u + lane * 4u;
+
+        f16vec2 bv0 = fma(wp3, s_v[vo3 + 0u], fma(wp2, s_v[vo2 + 0u], fma(wp1, s_v[vo1 + 0u], wp0 * s_v[vo0 + 0u])));
+        f16vec2 bv1 = fma(wp3, s_v[vo3 + 1u], fma(wp2, s_v[vo2 + 1u], fma(wp1, s_v[vo1 + 1u], wp0 * s_v[vo0 + 1u])));
+        f16vec2 bv2 = fma(wp3, s_v[vo3 + 2u], fma(wp2, s_v[vo2 + 2u], fma(wp1, s_v[vo1 + 2u], wp0 * s_v[vo0 + 2u])));
+        f16vec2 bv3 = fma(wp3, s_v[vo3 + 3u], fma(wp2, s_v[vo2 + 3u], fma(wp1, s_v[vo1 + 3u], wp0 * s_v[vo0 + 3u])));
+
+        o_acc[0] = fma(o_acc[0], alpha, float(bv0.x));
+        o_acc[1] = fma(o_acc[1], alpha, float(bv0.y));
+        o_acc[2] = fma(o_acc[2], alpha, float(bv1.x));
+        o_acc[3] = fma(o_acc[3], alpha, float(bv1.y));
+        o_acc[4] = fma(o_acc[4], alpha, float(bv2.x));
+        o_acc[5] = fma(o_acc[5], alpha, float(bv2.y));
+        o_acc[6] = fma(o_acc[6], alpha, float(bv3.x));
+        o_acc[7] = fma(o_acc[7], alpha, float(bv3.y));
+        barrier();
+    }
+#else
+    // 0 B LDS L0-shared A/B variant with once-per-block softmax
+    uint scl_word_idx = lane >> 3;
+    uint scl_byte_sh  = ((lane >> 1) & 3u) * 8u;
+    for (uint bi = b_beg; bi < b_end; ++bi) {
+        uint bid = sel_buf.data[sel_base + bi];
+        uint pg = bid >> 4;
+        uint binp = bid & 15u;
+        uint64_t blk_bda = pg_tb.data[pg] + uint64_t(kv_head * 16u + binp) * 1152ul;
+        U32RO b_ro = U32RO(blk_bda);
+        int tok_base = int(bid * 4u);
+
+        float sc[4];
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            uint kw = b_ro.data[t * 32u + lane];
+            uint ks_u32 = b_ro.data[256u + t * 4u + scl_word_idx];
+            float ks = unpack_1_e4m3_scale_x16_f32((ks_u32 >> scl_byte_sh) & 0xFFu);
+            f16vec2 dk = fma(unpack_2_e2m1_norm(kw & 0xFFu), q0, f16vec2(float16_t(0.0)));
+            dk = fma(unpack_2_e2m1_norm((kw >> 8) & 0xFFu),  q1, dk);
+            dk = fma(unpack_2_e2m1_norm((kw >> 16) & 0xFFu), q2, dk);
+            dk = fma(unpack_2_e2m1_norm((kw >> 24) & 0xFFu), q3, dk);
+            float d = subgroupAdd((float(dk.x) + float(dk.y)) * ks) * scale_log2;
+            sc[t] = (tok_base + int(t) <= q_pos) ? d : -1e30;
+        }
+        float m_blk = max(max(sc[0], sc[1]), max(sc[2], sc[3]));
+        float m_new = max(m_i, m_blk);
+        float alpha = exp2(m_i - m_new);
+        float pr[4];
+        [[unroll]] for (uint t = 0u; t < 4u; ++t)
+            pr[t] = (tok_base + int(t) <= q_pos) ? exp2(sc[t] - m_new) : 0.0;
+        m_i = m_new;
+        l_i = fma(l_i, alpha, (pr[0] + pr[1]) + (pr[2] + pr[3]));
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) o_acc[i] *= alpha;
+
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            uint vw = b_ro.data[128u + t * 32u + lane];
+            uint vs_u32 = b_ro.data[272u + t * 4u + scl_word_idx];
+            float pv = pr[t] * unpack_1_e4m3_scale_x16_f32((vs_u32 >> scl_byte_sh) & 0xFFu);
+            f16vec2 v0 = unpack_2_e2m1_norm(vw & 0xFFu);
+            f16vec2 v1 = unpack_2_e2m1_norm((vw >> 8) & 0xFFu);
+            f16vec2 v2 = unpack_2_e2m1_norm((vw >> 16) & 0xFFu);
+            f16vec2 v3 = unpack_2_e2m1_norm((vw >> 24) & 0xFFu);
+            o_acc[0] = fma(float(v0.x), pv, o_acc[0]); o_acc[1] = fma(float(v0.y), pv, o_acc[1]);
+            o_acc[2] = fma(float(v1.x), pv, o_acc[2]); o_acc[3] = fma(float(v1.y), pv, o_acc[3]);
+            o_acc[4] = fma(float(v2.x), pv, o_acc[4]); o_acc[5] = fma(float(v2.y), pv, o_acc[5]);
+            o_acc[6] = fma(float(v3.x), pv, o_acc[6]); o_acc[7] = fma(float(v3.y), pv, o_acc[7]);
+        }
+    }
+#endif
+
+    uint part_idx = (m * 16u + q_head) * pc.num_splits + split_id;
+    uint o_base = part_idx * 256u + lane * 8u;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) o_wo.data[o_base + i] = o_acc[i];
+    if (lane == 0u) ml_wo.data[part_idx] = vec2(m_i, l_i);
+}

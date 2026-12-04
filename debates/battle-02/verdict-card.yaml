@@ -1,0 +1,98 @@
+idea_id: "battle-02-runtime-stack-and-looped-core-graph-fusion"
+verdict: "ACCEPT" # ACCEPT | REJECT | TEST_IN_PHASE_0 | DEFER
+winning_path: >-
+  Hardened Path A (Single-Runtime Tier 1 Mesa RADV Vulkan / ACO SPIR-V Fused Indirect Pipeline
+  [DEAD_ENDS #13]): 396 fused dispatches/token at 3-pass (298 at 2-pass steering: 8/local, 9/global,
+  keeping Fused_QKV_GEMV separate from Fused_RoPE_KVStore_TQ and merging Batched_DownProj L2 +
+  9.2 KB FP32 ReBAR CPU partials inside Layer L+1 Fused_LoopedCore_PreAttn with FP32 internal
+  accumulation); pre-recorded vkCmdDispatchIndirect + VK_KHR_buffer_device_address reading a 24 KB
+  GPU-mirrored ERT committed strictly at submit boundaries via a 34-68 MiB double-buffered VRAM
+  promotion staging ring; 6-layer Inkling-block submits on KDE Plasma 6 Wayland (6/8/10 submits for
+  2/3/4-pass, <=100 ms clockARB() watchdog) and 1 submit/token on headless TTY (<=200 ms watchdog)
+  with single-lane clockARB()-paced (~1 us backoff) glc/slc ReBAR polling; CPU-only 6.0-9.8 GiB
+  O_DIRECT io_uring MAP_HUGETLB pool outside Vulkan GTT + 64-128 MiB staging ring (<1.6% of 8 GiB
+  TTM GTT cap); and 4-wave ~8.5 KB Coop-LDS VK_KHR_cooperative_matrix FP16->FP32 prefill (M>=20)
+  using overflow-safe split 2^7 x 2^7 (DenormPreserve 16) or FP32 e4m3 rescaling. Path C (ROCm 7.2
+  hipGraph) is REJECTED; Path B (direct /dev/kfd PM4) is DEFERRED strictly to headless-only Phase 3
+  contingency gated on Phase 0 ACO failure.
+decisive_math_or_evidence: >-
+  (1) Once looped-core + batched-MoE op fusion cuts ~8,100 unfused nodes (~2,500 dispatches
+  [GUIDE §2.4]) to 396 dispatches/token (298 at 2-pass, 3.8x-5.0x below [GROUND_TRUTH §3 #2]'s
+  <1,500-2,000 cap) inside pre-recorded RADV PM4 Indirect Buffers, both Path A and Path B share the
+  exact same gfx1102 hardware compute-barrier floor (395 x 1.0-1.5 us = ~0.40-0.59 ms). Path A's
+  real total idle gap is ~0.42-0.61 ms headless (2.9%-4.2% of 14.6 ms 8k decode) and ~0.55-0.75 ms
+  Wayland 8-block (3.8%-5.2% @ 8k; 6.0%-8.2% @ 9.1 ms stacked - PASS <10%). Path B (/dev/kfd PM4)
+  saves only ~15-20 us/tok headless (0.10%-0.14%) or ~120-160 us/tok Wayland (0.8%-1.1%) while
+  exposing a no-iGPU desktop ([GROUND_TRUTH §1], [DEAD_ENDS #4]) to kfd_process_evict_queues()
+  storms and MES resets.
+  (2) Path C (ROCm 7.2 hipGraph) fails on dynamic Top-8 routing + 5600X ReBAR sync + variable
+  k in [6,8] + 2/3/4-pass switching: 48 host launches/param updates add 1.2-2.4 ms/tok (8.2%-24.7%
+  idle gap, FAIL <10%), loses -9.5% to -31.9% on single-token decode ([GUIDE §2.6]), burns
+  280-450 MiB VRAM (65-105 lost 4.273 MiB expert slots), and suffers hipHostMalloc failures /
+  mmap page-cache bloat ([GUIDE §2.6, §7]).
+  (3) Round 2 caught and fixed 7 critical Path A bugs: IEEE FP16 overflow in e4m3_scale*2^14
+  (4.0*16,384=65,536 > FP16_MAX 65,504 -> 0*INF=NaN; fixed via split 2^7*2^7 max 57,344 or FP32
+  rescale); Linux 8.0 GiB default TTM GTT cap breached by importing 9.8 GiB MAP_HUGETLB (fixed via
+  CPU-only pool + 64-128 MiB staging ring); 40-head QKV+RoPE+FWHT SIMD starvation (0.625 waves/SIMD)
+  and 1,152-wave down_proj barrier deadlock; async Q_PROMO LOCKED_IN_PASS use-after-evict ERT race
+  (fixed via 34-68 MiB double-buffered VRAM promo ring committed at submit boundaries); Wayland
+  60 Hz (16.6 ms) 1-submit stutter + unpaced PCIe coherent poll storm; 4.6 KB FP16 ReBAR partial
+  double-rounding (fixed via 9.2 KB FP32 partials, +0.37 us); and Coop-LDS accounting (~8.5 KB LDS,
+  ~28-30 TFLOPS realistic, neutralizing stock ROCm's +17.5%-21.7% TTFT gap).
+  (4) Verified 8 GB VRAM + 16 GB RAM residency: Headless 264k = 4.80 GiB VRAM (1,150 NVFP4) +
+  9.80 GiB CPU-only MAP_HUGETLB = 100% zero-NVMe (4.18 GiB free RAM); Wayland 264k = 2.20 GiB KWin
+  reserve + 2.95 GiB VRAM (706 NVFP4) + 6.00 GiB CPU-only MAP_HUGETLB = 1,925 experts (62.7% > 60%
+  oMLX knee [GUIDE §7]) with 6.95 GiB > 6.41 GiB locking all 12 core layers ([DEAD_ENDS #11]).
+minority_dissent_preserved: >-
+  Path B (Tier 2 direct /dev/kfd PM4 ring submission with compiled LLVM AMDGCN HSACO kernels)
+  retains concrete headless-only advantages that justify keeping it as an explicit Phase 3 escape
+  hatch ([GUIDE §3 Idea 1, §4 Phase 3]): deterministic raw ISA control over s_clause, non-temporal
+  SLC=1, GLC=1, native s_sleep for zero-PCIe-storm ReBAR polling, direct access to v_perm_b32 and
+  v_wmma_i32_16x16x16_iu4/iu8 if Battle #1's deferred prefill-only rotated INT4 branch is ever
+  promoted, and ~40-60 MiB lower runtime VRAM overhead (+10-14 expert slots). Escalate to Path B
+  (strictly headless multi-user.target, never daily Wayland) ONLY IF Phase 0 RGA/RGP proves an
+  unfixable Mesa RADV ACO regression: ScratchSize > 0, missing s_clause/slc, decode <216 GB/s
+  (<75% of 288 GB/s), RGP idle gap >10%, or Coop-LDS prefill >15%-20% slower than hipcc.
+hard_constraints_check:
+  vgpr_per_simd_under_128kb: true
+  vram_plus_ram_within_8gb_16gb: true
+  pcie_4x8_math_verified: true
+  no_igpu_desktop_safe: true
+expected_delta:
+  decode_tok_s: "63-71 tok/s @ 8k and 43-49 tok/s @ 264k VRAM-hit (78%-85% of 288 GB/s; 18-30 tok/s w/ DDR4 misses; 95-110+ tok/s w/ Levers 1 & 3); +9.5%-31.9% over Path C ROCm; within -0.1% (headless) to -1.1% (Wayland) of Path B PM4"
+  prefill_tok_s: "~28-30 TFLOPS via 4-wave ~8.5 KB Coop-LDS VK_KHR_cooperative_matrix (M>=20, FP32 acc, overflow-safe e4m3 rescale), closing stock ROCm's +17.5%-21.7% TTFT gap to <=8%-15%"
+  vram_delta_mb: -300 # -300 MiB runtime VRAM overhead vs Path C ROCm 7.2 (+50 MiB vs Path B /dev/kfd PM4; 34-68 MiB inside existing pool reserved for ERT promo staging)
+  quality_risk: "low"
+falsifiable_next_test: >-
+  <=2-hour Phase 0 gfx1102 RADV/ACO + RGP + Wayland verification harness under CachyOS headless
+  TTY (profile_standard DPM) and live KDE Plasma 6 Wayland ([GUIDE §9.1-9.3]):
+  (1) Static ISA & Numeric Gate: Compile batched_gate_up_swiglu.comp, fused_looped_core.comp,
+  rope_tq128_fwht.comp, and prefill_cooplds_wmma.comp via rga -s vk-offline --asic gfx1102 and
+  RADV_DEBUG=shaders,nocache. Pass: ScratchSize == 0 across all 4; VGPRs <= 48-64 (decode/core/TQ,
+  16 waves, 0 LDS) and <= 120 (4-wave Coop-LDS <=10 KB LDS, >=8 waves); confirmed s_clause +
+  global_load_b128 (decode), slc on Nontemporal prefill loads, glc on ReBAR poll; exhaustive
+  16x256 (e2m1, e4m3) unit test with 0 NaN/INF and 0 FTZ loss on 0x0200 (0.5) using split 2^7*2^7
+  or FP32 rescale (else lock normal-range integer unpack).
+  (2) RGP SQTT 396-Dispatch Timeline & Coop-LDS Parity: Replay 396 synthetic Inkling indirect
+  dispatches (1-submit headless + 8-block Wayland + 10% ReBAR misses) and capture RGP SQTT vs
+  hipcc 2x2 FP32-acc WMMA (M=32,64) and hipGraph dynamic-MoE replay (rocprofv3 --att). Pass: RADV
+  decode >=216 GB/s (>=75% of 288 GB/s), total RGP idle gap <=0.75 ms (<6% @ 8k, <8.5% @ 9.1 ms
+  stacked), Coop-LDS prefill >=26-28 TFLOPS (within <=15% of hipcc), and >=1.10x faster decode than
+  hipGraph.
+  (3) Wayland 60 Hz, ReBAR Poll & Staging Ring H2D Check: Under KDE Wayland (2.95 GiB VRAM pool +
+  6.00 GiB CPU-only MAP_HUGETLB + 128 MiB staging ring), run 500 tokens w/ clockARB()-paced ReBAR
+  poll (<=100 ms watchdog + 5 injected 250 ms stalls) and benchmark 547 MiB H2D staging copy
+  (compute shader vs VK_QUEUE_TRANSFER_BIT SDMA [DEAD_ENDS #8]). Pass: ReBAR wakeup <=5 us, 1-expert
+  5600X AVX2 + 9.2 KB FP32 partial <=180 us, H2D >=11.0 GB/s, 0 dropped Wayland frames (>16.6 ms),
+  0 amdgpu resets/evictions, 100% clean ERR_HOST_TIMEOUT recovery, and Cached/SwapFree delta ~0.
+  Escalation Trigger: Pivot strictly headless-only to Path B (/dev/kfd PM4) ONLY IF ACO fails any
+  hard ISA/idle-gap/bandwidth/parity gate above.
+new_dead_ends_to_log:
+  - "Folding 2^14 (16,384) directly into FP16 e4m3_scale for e2m1 bit-shift rescaling (e4m3_scale * 2^14 in FP16): overflows FP16_MAX (65,504) for every block with e4m3_scale >= 4.0 (E4M3 max = 448.0), turning 0.0 weights into 0.0 * +INF = NaN. Must split into 2^7 * 2^7 (448 * 128 = 57,344 < 65,504 under DenormPreserve 16) or rescale in FP32 / normal-range integer unpack."
+  - "Wholesale VK_EXT_external_memory_host import of the 6.0-9.8 GiB MAP_HUGETLB RAM expert pool on a 16 GB DDR4 Linux host ([GROUND_TRUTH §1]): breaches amdgpu TTM's 50%-RAM (8.0 GiB) default GTT cap (VK_ERROR_OUT_OF_HOST_MEMORY headless; starves KWin GTT on Wayland). Keep the 6.0-9.8 GiB O_DIRECT/io_uring pool strictly in CPU user-space RAM and map only a 64-128 MiB double-buffered Vulkan staging ring + 2 MiB ReBAR mailbox (<1.6% GTT)."
+  - "Fusing QKV_GEMV + RoPE + 128-pt Wave32 FWHT TurboQuant KV into 1 dispatch, or fusing Batched_MoE_Down_Reduce + ReBAR Wait + Cross-Pass Gate into 1 dispatch ([DEAD_ENDS #15]): 40-head 128-row QKV launches only 40/64 SIMD32s (0.625 waves/SIMD -> GDDR6 bus collapse); 1,152-wave down_proj exceeds gfx1102's 1,024 hardware wave slots (device-wide barrier deadlock). Keep Fused_QKV_GEMV separate from Fused_RoPE_KVStore_TQ and fold down_proj L2 + ReBAR reduction into Layer L+1 Fused_LoopedCore_PreAttn."
+  - "Async Q_PROMO VRAM evictions without submit-boundary commit on a GPU-mirrored 24 KB ERT fast path ([GUIDE §7 Rule 1]): creates a LOCKED_IN_PASS use-after-evict race overwriting live VRAM expert weights mid-GEMV and stale GPU L1/L2 ERT pointer reads. Must double-buffer promotions into a 34-68 MiB VRAM staging ring and commit ERT swaps + victim reclamation strictly at submit boundaries."
+  - "Monolithic 1-submit/token VkCommandBuffer (or unpaced coherent ReBAR polling / 500 ms spin watchdog) on KDE Plasma 6 Wayland, OR dynamic mid-command-buffer vkQueueSubmit splitting on runtime misses ([GROUND_TRUTH §1, §3 #2]): 1-submit (20-55 ms) drops 60 Hz (16.6 ms) Wayland frames on a no-iGPU host; unpaced glc/slc loops flood PCIe 4.0 x8 against 5600X WC writes; dynamic per-miss splits degenerate into 48 submits (1.20 ms ioctls, failing <10% idle gap). Use 6-layer Inkling-block indirect submits on Wayland (6/8/10 submits; 1 headless) + single-lane clockARB()-paced (~1 us backoff, <=100 ms Wayland / 200 ms headless watchdog) ReBAR poll."
+  - "Single-runtime ROCm 7.2 / hipGraph (Path C) as primary runtime for dynamic 3-tier Top-8 MoE on 8 GB RDNA 3 ([GUIDE §2.6]): fails <10% idle-gap ceiling (1.2-2.4 ms/tok host/update stalls across dynamic k in [6,8], 2/3/4-pass steering, and ReBAR sync), trails Mesa RADV by -9.5% to -31.9% on decode, burns 280-450 MiB VRAM (65-105 expert slots), and suffers hipHostMalloc failures and mmap page-cache bloat."
+  - "Premature Tier 2 direct /dev/kfd PM4 ring submission (Path B) as primary daily KDE Plasma 6 Wayland desktop runtime ([GUIDE §2.3, §3 Idea 1], [DEAD_ENDS #4]): saves only ~15-160 us/tok (0.1%-1.1%) over pre-recorded RADV PM4 IBs while exposing a no-iGPU desktop to kfd_process_evict_queues() storms and MES resets. Strictly headless-only Phase 3 contingency if ACO fails Phase 0 gates."
+  - "Downcasting 5600X AVX2 cold-expert ReBAR partials to 4.6 KB FP16 before router-weighted summation and 3x recursive cross-pass gating ([GUIDE §3 Idea 6]): compounds double-rounding drift across layers 6-17. Stream 9.2 KB FP32 partials (+0.37 us on PCIe 4.0 x8) and enforce FP32 internal accumulation inside fused looped-core shaders."

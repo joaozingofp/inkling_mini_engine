@@ -1,0 +1,104 @@
+idea_id: "battle-04-264k-attention-kv-compression-and-positional-bias"
+verdict: "ACCEPT" # ACCEPT | REJECT | TEST_IN_PHASE_0 | DEFER
+winning_path: >-
+  Dual-Profile Bit-Planed Rescaled Lloyd-Max TurboQuant KV + 16 MiB FP16 Anchor (128 sink + 384
+  recent tokens) from token 0 (K3/V3 = 1.591 GiB default/prose [1.193 GiB w/ 2-Pass Steering];
+  K4/V3 = 1.843 GiB Coding & 264k-NIAH profile; 1/(1-D_b) unbiased rescaling folded into planar
+  FP16 norms at store time; rejecting +1-bit QJL, K Q8_0/V Q4_0 past 32k & 32k compaction, Dual
+  Q4_0, V 2-bit, CPU DDR4 KV tiering, and permanent sparse eviction); executed 100% in the rotated
+  128-pt FWHT domain (1 forward FWHT on Q, 0 inner-loop inverse FWHTs, 1 inverse FWHT on final O
+  in SplitK_LSE_Reduce); gfx1102 Decode Split-KV (S=64 @ 64k-264k / S=16 @ <=16k, 3:1 GQA shared
+  loads, bit-planed 3 x uvec4 codes + 128 B planar norms on P=64-tok pages, 4-SGPR FP16 codebook +
+  v_dot2_f32_f16, <=48 VGPRs / 16 waves/SIMD32, 0 LDS, 0 scratch, +0 dispatches beyond 396/tok);
+  Prefill M_chunk=8,192 FlashAttention-2 (Bc=32, 4 waves/SIMD32, <=116-120 VGPRs, 0 scratch, FP32
+  online-softmax & WMMA accumulators [DEAD_ENDS #10], 32 MiB active rotated FP16 K/V inside Battle
+  #3's 102.6 MiB workspace, tiled at Q_sub=128-256 submits on KDE Wayland to prevent 873 ms KWin
+  freezes / amdgpu TDR and monolithic headless); amended int32-distance / FP32 on-the-fly
+  relative-position bias (0 B bias VRAM, amending [DEAD_ENDS #6] to ban FP16 distance casts); and
+  ONE Bidirectional 2 MiB-Aligned VkDeviceMemory Unified VRAM Arena (exact 4.40 GiB Wayland / 6.25
+  GiB Headless) growing 2 MiB-packed KV slabs vs homogeneous 4.273 MiB NVFP4 experts from opposite
+  ends at submit boundaries ([DEAD_ENDS #21]), reclaiming +365 NVFP4 VRAM slots at 8k (+330 at 32k)
+  with 0 vkAllocateMemory calls.
+decisive_math_or_evidence: >-
+  (1) Key Variance & Linear-Algebra Refutation of +1-Bit QJL: After 128-pt randomized FWHT,
+  folding 1/(1-D_b) into planar FP16 norms makes Lloyd-Max strictly unbiased with inner-product
+  variance D_b/(128*(1-D_b)) vs (b-1)+1 QJL's (pi/2)*D_{b-1}/128: Rescaled K3 (0.000280) beats
+  2b+1b QJL (0.000524-0.001442) by 1.87x-5.16x lower variance, and Rescaled K4 (0.0000749) beats
+  3b+1b QJL (0.000154-0.000424) by 2.06x-5.66x while saving 31 MiB VRAM and 6 VGPRs in decode
+  (dropping 60 -> <=48 VGPRs = 16 waves/SIMD32). Moreover, true QJL requires independent S_qjl !=
+  H_rand, making single-pass Prefill FA-2 S=Q'*K'^T mathematically impossible without doubling
+  Q*K^T FLOPs (+1,713 TFLOPs at 264k) or running 2 FWHTs per key.
+  (2) Exact 264,192-Token VRAM & 16 GB RAM Budget (Fixing +128-164 MiB Phantom VRAM & Battle #1-#3
+  1.45 GiB Approx): Exact fixed VRAM is 3.60 GiB Wayland / 1.75 GiB Headless -> Unified Arena =
+  4.40 GiB Wayland / 6.25 GiB Headless (not 4.53-4.56 / 6.38-6.41 GiB). Exact K3/V3 + 16 MiB FP16
+  anchors = 1.591 GiB (K4/V3 = 1.843 GiB). Wayland 264k holds 673 (K3/V3) / 613 (K4/V3) NVFP4 VRAM
+  slots -> combined prefill NVFP4 = 1,703 / 1,643 > 1,536 core experts (0x 3-pass NVMe re-reads!).
+  Headless 264k holds 1,116 / 1,056 VRAM slots + 9.94 / 10.19 GiB CPU-only MAP_HUGETLB RAM = 100%
+  zero-NVMe (4.04 / 3.79 GiB free DDR4). At 8k (0.066 GiB KV), Dual-End Arena reclaims +365 NVFP4
+  slots (1,481 Headless = 96.4% core; 1,038 Wayland = 67.6% core). K Q8_0/V Q4_0 (3.275 GiB, -407
+  slots), Dual Q4_0 (2.268 GiB, -166 slots), and CPU DDR4 KV tiering (135-147 ms/tok PCIe wall =
+  ~7 tok/s) fail hard ceilings.
+  (3) gfx1102 Decode VALU Wall, Prefill Dual-Ceiling & Wayland TDR: At 288 GB/s GDDR6, 3.125 bpe
+  arrives at 23.04 G-wave-elems/s -> hard 7.36 single-issue VALU/elem ceiling; sequential 3-bit
+  cross-word shifts + FP32 FMA (~8+ VALU/elem) stall decode, whereas bit-planed 3 x uvec4 + 4-SGPR
+  FP16 codebook + v_dot2_f32_f16 uses ~5.5 VALU/elem at S=64 (8-16 waves/SIMD32 vs 2-4 wave
+  starvation at S=16-32). In Prefill FA-2, Br=64/Bc=64 spills to 128-132 VGPRs (>120 ceiling
+  [DEAD_ENDS #1]) and 3 waves/SIMD32; Bc=32 holds <=116-120 VGPRs / 0 scratch at 4 waves/SIMD32
+  (~29-33 TFLOPS). Because 1 final M_chunk=8,192 global visit = 26.18 TFLOPs (~873 ms = 52x a
+  16.6 ms Wayland frame), Q_sub=128-256 Wayland submits (~14-28 ms/submit) are mandatory to prevent
+  KWin freezes & amdgpu TDR resets ([DEAD_ENDS #22]).
+  (4) Mandatory Amendment to [DEAD_ENDS #6]: IEEE FP16 loses exact integers past 2,048 and
+  overflows FP16_MAX (65,504) to +INF -> NaN past 65k; dist=q_pos-k_pos MUST execute in int32 and
+  relative-position bias in FP32 directly onto FP32 S accumulators (0 B bias VRAM).
+minority_dissent_preserved: >-
+  (1) algo-hacker's non-destructive Quest 4-bit rotated [k_min, k_max] page-bounding-box Top-25%
+  decode selector (+33 MiB = -8 NVFP4 slots, 128 B/page, guaranteed upper bound rather than lossy
+  centroids, cutting 264k KV scan from 7.2-8.3 ms to 1.9-2.2 ms for +30%-35% 264k tok/s) is
+  preserved strictly as an opt-in >=128k fast-skim profile gated on >=92% 264k NIAH under the
+  Max-2-Lossy-Levers rule (never stacked with 2-Pass Steering on retrieval).
+  (2) Two valid 4-wave/SIMD32 Bc=32 Prefill FA-2 tiles survive Navi 33's 128 KB VGPR / 128 KB WGP
+  LDS / 32 KiB CU L0 limits: kernel-architect's Br=64, Bc=32 (~13 KiB padded KV+P LDS, 2 WGs/CU =
+  exact 32 KiB L0 Q fit, <=112 VGPRs) vs silicon-redteamer's Br=128, Bc=32 (47.5 KiB bank-padded
+  Q+KV+P LDS, 1 WG/CU, 2x less KV unpack/wave, <=116 VGPRs) - settled directly by a 15-minute
+  Phase 0 RGP A/B benchmark.
+  (3) Retain (b-1)+1 QJL strictly as a Phase 0 empirical ablation control in case real Inkling 2
+  Mini rotated Key distributions exhibit extreme non-Gaussian heavy tails post-FWHT.
+hard_constraints_check:
+  vgpr_per_simd_under_128kb: true
+  vram_plus_ram_within_8gb_16gb: true
+  pcie_4x8_math_verified: true
+  no_igpu_desktop_safe: true
+expected_delta:
+  decode_tok_s: "8k: +365 VRAM NVFP4 slots (96.4% Headless / 67.6% Wayland core in VRAM -> 63-71 tok/s near-zero miss); 264k: 43-48 tok/s K3/V3 (40-46 tok/s K4/V3; 56-64 tok/s opt-in Quest Top-25%) Headless VRAM-hit & 22-34 tok/s Wayland (vs ~7 tok/s CPU PCIe KV or thrash under Q8/Q4)"
+  prefill_tok_s: "~29-33 effective TFLOPS on 264k causal global FlashAttention-2 (3,426-3,592 TFLOPs = ~104-124 s, <=10%-12% overhead vs FP16-KV, 0 Wayland TDR freezes via Q_sub=128-256 submits)"
+  vram_delta_mb: -1724 # -1,724 MiB vs K Q8_0/V Q4_0 (3.275 vs 1.591 GiB) and -693 MiB vs Dual Q4_0 at 264k; +144 MiB exact audit vs Battle #1-#3 approximate 1.45 GiB; dynamically reclaims +1,563 MiB (+365 NVFP4 slots) at 8k via Dual-End Arena
+  quality_risk: "low"
+falsifiable_next_test: >-
+  <=2-hour Phase 0 gfx1102 Attention, 264k Bias, Wayland TDR & Unified Arena verification suite on
+  RX 7600 + CachyOS ([GUIDE §9.1-9.5]):
+  (1) RGA + RADV_DEBUG=shaders + RGP SQTT ISA & Bandwidth Gate: Compile bit-planed S=64 3:1 GQA
+  FlashDecode_SplitK (v_dot2_f32_f16), SplitK_LSE_Reduce_InvFWHT, and BOTH Bc=32 Prefill FA-2
+  variants (Br=64x32 L0-Q vs Br=128x32 LDS-Q) via rga -s vk-offline --asic gfx1102 and
+  RADV_DEBUG=shaders,nocache. Pass: ScratchSize == 0 on all kernels; Decode Split-KV VGPRs <= 48
+  (16 waves/SIMD32), LDS == 0, >=216 GB/s (>=75% of 288 GB/s, <=7.8 ms across 8 global visits @
+  264k); winning Bc=32 FA-2 VGPRs <= 120, 4 waves/SIMD32, >=28-30 TFLOPS at chunk_start=256k
+  (<=12% overhead vs FP16-KV), and 0 NaN/INF on q_pos=264,191 int32/FP32 bias (max_abs_err <1e-4).
+  (2) Wayland 264k Prefill TDR & Dual-End 2 MiB Arena Growth Stress: Under live KDE Plasma 6
+  Wayland (exact 4.40 GiB arena), run M_chunk=8,192 FA-2 at chunk_start=256k across Q_sub in
+  {128, 256, 512} and grow context 8k -> 264,192 across 807 2 MiB slab expansions. Pass: Q_sub=128
+  or 256 keeps CS job <=28 ms with 0 amdgpu resets/TDRs/KWin freezes; 0 vkAllocateMemory calls,
+  +365 NVFP4 slots active at 8k shrinking cleanly to 673 (K3/V3) / 613 (K4/V3) at 264k with 0 ERT
+  corruption ([DEAD_ENDS #21]).
+  (3) 264k Quality Ablation Gate: Evaluate 4-needle 264k RULER/NIAH + HumanEval+ + WikiText-2 on
+  K3/V3, K4/V3, K(3+1 QJL)/V3, Dual Q4_0, and opt-in Quest25 (all w/ 128-sink + 384-recent FP16).
+  Pass: K4/V3 >=95% 264k NIAH & KL <=0.015 (beating K 3+1 QJL); K3/V3 >=92% NIAH & KL <=0.025 (if
+  K3/V3 <90% NIAH, promote K4/V3 to universal default).
+new_dead_ends_to_log:
+  - "AMENDMENT TO DEAD_END #6 ([GUIDE §3 Idea 7]): Computing on-the-fly relative-position distance (dist = q_pos - k_pos) or bias arithmetic in FP16 breaks past 2,048 tokens (FP16 exact integer ceiling) and overflows FP16_MAX (65,504) to +INF -> NaN past 65k context. Keep 3 GB dense F32 bias tables banned, AND mandate int32 distance + FP32 on-the-fly bias added directly into FP32 S accumulators (0 B VRAM)."
+  - "Using (b-1)-bit MSE + 1-bit QJL on Keys at 3-4 bits instead of unbiased rescaled Gaussian Lloyd-Max (1/(1-D_b) folded into planar FP16 norms): QJL suffers 1.87x-5.66x higher Key logit variance, wastes 31 MiB VRAM and 6 decode VGPRs (dropping 16 -> 14 waves/SIMD32), and breaks single-pass Prefill FlashAttention-2 S=Q'*K'^T because independent S_qjl != H_rand doubles Q*K^T FLOPs (+1,713 TFLOPs at 264k) or requires 2 FWHTs per key."
+  - "K Q8_0 / V Q4_0 past 32k (3.275 GiB, -407 VRAM slots), Dual Q4_0 (2.268 GiB, -166 slots), short-context unrotated K Q8_0/V Q4_0 + 32k compaction (double-quantizes tokens 0..32k, wastes 50 slots, duplicates shaders), V 2-bit quantization (3.4x worse MSE corrupting sharp needle retrievals), CPU DDR4 KV tiering (135-147 ms/tok PCIe wall = ~7 tok/s), and permanent sparse KV eviction (H2O/SnapKV irreversibly destroys 264k needles)."
+  - "Sequential bit-packed 3-bit KV codes (32 % 3 != 0 cross-word straddling) + scalar FP32 decode unpack, OR S = 16-32 Decode Split-KV at 264k on gfx1102: 3.125 bpe hits a 7.36 single-issue VALU/elem ceiling at 288 GB/s GDDR6 (turning scalar FP32 unpack VALU-bound), and 8 KV heads x S=16-32 launches only 2-4 waves/SIMD32. Mandate bit-planed 3 x uvec4 codes + 128 B planar norms + 4-SGPR FP16 codebook + v_dot2_f32_f16 (~5.5 VALU/elem, <=48 VGPRs, 0 LDS) with S=64 at 64k-264k."
+  - "Prefill FlashAttention-2 with Br=64, Bc=64 (128-132 VGPRs/wave > 120 ceiling [DEAD_ENDS #1] and 3 waves/SIMD32 LDS throttle) OR 8-wave/SIMD32 L0-streamed Q on gfx1102 (4 WGs/CU x 16 KiB Q = 64 KiB = 2x Navi 33's 32 KiB CU L0 cache, thrashing Q to L1/L2). Mandate Bc=32 at 4 waves/SIMD32 (<=116-120 VGPRs, 0 scratch; Phase 0 A/B of Br=64x32 L0-Q vs Br=128x32 LDS-Q)."
+  - "Monolithic M_chunk=8,192 global prefill FlashAttention-2 vkQueueSubmit at 264k on KDE Plasma 6 Wayland ([GROUND_TRUTH §1], [DEAD_ENDS #22]): one final global visit executes 26.18 TFLOPs (~873 ms = 52x a 16.6 ms 60 Hz frame; ~7 s across 8 visits), freezing KWin and risking amdgpu 10 s TDR reset. Must sub-tile Wayland global prefill attention at Q_sub=128-256 query rows per submit (~14-28 ms/submit; monolithic headless only)."
+  - "Static 264k global KV VRAM partitioning or over-budgeting Unified VRAM Arena to 4.53-4.56 GiB Wayland / 6.38-6.41 GiB Headless: static partitioning wastes +365 NVFP4 expert slots at 8k; exact remaining VRAM after 3.60 GiB Wayland / 1.75 GiB Headless fixed reserves is strictly 4.40 GiB Wayland / 6.25 GiB Headless inside ONE Bidirectional 2 MiB-aligned VkDeviceMemory BDA arena."
+  - "Using mean page centroids for block-sparse KV selection or stacking Quest Top-25% with 2-Pass Steering on retrieval: mean centroids cancel opposite-sign needles inside 64-tok pages (must use per-dim 4-bit [k_min, k_max] bounding boxes), and stacking >2 lossy levers breaches the 264k recall guardrail."

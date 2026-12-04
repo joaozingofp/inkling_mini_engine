@@ -1,0 +1,35 @@
+#ifndef QWEN4_DELTANET_MATH_GLSLH
+#define QWEN4_DELTANET_MATH_GLSLH
+
+// Canonical FP32 Gated DeltaNet single-row recurrence helper.
+// Shared verbatim by gated_deltanet_decode.comp and gated_deltanet_rollback_commit.comp
+// to guarantee strict 0-ULP (memcmp == 0) MTP rollback equivalence vs M=1 sequential decode.
+//
+// Wave32 ownership: each lane l in [0..31] owns 4 contiguous d_k floats (4*l .. 4*l+3)
+// of state row S[dv, 0..127] (row-major [H_v=32, d_v=128, d_k=128], 2.0 MiB/layer).
+// Exact FMA order:
+//   1) s_dec = alpha * s_row
+//   2) v_pred = subgroupAdd(fma(s_dec.x, k.x, fma(s_dec.y, k.y, fma(s_dec.z, k.z, s_dec.w * k.w))))
+//   3) delta = beta * (v_scalar - v_pred)
+//   4) s_row = fma(vec4(delta), k, s_dec)
+
+void deltanet_update_row(inout vec4 s_row, vec4 k_vec, float alpha, float beta, float v_val) {
+    vec4 s_dec = s_row * alpha;
+    float p = s_dec.w * k_vec.w;
+    p = fma(s_dec.z, k_vec.z, p);
+    p = fma(s_dec.y, k_vec.y, p);
+    p = fma(s_dec.x, k_vec.x, p);
+    float v_pred = subgroupAdd(p);
+    float delta = beta * (v_val - v_pred);
+    s_row = fma(vec4(delta), k_vec, s_dec);
+}
+
+float deltanet_query_row(vec4 s_row, vec4 q_vec) {
+    float o = s_row.w * q_vec.w;
+    o = fma(s_row.z, q_vec.z, o);
+    o = fma(s_row.y, q_vec.y, o);
+    o = fma(s_row.x, q_vec.x, o);
+    return subgroupAdd(o);
+}
+
+#endif

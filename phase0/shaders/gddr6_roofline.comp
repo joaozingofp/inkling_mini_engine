@@ -1,0 +1,42 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+// Empirical Memory Hierarchy Roofline Sweep (64 KB -> 256 MB) on RX 7600 (gfx1102)
+// Measures L2 (2 MB), Infinity Cache (32 MB), and GDDR6 (288 GB/s) streaming ceilings using uvec4 bursts.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf {
+    uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Uvec4Out {
+    uvec4 data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint num_uvec4;    // working set size in 16B elements
+    uint iters;        // repeat count over working set
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    Uvec4Buf src = Uvec4Buf(pc.src_addr);
+    Uvec4Out dst = Uvec4Out(pc.dst_addr);
+
+    uvec4 acc0 = uvec4(0u);
+    uvec4 acc1 = uvec4(0u);
+    uint mask = pc.num_uvec4 - 1u; // power-of-2 working set
+
+    for (uint it = 0u; it < pc.iters; ++it) {
+        for (uint i = gid; i < pc.num_uvec4; i += stride * 2u) {
+            acc0 ^= src.data[i & mask];
+            acc1 ^= src.data[(i + stride) & mask];
+        }
+    }
+    if ((acc0.x ^ acc1.x) == 0xDEADBEEFu) {
+        dst.data[gid] = acc0 ^ acc1;
+    }
+}

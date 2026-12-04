@@ -1,0 +1,110 @@
+idea_id: "battle-05-algorithmic-stacking-prompt-lookup-silicon-tuning-and-moonshots"
+verdict: "ACCEPT" # ACCEPT | REJECT | TEST_IN_PHASE_0 | DEFER
+winning_path: >-
+  Final Battle #5 Layer atop Battle #1-#4's 0.000-weight-KL engine:
+  (1) Strict Max-2-Lossy-Levers Task Profile Matrix ([DEAD_ENDS #39]) with session-scoped pass
+  depth (upward 2->3 mid-session BANNED; downward-only 3->2 valid at submit boundary only via a
+  dedicated 2 MiB slab chain for global visits 6..7): Coding/Hard-Reasoning/264k-NIAH locked to
+  3-Pass + K4/V3 (1.843 GiB; ResSkip OFF or Wayland disk-only w<0.04; Wayland 4-Pass Boost capped
+  at <=192k for K4/V3 or K3/V3 1.989 GiB to 264k so 1,607 > 1,536 core lock holds); Long-Form Prose
+  locked to 2-Pass Steering (+23.2% 8k / +26.6% 264k decode, +93-95 NVFP4 slots) + K3/V3 (1.193
+  GiB) + Wayland ResSkip (k in [6,8], skipped_disk_count wired [DEAD_ENDS #32]) reaching 93-100
+  tok/s stock / 99-107 tok/s OC @ 8k; >=128k Fast-Skim locked to 3-Pass + K3/V3 + opt-in Quest
+  4-bit BBox Top-25% (NO 2-Pass!).
+  (2) ACCEPT Two-Stage Causality-Gated Zero-VRAM Prompt-Lookup ([GUIDE §8 Lever 7], [DEAD_ENDS #5]):
+  Core-0 <=2 MiB L3 suffix matcher (L_match >= 5-6) + EWMA Macro-Gate (h_vram >= 0.88-0.92,
+  disk_miss <= 1%-2%, geometric alpha_ewma >= 0.55 for M<=3 / >=0.65 for Headless M=4) + On-GPU
+  Micro-Gate inside Fused_PostAttn_Router_ERT truncating active_M=m on any draft LOC_DISK_ONLY hit
+  with mandatory O(1) KV pointer rollback across Layers 0..L-1; capped at M_max=3 Wayland / M_max=4
+  Headless via ONE unified <=68-72-VGPR (14 waves/SIMD32, 0 LDS, 0 scratch) masked 16(N)x4(M)
+  non-WMMA tiny-GEMM + 5-core AVX2 RAM misses (M x 9.2 KB FP32 ReBAR partials) inside pre-recorded
+  6-layer Wayland indirect CB_VERIFY_M3/M4 (+0 dispatches, 0.000 KL).
+  (3) ACCEPT Lever 5 Physical Silicon Tuning strictly via targeted OverDrive mask (default | 0x4000,
+  e.g. 0xfffd7fff / LACT safe OD - NEVER blind 0xffffffff), RX 7600 GDDR6 2,350-2,400 MHz (-25 MHz
+  below peak monotonic GB/s + 15-30 min 6 GiB SHA-256 thermal soak defeating silent EDC retries),
+  core undervolt (<90 C hotspot), and 5600X DDR4 XMP/1:1 FCLK (1-hr y-cruncher VT3, 0 WHEA/MCE).
+  (4) REJECT Lever 6 Domain Expert Pruning (128->76) as default 4.5-bpw path (DEFER cloud-only
+  niche) and DEFER Idea 9 Sticky-Expert Router LoRA to cloud Phase 3 R&D (vram_affinity_beta locked
+  0.0 default).
+decisive_math_or_evidence: >-
+  (1) LM-Head & Outer-Layer Amdahl Correction on 2-Pass Steering ([GUIDE §8 Lever 1]): Dropping
+  Pass 2 removes 12 NVFP4 core visits (~0.593-0.60 GB/tok) but leaves the invariant 0.62 GiB
+  (0.666 GB) Q8 LM head and outer layers L0-5/L18-23 (incl. 0.263 GB MXFP8) untouched: active
+  weights drop 3.16 -> 2.57 GB/tok (+23.2% @ 8k / +26.6% @ 264k decode, NOT flat +33.3%; prefill
+  remains ~+31%-33%). Stacked 8k Prose (2-Pass + ResSkip k_eff=6.3 + 8k KV = 2.44-2.48 GB/tok)
+  yields 93-100 tok/s stock / 99-107 tok/s OC @ 80%-85% bus (refuting inflated 110-118 tok/s).
+  (2) Exact 4-Pass Wayland Core-Lock Proof ([DEAD_ENDS #11, #38]): Inside Wayland's exact 4.40 GiB
+  Unified Arena, 4-Pass K4/V3 (10 global visits = 2.304 GiB KV) leaves 502 VRAM slots - 40 prefill
+  staging/alias = 462 + 1,070 RAM = 1,532 < 1,536 core experts (breaches 6.41 GiB core lock!).
+  Wayland 4-Pass >192k must use K3/V3 (1.989 GiB -> 1,607 > 1,536 safe); Headless handles 4-Pass
+  K4/V3 to 264k (10.65 GiB RAM, 3.33 GiB free, 0% NVMe).
+  (3) Exact Geometric Prompt-Lookup Math ([GUIDE §8 Lever 7], [DEAD_ENDS #5]): Autoregressive
+  verification has geometric expectation E[tok]=(1-alpha^M)/(1-alpha) (NOT linear 1+(M-1)*alpha,
+  which understated M=4 alpha_min by 1.9x-2.1x: 0.26 vs 0.49 @ 8k and 0.18 vs 0.37-0.38 @ 264k).
+  With dense+KV amortized 1.00x (45.6% @ 8k, 63.7% @ 264k) and verbatim overlap rho~0.40-0.45, M=3
+  needs alpha_min=0.43-0.48 (8k) / 0.32-0.36 (264k) for 1.67x-1.97x bursts (2.08x-2.23x M=4
+  Headless); M=4 fails on Wayland (>2.9x cost + >16.6 ms frames). Splitting M_e=1 GEMV vs M_e>=2
+  tiny-GEMM wastes +96 dispatches (+144 us); unified <=68-VGPR masked tiny-GEMM keeps 396
+  dispatches/step, and mid-step LOC_DISK_ONLY abort requires O(1) KV rollback across Layers 0..L-1.
+  (4) Lever 6 & Idea 9 True-Size & Trainability Falsification ([DEAD_ENDS #11, #38]): At locked
+  4.273/7.832 MiB sizes, 40% pruning (128->76-77 experts) still weighs 8.66-8.79 GiB (+1.09 GiB
+  dense = 9.75-9.88 GiB), overflowing Headless 264k VRAM (4.66 GiB) by +4.00-4.13 GiB and Wayland
+  (2.81 GiB) by +5.85-5.98 GiB (falsifying [GUIDE §8 Lever 6]'s 5.0-5.5 GB 8 GB fit claim unless
+  crushed to ~2.5-bit). Both Lever 6 QLoRA healing and Idea 9 48-visit router backprop exceed local
+  8 GB VRAM / 16 GB DDR4 and require cloud GPUs while Headless already achieves 0% NVMe unpruned.
+  (5) Lever 5 Linux Safety: Blind amdgpu.ppfeaturemask=0xffffffff enables experimental RDNA 3
+  GFXOFF/stutter bits risky on no-iGPU Wayland desktops; targeted OD mask (default | 0x4000) +
+  monotonic GB/s + SHA-256 burn-in (-25 MHz backoff) + 1-hr y-cruncher VT3 (0 WHEA on non-ECC DDR4)
+  locks +4.4%-6.7% universal decode, +8%-15% sustained prefill, and +15%-25% AVX2 cold-miss uplift
+  at 0.000 KL.
+minority_dissent_preserved: >-
+  (1) kernel-architect's Idea 9 (Sticky-Expert Router LoRA) cloud-R&D upside: unlike Lever 6
+  pruning, Idea 9 preserves 100% of all 3,072 experts and requires zero engine changes (FP16
+  routers are already PINNED_STATIC); if cloud training raises token-to-token overlap rho from
+  0.45 -> 0.80 without syntax-transition regressions (HumanEval+ drop <=1.0%), it shrinks M=3
+  unique experts from 16.2 -> 11.2, compounding Lever 7 Prompt-Lookup from 1.7x -> 2.1x+ and
+  cutting Wayland cold misses. Preserved as DEFER (post-engine cloud Phase 3 R&D).
+  (2) algo-hacker's downward-only 3-Pass -> 2-Pass mid-session transition (+398-461 MiB = +93-108
+  NVFP4 VRAM slots) is preserved conditionally ONLY IF Battle #4's 2 MiB KV slab allocator isolates
+  global visits 6..7 on an independent 2 MiB slab chain (zero compaction cost).
+  (3) algo-hacker's zero-training vram_affinity_beta router bias stays strictly 0.0 default (to
+  preserve deterministic greedy parity across Wayland/Headless and avoid looped-core domain
+  lock-in) and is permitted only as an isolated Phase 0 ablation (reject if KL >0.015 or
+  HumanEval+ drop >0.5%).
+hard_constraints_check:
+  vgpr_per_simd_under_128kb: true
+  vram_plus_ram_within_8gb_16gb: true
+  pcie_4x8_math_verified: true
+  no_igpu_desktop_safe: true
+expected_delta:
+  decode_tok_s: "Coding (3P+K4/V3+OC): 71-77 tok/s @ 8k, 46-49 Headless / 24-34 Wayland @ 264k (+1.5x-2.0x verbatim edits/RAG via Lever 7 M<=3/4); Prose (2P+K3/V3+ResSkip+OC): 99-107 tok/s @ 8k (93-100 stock), 64-74 Headless / 30-44 Wayland @ 264k; Fast-Skim (3P+K3/V3+Quest25+OC): 60-68 Headless / 28-38 Wayland @ 264k"
+  prefill_tok_s: "+8%-15% sustained 264k prefill via Lever 5 core undervolt/fan curve (holding >=2.55-2.60 GHz); +31%-33% end-to-end prefill on Prose profile via 2-Pass Steering"
+  vram_delta_mb: -398 # -398 MiB global KV freed on 2-Pass K3/V3 Prose profile (+93-95 NVFP4 VRAM slots); 0 MiB VRAM cost for Lever 5 OC & Lever 7 Prompt-Lookup; +33 MiB (-8 slots) only if opt-in Quest25 enabled
+  quality_risk: "low"
+falsifiable_next_test: >-
+  <=2-hour Phase 0 Battle #5 Verification Suite on RX 7600 + Ryzen 5 5600X CachyOS ([GUIDE §9.1-9.5]):
+  (1) Lever 5 EDC/ECC & DDR4 Stability Gate: Enable targeted OD mask (default | 0x4000, NOT
+  0xffffffff) via LACT/sysfs; sweep GDDR6 2250..2400 MHz (+25 MHz) running 4-6 GiB streaming GB/s +
+  15-min SHA-256 VRAM thermal burn-in (<90 C hotspot) + 1-hr y-cruncher VT3 on 5600X DDR4 XMP/1:1
+  FCLK. Pass: Lock highest monotonic clock - 25 MHz (>=+4.0% GB/s, >=245 GB/s decode util), 0
+  SHA-256 mismatches, 0 amdgpu/MCE/WHEA dmesg errors, >=+12%-15% faster 5600X AVX2 NVFP4 cold miss
+  (<=130 us).
+  (2) Prompt-Lookup M=1..4 Unified Tiny-GEMM & Causality Gate: Compile router_compact_m4.comp and
+  unified masked batched_tinygemm_m4.comp via rga -s vk-offline --asic gfx1102 + RADV_DEBUG=shaders
+  (Pass: ScratchSize == 0, VGPRs <= 72, LDS == 0). Replay real 64k-264k code-edit/RAG + novel-prose
+  traces at M in {1,2,3,4} under Headless & live KDE Wayland. Pass: M=3 achieves >=1.45x (8k) /
+  >=1.70x (264k) verbatim speedup with 0.000 KL (bit-exact match incl. 0..L-1 KV rollback on
+  LOC_DISK_ONLY abort), 0 speculative NVMe reads, 0 dropped 60 Hz Wayland frames, <=2% novel-prose
+  regression; confirm M=4 loses on Wayland.
+  (3) Stacking Safety Matrix Quality & Core-Lock Gate: Evaluate Coding (3P+K4/V3), Prose
+  (2P+K3/V3+ResSkip+OC), Fast-Skim (3P+K3/V3+Quest25), and Wayland 4-Pass K3/V3 on WikiText-2, 164
+  HumanEval+, 200 MATH-500, and 264k 4-needle NIAH. Pass: Coding KL <=0.015, HumanEval+ drop <=0.8%,
+  NIAH >=95%; Prose >=95 tok/s @ 8k, KL <=0.05, delta-PPL <=+0.50; Fast-Skim NIAH >=92%; Wayland
+  4-Pass K3/V3 0x core NVMe re-reads (1,607 > 1,536).
+new_dead_ends_to_log:
+  - "Claiming flat +33.3% 2-Pass Steering decode speedup or 110-118 tok/s unstacked 8k decode by applying 0.75x to the invariant 0.62 GiB (0.666 GB) Q8 LM head and outer MXFP8 layers ([GUIDE §8 Lever 1]): dropping Pass 2 removes only ~0.593-0.60 GB/tok (3.16 -> 2.57 GB/tok = +23.2% @ 8k / +26.6% @ 264k decode; prefill remains ~+31%-33%). Stacked 8k Prose (2-Pass + ResSkip) yields 93-100 tok/s stock / 99-107 tok/s OC."
+  - "Mid-sequence upward 2-Pass -> 3-Pass switching, OR downward 3-Pass -> 2-Pass VRAM reclaim over interleaved 8-visit 400 KiB KV super-blocks, OR Wayland 264k 4-Pass Boost with K4/V3 ([GUIDE §8 Lever 1], [DEAD_ENDS #11, #38]): upward 2->3 exposes unpopulated KV holes on global visits 6..7; downward 3->2 reclaim requires isolating visits 6..7 on an independent 2 MiB slab chain; Wayland 4-Pass K4/V3 (2.304 GiB KV) leaves 462+1,070 = 1,532 < 1,536 core slots (cap Wayland 4-Pass K4/V3 <=192k or use K3/V3 1.989 GiB -> 1,607 slots)."
+  - "Using linear 1 + (M-1)*alpha for speculative Prompt-Lookup break-even, OR pre-step-only LOC_VRAM_SLOT gating without on-GPU intra-step abort + 0..L-1 KV rollback, OR Prompt-Lookup M >= 4 on Wayland, OR splitting M_e=1 GEMV vs M_e>=2 tiny-GEMM dispatches ([GUIDE §8 Lever 7], [DEAD_ENDS #5, #22]): autoregressive acceptance is geometric (1-alpha^M)/(1-alpha) (M=4 alpha_min is 0.49 @ 8k / 0.38 @ 264k, not 0.26/0.18); pre-step LOC_VRAM_SLOT checking is causally impossible and EWMA-only leaks Wayland NVMe stalls; M=4 exceeds 2.9x cost on Wayland; split dispatches waste +96 dispatches (+144 us) vs ONE unified <=68-72-VGPR masked tiny-GEMM."
+  - "Blind amdgpu.ppfeaturemask=0xffffffff on CachyOS Wayland desktops OR unverified GDDR6 overclocking without monotonic GB/s + SHA-256 burn-in / non-ECC DDR4 WHEA soak ([GUIDE §8 Lever 5]): 0xffffffff enables unstable experimental RDNA 3 GFXOFF/stutter bits on no-iGPU Wayland; unverified GDDR6 >2,350-2,400 MHz triggers silent EDC retry slowdowns (-5% to -15%) and bit-flips. Use targeted OD mask (default | 0x4000, e.g. 0xfffd7fff), -25 MHz backoff from monotonic SHA-256-clean peak, and 1-hr y-cruncher VT3 (0 MCE/WHEA)."
+  - "Claiming 40% Domain Expert Pruning (128 -> 76-77 experts, [GUIDE §8 Lever 6]) fits 100% inside 8 GB VRAM at native 4.5-bpw NVFP4 / 8.25-bpw MXFP8, OR attempting local QLoRA / Idea 9 48-visit router LoRA training on 8 GB VRAM + 16 GB DDR4 ([DEAD_ENDS #11, #38]): 76-77 pruned experts still weigh 8.66-8.79 GiB (+1.09 GiB dense = 9.75-9.88 GiB, overflowing 4.66 GiB Headless / 2.81 GiB Wayland 264k VRAM by +4.00-5.98 GiB without ~2.5-bit degradation), and 48-visit MoE backprop requires cloud GPUs."
+  - "Enabling non-zero vram_affinity_beta router logit bias by default: makes greedy (temp=0) outputs non-deterministic across hardware/cache states (Wayland vs Headless diverge) and induces a rich-get-richer looped-core domain-lock-in feedback loop across layers 6-17. Keep strictly 0.0 default."

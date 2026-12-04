@@ -1,0 +1,108 @@
+idea_id: "battle-03-three-tier-residency-io-prefetch-and-cold-expert-execution"
+verdict: "ACCEPT" # ACCEPT | REJECT | TEST_IN_PHASE_0 | DEFER
+winning_path: >-
+  Pure O_DIRECT + io_uring (IORING_OP_READ_FIXED with 6-10 x 1 GiB registered iovecs,
+  IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN, SQPOLL=off) into boot-reserved CPU-only
+  MAP_HUGETLB 2 MiB huge-pages (6.00 GiB Wayland / 9.80 GiB Headless; <1.6% TTM GTT via 128 MiB
+  Vulkan staging ring [DEAD_ENDS #19]); 5-core pinned NO-SMT Zen 3 AVX2 cold-expert pool (Cores
+  1-5, Core 0 = coordinator/io_uring/ReBAR/KWin) using single-ymm vpshufb signed-int8 (2*e2m1)
+  NVFP4 and 512 B L1 normal-FP16 LUT + vcvtph2ps MXFP8 returning 9.2 KB FP32 ReBAR WC partials
+  ([DEAD_ENDS #25]), executing M=1-3 (decode/prompt-lookup) 100% on CPU and routing M > M_break
+  (single-pass empirical M_break ~7-12 NVFP4 / ~11-16 MXFP8; chunk-aggregated sum M(b,e) for
+  99.5%+ GPU on M_chunk=8,192 prefill [DEAD_ENDS #14]) through the 128 MiB staging ring (empirically
+  gated compute-copy vs SDMA [DEAD_ENDS #8]); 100% homogeneous 4.273 MiB NVFP4 VRAM pool (706
+  Wayland / 1,150 Headless; all MXFP8 in RAM/NVMe) with <=30%-35% imatrix PINNED_STATIC core floor
+  and Value-Density eviction (heat * loop_mult * T_miss / size_MiB); Two-Mode Core Locking (full
+  6.41 GiB core lock during M_chunk=8,192 prefill -> 0x 3-pass NVMe re-reads; <=0.40 GiB pass-scoped
+  LOCKED_IN_PASS + dynamic Value-Density RAM biased ~4.50-4.75 GiB NVFP4 / ~1.25-1.50 GiB MXFP8
+  during Wayland decode); 2-hit TinyLFU + >=1.25x hysteresis rate-limited (<=4 promos/6-layer block)
+  submit-boundary VRAM promotions ([DEAD_ENDS #21], banning 1-hit Pass-0 auto-promotion);
+  Wayland-only EWMA-gated (>=75% precision, disk_miss_rate >5%) io_uring NVMe prefetch into an
+  8-slot (34 MiB) RAM quarantine ring (L18 & L20-23 hard-disabled); and prefill streaming via the
+  repurposed 68 MiB (16-slot) promo_staging 8+8 micro-wave + 102.6 MiB (24-slot) zero-alloc BDA
+  workspace reclaim ([GUIDE §3 Idea 5]). mmap/HotPin and Hybrid mmap-prefill are REJECTED.
+decisive_math_or_evidence: >-
+  (1) Backing Store & TLB ([GUIDE §7], [DEAD_ENDS #19]): On Linux (mm/madvise.c), file-backed
+  madvise(MADV_DONTNEED) unmaps PTEs without evicting clean page cache; Hybrid mmap-prefill +
+  O_DIRECT-decode triggers VFS invalidate_inode_pages2_range() stalls and dumps 5.65 GiB into
+  Cached:, exceeding Wayland's 5.58 GiB free DDR4 into swap. MAP_HUGETLB 2 MiB pages expand Zen 3's
+  2,048-entry L2 DTLB reach from 8 MiB (1,094 misses/NVFP4 expert) to 4.00 GiB (2-3 entries/expert,
+  365x fewer misses) with 0 blocking page faults. Linux IORING_REGISTER_BUFFERS caps iovecs at
+  1 GiB (-EINVAL otherwise), and SQPOLL=on permanently steals 1/6 physical cores (16.7% of 5600X).
+  (2) Dual-Slab M_break & Zen 3 ISA ([GROUND_TRUTH §1], [GUIDE §3 Idea 6], [DEAD_ENDS #3, #25]):
+  At M=1, 5-core no-SMT AVX2 DDR4 (~30-35 GB/s) completes NVFP4 (4.273 MiB) in 140-165 us and
+  MXFP8 (7.832 MiB) in 245-288 us vs 435-525 us / 765-875 us over 12.5 GB/s PCIe 4.0 x8 staging
+  ring (2.7x-3.8x CPU win; 2.0x-3.0x win at M=2-3 prompt lookup). While Zen 3 dual-256b FMA peaks
+  at 712-720 GFLOPs/s on 5 cores (refuting r1-silicon's 356 GFLOPs/s 2x undercount), AVX2's 16-ymm
+  register limit (M_reg <= 4) forces re-unpacking above M=4 (~250-310 GFLOPs/s effective ->
+  M_break ~7-12 NVFP4 / ~11-16 MXFP8, reconciled against r1-kernel's overstated 554 GFLOPs/s).
+  Crucially, bit-shift MXFP8 unpack ((b&0x7F)<<20) maps e4m3 subnormals 0x01..0x07 to FP32
+  denormals, triggering 100-150 cycle Zen 3 microcode traps (5x-10x slowdown; DAZ=1 breaks 0.000
+  KL) - fixed via 512 B L1 normal-FP16 LUT + vcvtph2ps. On M_chunk=8,192 prefill, M_break must test
+  chunk-aggregate sum M(b,e) (~512 tok/expert -> 99.5%+ GPU), not per-sub-batch M(b,e).
+  (3) Eviction, Two-Mode Core Lock, Promotion & Reclaim ([GUIDE §3 Idea 5, §7, §8 Lever 4],
+  [DEAD_ENDS #11, #21, #22]): Latency saved per MiB at M=1 is 101.8 us/MiB (Core NVFP4) vs 33.9
+  us/MiB (Outer NVFP4) vs 32.6 us/MiB (MXFP8) -> 3.12x core advantage (not 5.5x) and MXFP8 scores
+  below outer NVFP4, proving 100% homogeneous NVFP4 VRAM eliminates dual-slab fragmentation.
+  Permanently locking all 1,536 core experts (6.41 GiB) during Wayland decode traps ~300-400 dead
+  Zipfian core tails and starves outer layers into 35-45 NVMe misses/tok; Two-Mode Core Locking
+  locks 6.41 GiB during prefill (0x 3-pass NVMe re-reads) and only <=96 active core experts
+  (<=0.40 GiB LOCKED_IN_PASS) during decode, reclaiming ~1.1-1.3 GiB RAM while maintaining 0x
+  3-pass NVMe re-reads. 1-hit Pass-0 L9-12 RAM->VRAM auto-promotion costs 390 us PCIe + 13.44 MB
+  DDR4 (slowing concurrent AVX2 by ~35%) vs <=261 us saved on Passes 1-2, and cannot even commit
+  before Pass 1/2 under Headless 1-submit ([DEAD_ENDS #21, #22]). Repurposing the 68 MiB
+  promo_staging ring (8+8 micro-wave) + 102.6 MiB (24-slot) BDA workspace alias leaves 1,616 NVFP4
+  slots on Wayland (+80-slot / 342 MiB safety margin above 1,536 core experts).
+minority_dissent_preserved: >-
+  (1) algo-hacker's Residency-Aware Tail-Expert Skipping (ResSkip, k in [6,8] [GUIDE §8 Lever 3]:
+  keeping 100% of LOC_VRAM_SLOT rank 7-8 experts while skipping low-weight LOC_DISK_ONLY tails
+  w<0.04 coding / <0.07 prose, FP32 re-norm, paired with systems-io-eng's atomic skipped_disk_count
+  in M_REBAR so the 32-token k=8 domain-shift warmup triggers on (disk_misses+skipped_disk)/routes
+  >30%) is preserved as a high-leverage opt-in Wayland Desktop overlay eliminating 40%-65% of
+  residual NVMe misses once Phase 0 KL/HumanEval+/264k NIAH quality gates pass (OFF by default and
+  OFF on Headless where NVMe=0%).
+  (2) kernel-architect & systems-io-eng's L1d K-blocked (8 KB strip) AVX2 tiling could push 5-core
+  effective throughput toward ~350-400 GFLOPs/s if 65 W stock AVX2 clock droop permits, shifting
+  empirical M_break toward 12-14 NVFP4 / 18-24 MXFP8; Phase 0 M-sweep locks the exact runtime
+  threshold automatically. If boot vm.nr_hugepages is unavailable on a fragmented desktop, fall back
+  to posix_memalign(2 MiB) + MADV_HUGEPAGE + mlock() + strict O_DIRECT with warning log.
+hard_constraints_check:
+  vgpr_per_simd_under_128kb: true
+  vram_plus_ram_within_8gb_16gb: true
+  pcie_4x8_math_verified: true
+  no_igpu_desktop_safe: true
+expected_delta:
+  decode_tok_s: "Headless 264k: 43-49 tok/s VRAM-hit / 32-42 tok/s w/ DDR4 misses (0% NVMe); Wayland 264k: 18-30 tok/s base (22-34 tok/s w/ opt-in ResSkip) vs 8-15 tok/s under mmap/permanent-core-lock thrash; 2.7x-3.8x faster M=1-3 cold misses vs PCIe staging"
+  prefill_tok_s: "M_chunk=8,192 prefill stays 99.5%+ GPU Coop-LDS (28-30 TFLOPS) via 128 MiB staging ring + 68 MiB 8+8 micro-wave; 0x 3-pass core NVMe re-reads (saving ~12.82 GiB / ~3-4 s per 8k chunk on Wayland)"
+  vram_delta_mb: -103 # -103 MiB transient prefill workspace reclaimed into +24 decode NVFP4 slots via zero-alloc BDA aliasing [GUIDE §3 Idea 5]; 0 MiB extra VRAM cost by repurposing 68 MiB promo_staging for prefill micro-waves
+  quality_risk: "low"
+falsifiable_next_test: >-
+  <=2-hour Phase 0 hardware I/O + Zen 3 AVX2 M_break + ERT trace-replay harness on RX 7600 +
+  Ryzen 5 5600X CachyOS across Wayland Desktop and Headless TTY ([GUIDE §9.1, §9.4]):
+  (1) O_DIRECT + io_uring vs mmap/HotPin Audit: On a 14.60 GiB 4 KiB-aligned dual-slab file, run
+  2,000 random 4.273/7.832 MiB reads + 1 sequential 14.60 GiB sweep comparing O_DIRECT+io_uring
+  (6 x 1 GiB MAP_HUGETLB iovecs, SQPOLL=off, DEFER_TASKRUN) vs mmap+mlock+MADV_DONTNEED under live
+  KDE Wayland (perf stat -e dTLB-load-misses,major-faults + bpftrace block latency + /proc/meminfo).
+  Pass: O_DIRECT Cached delta <16 MiB, SwapFree delta == 0 KiB, major-faults == 0, >=50x fewer
+  dTLB-load-misses than 4 KiB mmap, NVMe 4.273 MiB p95 <=1.3 ms (7.832 MiB <=2.2 ms), 0 KWin frame
+  drops (>16.6 ms).
+  (2) Zen 3 AVX2 Micro-Kernel & Dual-Slab M_break Calibration: Compile 5-core no-SMT pinned
+  (taskset -c 1-5) vpshufb NVFP4 + 512 B normal-FP16 LUT MXFP8 kernels (-O3 -march=znver3 -mavx2
+  -mfma); inspect objdump for 0 stack spills and verify 16x256 (e2m1,e4m3) + 256 MXFP8 bit-exact
+  FP32 match (max_abs_err <1e-5, 0 FP32 denormal traps). Sweep M in {1,2,3,4,6,8,10,12,16,20} vs
+  128 MiB Vulkan staging ring (compute-copy vs VK_QUEUE_TRANSFER_BIT SDMA [DEAD_ENDS #8]). Pass:
+  M=1 AVX2 <=175 us (NVFP4) / <=285 us (MXFP8) (>=2.2x faster than PCIe staging), lock empirical
+  M_break(NVFP4) & M_break(MXFP8), and lock winning H2D path >=11.0 GB/s.
+  (3) 50k-Token Routing-Trace Replay: Replay real 48-visit Inkling traces through Two-Mode ERT vs
+  permanent core-lock vs pure LRU. Pass: 0x 3-pass core NVMe re-reads in prefill & decode, >=40%
+  fewer Wayland decode NVMe misses than permanent core-lock, >=50% less Q_PROMO traffic than
+  1-hit/LRU, Layer 18 auto-disabled (0 wasted L18 evictions), and +24 VRAM slots reclaimed in
+  <200 us with 0 vkAllocateMemory calls.
+new_dead_ends_to_log:
+  - "File-backed mmap + mlock() + madvise(MADV_DONTNEED) (HotPin) or Hybrid mmap-prefill + O_DIRECT-decode on 16 GB DDR4 Linux ([GUIDE §7]): madvise(MADV_DONTNEED) unmaps PTEs without evicting clean Linux page cache; Hybrid triggers VFS invalidate_inode_pages2_range() stalls and dumps 5.65 GiB into Cached: (exceeding Wayland's 5.58 GiB free DDR4 into swap), while 4 KiB pages burn ~1,094 Zen 3 DTLB misses/expert and blocking major faults."
+  - "Single-iovec >1 GiB IORING_REGISTER_BUFFERS registration or IORING_SETUP_SQPOLL=on on the 6C/12T Ryzen 5 5600X ([GROUND_TRUTH §1], [GUIDE §7]): >1 GiB per iovec fails with -EINVAL (must slice 6-9.8 GiB MAP_HUGETLB into 6-10 x 1 GiB iovecs); SQPOLL permanently steals 1 of 6 physical cores (16.7% AVX2 loss) even at 0 B/s NVMe headless. Use SINGLE_ISSUER | DEFER_TASKRUN with SQPOLL=off."
+  - "Bit-shift MXFP8 e4m3 unpack ((b & 0x7F) << 20 | (b & 0x80) << 24) on Zen 3 x86-64 AVX2: maps e4m3 subnormals (0x01..0x07, ~6% of weights) directly to FP32 subnormals, triggering 100-150 cycle Zen 3 microcode FP-assist traps (5x-10x slowdown; MXCSR.DAZ=1 destroys 0.000 KL). Must unpack via a 512 B L1 normal-FP16 LUT + vcvtph2ps (or 1 KB float LUT)."
+  - "12-thread SMT AVX2 workers on the 5600X or evaluating M_break per B=512 sub-batch during M_chunk=8,192 prefill: SMT halves Zen 3 L1d (32 KB -> 16 KB/thread) and increases barrier jitter with zero DDR4 gain (pin 5 physical cores, Cores 1-5 no-SMT; Core 0 = coordinator/KWin); per-sub-batch CPU offload wastes AVX2/ReBAR sync on experts already loaded into GPU prefill staging for the remaining 15 sub-batches (evaluate M_break strictly on chunk-aggregate sum M(b,e))."
+  - "Permanent all-1,536 core-layer (6.41 GiB) RAM locking during Wayland Desktop decode, or mixing 7.832 MiB MXFP8 experts into Wayland's 2.95 GiB VRAM pool: permanent decode core-lock pins ~300-400 dead Zipfian core tails and starves outer NVFP4/MXFP8 layers into a 35-45 NVMe miss/token storm (use Two-Mode Core Locking: full 6.41 GiB in prefill, <=0.40 GiB pass-scoped LOCKED_IN_PASS in decode); MXFP8 saves only 32.6 us/MiB vs 101.8 us/MiB Core NVFP4 (keep VRAM 100% homogeneous 4.273 MiB NVFP4)."
+  - "1-hit Pass-0 Layers 9-12 RAM->VRAM auto-promotion or ungated L->L+1 / Layer 18 speculative NVMe prefetch ([GUIDE §8 Lever 4], [DEAD_ENDS #21, #22]): promoting one 4.273 MiB expert costs 390 us PCIe + 13.44 MB DDR4 (~35% concurrent AVX2 slowdown) vs <=261 us saved on Passes 1-2 and cannot commit intra-token under Headless 1-submit. Gate all RAM->VRAM promotions on 2-hit TinyLFU + >=1.25x victim (<=4 promos/6-layer block); restrict EWMA-gated (>=75%) NVMe prefetch strictly to Wayland LOC_DISK_ONLY -> 34 MiB RAM quarantine ring (L18 & L20-23 hard-disabled)."
+  - "Silently skipping LOC_DISK_ONLY rank 7-8 tails on-GPU without incrementing a host-visible skipped_disk_count in M_REBAR: blinds the 16-token domain-shift monitor and starves new domains during mid-264k topic pivots. Must track (disk_misses + skipped_disk_count) / total_routes > 30% to trigger 32-token k=8 warmup."

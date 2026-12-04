@@ -1,0 +1,179 @@
+idea_id: "battle-07-idle-bubbles-multimiss-cosched-and-flat-cliff-speculation"
+verdict: "ACCEPT" # ACCEPT (D3 + A2 + live-silicon fixes) with TEST_IN_PHASE_0 gate for Path A1 (prewarm_ic.comp)
+winning_path: >-
+  Strictly anchored to EMPIRICAL_BASELINE.md (251-255 GB/s GDDR6 [190-217 target], 933-944 GB/s
+  IC, 1,770 GB/s L2, 14.21 GB/s PCIe H2D [350.3 us/4.273 MiB], 39.09 GB/s 5-core DDR4, flat
+  225-248 us M=1..4 / 448.0 us M=6 AVX2 [M_break=4], 1.90-3.07 ms DRAM-less NVMe / 27.00 ms HoL,
+  7.984 GiB VRAM, 7.775 GiB GTT, 15.55 GiB DDR4, 8 MiB RLIMIT_MEMLOCK):
+  (1) ACCEPT (#1): Path D3 (Prompt-Lookup M_max=3 Wayland / M_max=4 Headless exploiting the flat
+  M=1..4 AVX2 cliff [M_e<=4=M_break], zero marginal CPU cost on shared RAM misses) + immediate
+  live-silicon fixes: GL_EXT_shader_dot_product (v_dot2_f32_f16) + 2x K-unroll in fused_qkv_lora16
+  / CB_VERIFY_M3_M4 (160 -> >=200 GB/s M=1; 91.5 -> <=50-55 us/layer M=3), 1B e4m3 AVX2 scales
+  (235.6 -> ~165-180 us), /etc/security/limits.d/99-inkling.conf (memlock unlimited) + vm.nr_hugepages,
+  and VK_KHR_pipeline_executable_properties live ACO gate + Path A2 (Deferred P=64 TQ KV Compaction
+  inside any K_miss >= 1 bubble, forced flush <=128 pending tokens, 0.000 KL).
+  (2) TEST_IN_PHASE_0 (#2): Path A1 (prewarm_ic.comp strictly for K_miss >= 2 RAM NVFP4
+  [T_bubble >= 150 us; BANNED on K_miss=1 ~26 us bubble] OR K_mxfp8 >= 1 OR S_DISK >= 1; <=24 MiB
+  IC cap prioritizing 15.40 MB guaranteed L+1 dense+localKV; WG0-Lane0-only 4 us clockARB() glc
+  poll -> 4 B L2 exit_flag [1 MB/s PCIe]; RGP-verified zero ACQUIRE_MEM L2/IC flush & >=+50 us
+  net recovery).
+  (3) DEFER (#3): Path C1 (Wayland-only h_hot L+1 prefetch strictly if trace replay proves p>=85%
+  on LOC_DISK_ONLY + QD_demand==0 + QD_spec<=1 + L!=18) and Path D1 (Cloud-only <=20-24 MiB 8k-
+  shortlist IC MTP head gated on h_vram>=0.92 & code alpha>=0.65).
+  (4) REJECT: Path B (CPU+PCIe multi-miss split), Path C2 (BOTH Stale-1 AND single-hit C2-Warm),
+  Path D2 (2-Pass self-speculation), Path E (Wayland & single-user decode; niche Headless shared-
+  .kvc Bo2 <=8k divergence DEFER only), and Fused_Add_RMSNorm_QKV residual fold.
+path_verdicts:
+  path_d3_prompt_lookup_flat_cliff:
+    verdict: "ACCEPT"
+    priority_rank: 1
+    k_miss_or_bubble_threshold: "M_max=3 Wayland / M_max=4 Headless (shared M_e <= 4 = M_break); L_match>=5-6, h_vram>=0.88-0.92, disk_miss<=1%-2%, alpha_ewma>=0.55-0.65"
+    rationale: >-
+      EMPIRICAL_BASELINE.md §3.2 proves 5-core no-SMT AVX2 stays flat at 225-248 us across M=1..4
+      before jumping to 448.0 us at M=6 (M_break=4 vs 350.3 us 14.21 GB/s PCIe H2D), making shared
+      LOC_RAM_SLOT cold misses free up to M=4. Requires immediate Phase 1 fixes from live telemetry:
+      (a) v_dot2_f32_f16 + 2x K-unroll in fused_qkv_lora16/tiny-GEMM (lifting 160 -> >=200 GB/s),
+      (b) 1B e4m3 AVX2 scales (235.6 -> ~165-180 us), (c) memlock unlimited clearing 8 MiB
+      RLIMIT_MEMLOCK so io_uring_register_buffers succeeds, and (d) GPU LOC_DISK_ONLY abort + 0..L-1
+      KV rollback ([DEAD_ENDS #42]).
+  path_a2_deferred_kv_compaction:
+    verdict: "ACCEPT"
+    priority_rank: 1
+    k_miss_or_bubble_threshold: "Any K_miss >= 1 (K_ram >= 1 || S_disk >= 1, T_bubble >= 20 us) when pending_kv >= 64 tok (forced sync flush <= 128 pending)"
+    rationale: >-
+      Hides ~15-25 us P=64 FWHT + bit-planed 3 x uvec4 / 4 x uvec4 sealing cleanly inside any cold-
+      miss bubble (<=48 VGPRs, 0 LDS, 0 GDDR6 streaming cost, 0.000 KL), eliminating periodic
+      1/64-token stalls inside the 384-tok FP16 recent ring.
+  path_a1_preemptible_ic_prewarm:
+    verdict: "TEST_IN_PHASE_0"
+    priority_rank: 2
+    k_miss_or_bubble_threshold: "K_miss >= 2 RAM NVFP4 (T_bubble >= 150 us) OR K_mxfp8 >= 1 (>=240 us) OR S_DISK >= 1 (1.90-3.07 ms); BANNED on K_miss=1 (~26 us); cap <= 24 MiB IC"
+    rationale: >-
+      On K_miss=1 (~26 us bubble w/ 1B e4m3), ~8-14 us launch+drain overhead makes prewarm_ic a no-op
+      or net loss. At T_bubble >= 150 us, warming <=24 MiB (15.40 MB guaranteed L+1 QKV 6.64 + OProj
+      3.98 + Router 0.59 + Local 1k KV 4.19 MB + <=2 top static core experts = 23.95 MiB, leaving
+      8 MiB IC margin before 761.2 GB/s spillover) into 933-944 GB/s IC recovers ~40-90 us net.
+      Strictly uses WG0-Lane0-only 4 us clockARB() glc poll -> 4 B L2 exit_flag (1,770 GB/s, 1 MB/s
+      PCIe = 0.007%) and requires RGP proof of >=+50 us savings with zero ACQUIRE_MEM L2/IC flush.
+  path_c1_hhot_lookahead_prefetch:
+    verdict: "DEFER"
+    priority_rank: 3
+    k_miss_or_bubble_threshold: "Wayland-only (HL=0% NVMe), QD_demand==0, QD_spec<=1, p >= 85% measured on LOC_DISK_ONLY misses, L!=18, L20-23 OFF"
+    rationale: >-
+      On live DRAM-less SM2261XT/NV3000 NVMe (1.90-3.07 ms read, 27.00 ms HoL), a hit saves ~0.35 ms
+      while a false positive blocks flash channels for 1.90-3.07 ms (~1.5 ms demand HoL across 6-10
+      layers) -> true break-even p > 81.1% (>=85% gate), refuting 75% (+0.12 ms net loss). Moreover,
+      h_hot pre-Attention recall on disk-missing tail ranks 5-8 is <50%, and L9-12 is already pinned
+      by LOCKED_IN_PASS.
+  path_c2_stale1_and_c2warm:
+    verdict: "REJECT"
+    priority_rank: 6
+    k_miss_or_bubble_threshold: "NONE (banned across all K_miss and queues)"
+    rationale: >-
+      Stale-1 injects e(h_t) into h_{t+1}, doubling KL (~2x) vs Battle #3 ResSkip and corrupting
+      2-Pass cross-pass gates while still firing 1.90-3.07 ms DRAM-less NVMe reads. Single-hit
+      C2-Warm also fails: even with QD_demand==0 at submit time, a non-preemptible 1.90-3.07 ms
+      DRAM-less NVMe read inflicts ~1.0-1.5 ms HoL blocking across the next 6-10 layers for a <5%
+      weight tail already handled by [DEAD_ENDS #32]'s 32-tok domain-shift warmup.
+  path_d1_ic_resident_mtp_head:
+    verdict: "DEFER"
+    priority_rank: 4
+    k_miss_or_bubble_threshold: "Cloud-only Phase 3: Headless >=64k novel text, <=20-24 MiB 8k-shortlist NVFP4 head, h_vram>=0.92, code alpha>=0.65"
+    rationale: >-
+      Drafting inside 938 GB/s IC (~35-50 us) plugs into CB_VERIFY_M3/M4, but distinct missing
+      experts in U(3) (+65-79 sequential RAM misses = +11.4-13.8 ms at h_vram=0.85) lift Headless
+      264k break-even to alpha_min ~0.51 (>=0.65 for useful speedup, NOT 0.33), 8k shortlist drops
+      rare code symbols, and local training violates [DEAD_ENDS #44].
+  path_d2_2pass_self_speculation:
+    verdict: "REJECT"
+    priority_rank: 7
+    k_miss_or_bubble_threshold: "NONE (<1.00x even at alpha=1.00)"
+    rationale: >-
+      Under [DEAD_ENDS #40] (invariant 0.666 GB Q8 LM head + outer MXFP8), 1 2-Pass draft costs
+      0.788x-0.825x of 3-Pass. d=2 drafts + M=3 verify costs 3.07x-3.38x of 3-Pass for <=3.00 tokens
+      (0.898x @ 8k / 0.977x @ 264k at alpha=1.00; 0.73x-0.79x at realistic alpha=0.75-0.80).
+  path_b_cpu_pcie_multimiss_cosched:
+    verdict: "REJECT"
+    priority_rank: 8
+    k_miss_or_bubble_threshold: "NONE (IMC-bound loss across K<=3 NVFP4 and ALL K=1..8 MXFP8)"
+    rationale: >-
+      Under [DEAD_ENDS #19] (7.775 GiB sysfs GTT), PCIe staging burns 2x-3x DDR4 IMC bytes (8.96-
+      13.44 MB NVFP4 / 16.42-24.64 MB MXFP8) on the SAME 39.09 GB/s IMC as 5-core AVX2. Pure AVX2
+      (175 us NVFP4 / 245 us MXFP8) beats Path B at K=2 NVFP4 (350 vs 371-458 us), breaks even at
+      K=3 (525 vs 478-593 us while killing Path A1 & adding sync hazards [DEAD_ENDS #21-#22]), and
+      loses across ALL K=1..8 MXFP8 (K=8 L20-23: 82.12-98.54 MB / 39.09 = 2.10-2.52 ms > 1.96 ms).
+  path_e_dual_stream_b2:
+    verdict: "REJECT"
+    priority_rank: 5
+    k_miss_or_bubble_threshold: "REJECT single-user decode & Wayland 4-Pass (DEFER only niche HL shared-.kvc Bo2 <=8k divergence)"
+    rationale: >-
+      Costs +160 MiB (2nd local ring) + 16 MiB anchors + diverged global KV (+205-220 MiB = -48 slots
+      @ 8k, -70 @ 16k). Against live 7.984 GiB sysfs VRAM (1,599 Wayland 4P K3/V3 slots), 16k
+      divergence drops to 1,529 < 1,536 (breaching 6.41 GiB core lock!), doubles DRAM-less NVMe QD
+      (1.90 -> 3.8-27.0 ms), and slows single-stream decode 1.3x-1.6x.
+  fused_add_rmsnorm_qkv:
+    verdict: "REJECT"
+    priority_rank: 9
+    k_miss_or_bubble_threshold: "NONE (architectural anti-pattern)"
+    rationale: >-
+      Folding 36.8 KB L2 MoE reduction + ResidualAdd + RMSNorm into 320-WG Fused_QKV_GEMV forces
+      320x redundant L2 reads (11.8 MB = 6.7 us @ 1,770 GB/s vs 4.5 us separate 72-WG PreAttn) and
+      adds ~12-16 VGPRs, breaking our live-verified 64-VGPR / 16-wave ceiling ([DEAD_ENDS #20]).
+decisive_math_or_evidence: >-
+  (1) Live Silicon Anchor (EMPIRICAL_BASELINE.md): Stock GDDR6 = 251-255 GB/s (75%-85% target =
+  190-217 GB/s), IC = 933-944 GB/s (64 MiB spillover = 761.2 GB/s), L2 = 1,770 GB/s, PCIe H2D =
+  14.21 GB/s (350.3 us/4.273 MiB), 5-core No-SMT DDR4 = 39.09 GB/s, AVX2 NVFP4 flat 225-248 us
+  for M=1..4 jumping to 448.0 us at M=6 (M_break=4, 283.3 GFLOPs/s peak), DRAM-less NVMe = 1.90 ms
+  p50 / 2.90 ms p95 / 3.07 ms p99 (27.00 ms HoL), sysfs VRAM = 7.984 GiB (-4 slots -> 1,599
+  Wayland 4P / 1,635 3P K4/V3), usable DDR4 = 15.55 GiB, RLIMIT_MEMLOCK = 8 MiB.
+  (2) Flat-Cliff vs Unique-Expert Fanout: Path D3 shares cold RAM experts up to M_e<=4 at zero
+  marginal AVX2 cost, whereas D2 (2-Pass draft = 0.788x-0.825x 3-Pass [DEAD_ENDS #40]) costs
+  3.07x-3.38x for <=3.00 tokens (<1.00x even at alpha=1.00), and D1 (16.6 MB IC head) faces
+  +65-79 distinct RAM misses at h_vram=0.85 (+11.4-13.8 ms -> alpha_min ~0.51, not 0.33).
+  (3) Shared 39.09 GB/s IMC Kills Path B: [DEAD_ENDS #19] staging copy forces 2x-3x IMC bytes,
+  losing at K=2 NVFP4 (350 vs 371-458 us) and ALL K=1..8 MXFP8 (K=8: 2.10-2.52 ms > 1.96 ms CPU).
+  (4) DRAM-Less NVMe HoL & IC Bubble Thresholds: Non-preemptible 1.90-3.07 ms reads inflict ~1.5 ms
+  HoL across 6-10 layers (C1 break-even p>81.1%, disqualifying C1 75% and single-hit C2-Warm);
+  prewarm_ic.comp loses on K_miss=1 (~26 us vs 8-14 us overhead) and must stay <=24 MiB with
+  WG0-Lane0 4 us L2 exit_flag and zero ACQUIRE_MEM L2/IC invalidation.
+minority_dissent_preserved: >-
+  (1) Path D1 (<=20-24 MiB cloud-trained 8k-shortlist IC MTP head) is cleanly DEFERred (not
+  REJECTed like D2) because inside 938 GB/s IC (~35-50 us/draft) it plugs directly into D3's
+  CB_VERIFY_M3/M4 without kernel changes and yields ~1.28x-1.38x on Headless >=64k novel text if
+  cloud-distilled to alpha >= 0.65 at h_vram >= 0.92.
+  (2) Path E (B=2 dual-stream interleaving) is preserved strictly as an opt-in Headless-only
+  shared-.kvc Best-of-2 batch mode (<=8k divergence) while remaining HARD REJECTed on single-user
+  decode and Wayland 4-Pass (where 16k divergence drops below 1,536 core slots on 7.984 GiB VRAM).
+hard_constraints_check:
+  vgpr_per_simd_under_128kb: true
+  vram_plus_ram_within_8gb_16gb: true
+  pcie_4x8_math_verified: true
+  no_igpu_desktop_safe: true
+expected_delta:
+  decode_tok_s: "Immediate Phase 1 baseline fix: v_dot2_f32_f16 + 2x K-unroll lifts fused_qkv_lora16 M=1 160 -> >=200-217 GB/s (~56-64 tok/s @ 8k, ~90-100 tok/s Prose w/ 2P+ResSkip+OC); M=3 tiny-GEMM drops 91.5 -> <=50-55 us/layer (+3%-7% extra on K_miss>=2/S_DISK>=1 layers if Path A1 passes Phase 0); 1.55x-2.11x verbatim D3 bursts"
+  prefill_tok_s: "Unchanged (28-33 TFLOPS Coop-LDS/FA-2); 0.00 ms compaction overhead via Path A2"
+  vram_delta_mb: -16 # Reflects live sysfs 7.984 GiB VRAM (-16 MiB = -4 NVFP4 slots vs nominal 8.00 GiB); Path A1/A2/D3 add 0 MiB VRAM
+  quality_risk: "low"
+falsifiable_next_test: >-
+  <=2-hour Phase 0 live marcryzen-llinus verification extending phase0/ (EMPIRICAL_BASELINE.md):
+  (1) Path D3 Kernel & Host Fixes (ACCEPT prerequisite): Add /etc/security/limits.d/99-inkling.conf
+  (memlock unlimited) + vm.nr_hugepages=3072/5470 and verify io_uring_register_buffers on 6.0 GiB;
+  patch phase0/shaders/fused_qkv_lora16.comp to GL_EXT_shader_dot_product (v_dot2_f32_f16) + 2x
+  K-unroll and check VK_KHR_pipeline_executable_properties. Pass: VGPRs<=64, Spills==0, Scratch==0,
+  v_dot2 > 0, M=1 >=200 GB/s (<=38 us/layer), M=3 <=55 us/layer. Update avx2_mbreak_probe.cpp to
+  1B e4m3 scales (4.273 MiB). Pass: M=1..4 <=185 us (M_break=4 verified) and Path B K_miss in {2,3}
+  NVFP4 + K=8 MXFP8 split is slower than pure 5-core AVX2 (locking Path B REJECT).
+  (2) Path A1 (prewarm_ic.comp — TEST_IN_PHASE_0 Promotion Gate): Run prewarm_ic.comp (<=24 MiB
+  L+1 QKV+OProj+Router+LocalKV+2 static experts, WG0-Lane0 4 us clockARB() glc poll -> 4 B L2
+  exit_flag) before v_dot2-fixed fused_qkv_lora16 across simulated T_bubble in {25, 80, 150, 220,
+  1900} us while capturing RGP SQTT / timestamps & VK_KHR_pipeline_executable_properties. Pass to
+  promote Path A1 to ACCEPT: VGPRs<=24, LDS==0, Scratch==0, preemption tail <=5 us, zero ACQUIRE_MEM
+  L2/IC invalidation across the barrier, net L+1 recovery >=+50 us at T_bubble >=150-220 us, and
+  confirm net no-op/loss at 25 us (K_miss=1 ban).
+new_dead_ends_to_log:
+  - "Substituting nominal/datasheet specs (8.00 GiB VRAM, 16.00 GiB DDR4, 288 GB/s GDDR6, 12.5 GB/s PCIe, 0.9 ms NVMe, unlimited memlock, /usr/bin/rga) where live silicon telemetry exists (EMPIRICAL_BASELINE.md): real caps are 7.984 GiB VRAM (1,599 Wayland 4P / 1,635 3P K4/V3 floor), 7.775 GiB GTT, 15.55 GiB DDR4 (2.73 GiB free HL 4P), 251-255 GB/s GDDR6 (75%-85% target = 190-217 GB/s), 14.21 GB/s PCIe H2D, 39.09 GB/s 5-core DDR4, 1.90-3.07 ms DRAM-less SM2261XT/NV3000 NVMe (27.00 ms HoL), RLIMIT_MEMLOCK = 8 MiB default (-ENOMEM on io_uring_register_buffers without limits.d), and VK_KHR_pipeline_executable_properties for live ACO ISA audits."
+  - "Path B concurrent CPU + PCIe multi-miss co-scheduling (splitting K_miss >= 2 RAM misses across 5-core AVX2 and 14.21 GB/s PCIe H2D): [DEAD_ENDS #19] GTT staging copy consumes 2x-3x DDR4 IMC bytes on the SAME 39.09 GB/s IMC, making splitting slower at K=2 NVFP4 (350 vs 371-458 us), neutral/marginal at K=3-4 while killing Path A1 bubbles & adding sync complexity, and slower across ALL K=1..8 MXFP8 (K=8 L20-23: 2.10-2.52 ms > 1.96 ms CPU)."
+  - "Path D2 2-Pass steered self-speculative drafting verified in M=3..4 3-Pass batches: under [DEAD_ENDS #40] (invariant 0.666 GB Q8 LM head + outer MXFP8), 1 2-Pass draft costs 0.788x-0.825x of 3-Pass, making d=2 + M=3 verify cost 3.07x-3.38x of 3-Pass for <=3.00 tokens (0.898x @ 8k / 0.977x @ 264k even at alpha=1.00!)."
+  - "Path C2 (BOTH Stale-1 output substitution AND single-hit per-layer C2-Warm background NVMe warming) and Path C1 h_hot prefetch at <=75% precision: Stale-1 doubles KL (~2x) vs ResSkip; any non-preemptible 1.90-3.07 ms DRAM-less NVMe read inflicts ~1.0-1.5 ms HoL blocking across the next 6-10 layers (true C1 break-even is p > 81.1% / >=85% on LOC_DISK_ONLY misses, making 75% a net slowdown; single-hit C2-Warm clogs flash channels for <5%-weight tails already handled by [DEAD_ENDS #32])."
+  - "Path A1 prewarm_ic.comp on K_miss=1 NVFP4 (~26 us bubble), >24-26 MiB IC caps, or multi-WG ReBAR polling: K_miss=1 bubbles are eaten by 8-14 us launch+drain; >28-32 MiB self-evicts toward 761.2 GB/s spillover; multi-WG glc loads flood PCIe. Strictly gate A1 on K_miss>=2 NVFP4 (>=150 us) || K_mxfp8>=1 || S_DISK>=1, <=24 MiB, WG0-Lane0 4 us L2 exit_flag, and RGP-verified zero ACQUIRE_MEM IC/L2 flush."
+  - "Path E (Dual-stream B=2 interleaving) on single-user decode or Wayland 4-Pass K3/V3, AND Fused_Add_RMSNorm_QKV residual fold: Path E costs +205-220 MiB (-48 slots @ 8k, -70 @ 16k -> 1,529 < 1,536 core lock on 7.984 GiB VRAM) and doubles DRAM-less NVMe QD; Fused_Add_RMSNorm_QKV forces 320 WGs to redundantly read 36.8 KB L2 partials (11.8 MB = 6.7 us vs 4.5 us separate) and breaks the 64-VGPR / 16-wave ceiling ([DEAD_ENDS #20])."

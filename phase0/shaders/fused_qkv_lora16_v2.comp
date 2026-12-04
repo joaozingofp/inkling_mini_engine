@@ -1,0 +1,192 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Battle #7 Gate 0.7: Optimized Wave32 Native NVFP4 e2m1 QKV GEMV/Tiny-GEMM + r=16 FP16 LoRA
+// - 4 output rows per Wave32 (shares x_buf L1 loads 4x, cuts dispatch/reduction overhead 4x!)
+// - Overflow-free normal-range FP16 promotion (h_denorm * 1024.0 -> [0.03125..0.375], 0 denorms, 0 overflow)
+// - Packed f16vec2 fma() -> emits v_pk_fma_f16 (2x FP32 VALU rate on gfx1102!), FP32 outer block-16 scale (*16.0)
+// - r=16 z[0..15] packed in 8 SGPRs (f16vec2 pairs), sequential per token m so z stays SGPR-uniform for M=1..4!
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf {
+    uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F16Vec2Buf {
+    f16vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Buf {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t w_nib_addr;   // [N, K/32] uvec4 (32 nibbles = 16B per uvec4)
+    uint64_t w_scl_addr;   // [N, K/16] f16vec2 (pre-scaled by 16.0 in FP16 -> max 448*16 = 7168 << 65504!)
+    uint64_t x_addr;       // [M, K/2] f16vec2
+    uint64_t b_lora_addr;  // [N, 8] f16vec2 (r=16 packed as 8 f16vec2 pairs)
+    uint64_t z_lora_addr;  // [M, 3, 8] f16vec2 (uniform across wave for each token m)
+    uint64_t out_addr;     // [M, N] fp32
+    uint N;
+    uint K;                // 2304
+    uint M;                // 1 (decode) or 2..4 (Prompt-Lookup)
+    float lora_scale;
+} pc;
+
+// Bit-exact e2m1 pair -> normal FP16 in [0.03125 .. 0.375] (h_denorm * 1024.0):
+// Zero denorms (0x0200 * 1024 = 0x2800 = 0.03125), zero FP16 overflow inside 16-elem f16vec2 fma!
+f16vec2 unpack_2_e2m1_norm(uint byte_val) {
+    uint n0 = byte_val & 0xFu;
+    uint n1 = (byte_val >> 4) & 0xFu;
+    uint h0 = ((n0 & 7u) << 9) | ((n0 & 8u) << 12);
+    uint h1 = ((n1 & 7u) << 9) | ((n1 & 8u) << 12);
+    return unpackFloat2x16(h0 | (h1 << 16)) * f16vec2(float16_t(1024.0));
+}
+
+// Compute 32-weight block dot against 16 f16vec2 x values using packed v_pk_fma_f16!
+float dot32_pk_f16(uvec4 p, f16vec2 scl, f16vec2 xv[16]) {
+    f16vec2 b0 = f16vec2(float16_t(0.0));
+    f16vec2 b1 = f16vec2(float16_t(0.0));
+    b0 = fma(unpack_2_e2m1_norm(p.x & 0xFFu),         xv[0],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.x >> 8) & 0xFFu),  xv[1],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.x >> 16) & 0xFFu), xv[2],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.x >> 24) & 0xFFu), xv[3],  b0);
+    b0 = fma(unpack_2_e2m1_norm(p.y & 0xFFu),         xv[4],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.y >> 8) & 0xFFu),  xv[5],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.y >> 16) & 0xFFu), xv[6],  b0);
+    b0 = fma(unpack_2_e2m1_norm((p.y >> 24) & 0xFFu), xv[7],  b0);
+
+    b1 = fma(unpack_2_e2m1_norm(p.z & 0xFFu),         xv[8],  b1);
+    b1 = fma(unpack_2_e2m1_norm((p.z >> 8) & 0xFFu),  xv[9],  b1);
+    b1 = fma(unpack_2_e2m1_norm((p.z >> 16) & 0xFFu), xv[10], b1);
+    b1 = fma(unpack_2_e2m1_norm((p.z >> 24) & 0xFFu), xv[11], b1);
+    b1 = fma(unpack_2_e2m1_norm(p.w & 0xFFu),         xv[12], b1);
+    b1 = fma(unpack_2_e2m1_norm((p.w >> 8) & 0xFFu),  xv[13], b1);
+    b1 = fma(unpack_2_e2m1_norm((p.w >> 16) & 0xFFu), xv[14], b1);
+    b1 = fma(unpack_2_e2m1_norm((p.w >> 24) & 0xFFu), xv[15], b1);
+
+    return (float(b0.x) + float(b0.y)) * float(scl.x)
+         + (float(b1.x) + float(b1.y)) * float(scl.y);
+}
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * 4u;
+    if (row0 >= pc.N) return;
+    uint lane = gl_LocalInvocationID.x;
+
+    Uvec4Buf w_nib = Uvec4Buf(pc.w_nib_addr);
+    F16Vec2Buf w_scl = F16Vec2Buf(pc.w_scl_addr);
+    F16Vec2Buf x_buf = F16Vec2Buf(pc.x_addr);
+    F16Vec2Buf b_buf = F16Vec2Buf(pc.b_lora_addr);
+    F16Vec2Buf z_buf = F16Vec2Buf(pc.z_lora_addr);
+    F32Buf out_buf = F32Buf(pc.out_addr);
+
+    uint qkv_bank = (row0 < 3072u) ? 0u : ((row0 < 4096u) ? 1u : 2u);
+    uint k_uvec4 = pc.K >> 5;  // 72
+    uint k_half  = pc.K >> 1;  // 1152
+
+    uint wb0 = (row0 + 0u) * k_uvec4;
+    uint wb1 = (row0 + 1u) * k_uvec4;
+    uint wb2 = (row0 + 2u) * k_uvec4;
+    uint wb3 = (row0 + 3u) * k_uvec4;
+
+    // Fast path M=1 (most common decode) vs M=2..4 weight-amortized Prompt-Lookup
+    if (pc.M == 1u) {
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (uint blk = lane; blk < k_uvec4; blk += 32u) {
+            // Burst-load all 4 rows' weights + scales together (encourages s_clause global_load_b128!)
+            uvec4 p0 = w_nib.data[wb0 + blk];
+            uvec4 p1 = w_nib.data[wb1 + blk];
+            uvec4 p2 = w_nib.data[wb2 + blk];
+            uvec4 p3 = w_nib.data[wb3 + blk];
+            f16vec2 s0 = w_scl.data[wb0 + blk];
+            f16vec2 s1 = w_scl.data[wb1 + blk];
+            f16vec2 s2 = w_scl.data[wb2 + blk];
+            f16vec2 s3 = w_scl.data[wb3 + blk];
+
+            // Load 16 f16vec2 x values ONCE and share across all 4 rows!
+            uint x_col = blk << 4;
+            f16vec2 xv[16];
+            for (uint j = 0u; j < 16u; ++j) xv[j] = x_buf.data[x_col + j];
+
+            a0 += dot32_pk_f16(p0, s0, xv);
+            a1 += dot32_pk_f16(p1, s1, xv);
+            a2 += dot32_pk_f16(p2, s2, xv);
+            a3 += dot32_pk_f16(p3, s3, xv);
+        }
+        a0 = subgroupAdd(a0);
+        a1 = subgroupAdd(a1);
+        a2 = subgroupAdd(a2);
+        a3 = subgroupAdd(a3);
+
+        if (lane == 0u) {
+            // Load z[0..7] into 8 SGPRs ONCE and share across all 4 rows!
+            uint z_base = qkv_bank * 8u;
+            f16vec2 zv[8];
+            for (uint p = 0u; p < 8u; ++p) zv[p] = z_buf.data[z_base + p];
+
+            for (uint r = 0u; r < 4u; ++r) {
+                uint b_base = (row0 + r) * 8u;
+                f16vec2 la = f16vec2(float16_t(0.0));
+                for (uint p = 0u; p < 8u; ++p) la = fma(b_buf.data[b_base + p], zv[p], la);
+                float base_v = (r == 0u) ? a0 : ((r == 1u) ? a1 : ((r == 2u) ? a2 : a3));
+                out_buf.data[row0 + r] = base_v + pc.lora_scale * (float(la.x) + float(la.y));
+            }
+        }
+    } else {
+        // M = 2..4 Prompt-Lookup: 2 rows per outer loop, sharing unpacked weights across all M tokens!
+        for (uint r = 0u; r < 4u; ++r) {
+            uint row = row0 + r;
+            uint wb = row * k_uvec4;
+            float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+            for (uint blk = lane; blk < k_uvec4; blk += 32u) {
+                uvec4 p = w_nib.data[wb + blk];
+                f16vec2 s = w_scl.data[wb + blk];
+                f16vec2 wv[16];
+                wv[0]  = unpack_2_e2m1_norm(p.x & 0xFFu);         wv[1]  = unpack_2_e2m1_norm((p.x >> 8) & 0xFFu);
+                wv[2]  = unpack_2_e2m1_norm((p.x >> 16) & 0xFFu); wv[3]  = unpack_2_e2m1_norm((p.x >> 24) & 0xFFu);
+                wv[4]  = unpack_2_e2m1_norm(p.y & 0xFFu);         wv[5]  = unpack_2_e2m1_norm((p.y >> 8) & 0xFFu);
+                wv[6]  = unpack_2_e2m1_norm((p.y >> 16) & 0xFFu); wv[7]  = unpack_2_e2m1_norm((p.y >> 24) & 0xFFu);
+                wv[8]  = unpack_2_e2m1_norm(p.z & 0xFFu);         wv[9]  = unpack_2_e2m1_norm((p.z >> 8) & 0xFFu);
+                wv[10] = unpack_2_e2m1_norm((p.z >> 16) & 0xFFu); wv[11] = unpack_2_e2m1_norm((p.z >> 24) & 0xFFu);
+                wv[12] = unpack_2_e2m1_norm(p.w & 0xFFu);         wv[13] = unpack_2_e2m1_norm((p.w >> 8) & 0xFFu);
+                wv[14] = unpack_2_e2m1_norm((p.w >> 16) & 0xFFu); wv[15] = unpack_2_e2m1_norm((p.w >> 24) & 0xFFu);
+
+                uint x_col = blk << 4;
+                for (uint m = 0u; m < pc.M; ++m) {
+                    uint x_off = m * k_half + x_col;
+                    f16vec2 b0 = f16vec2(float16_t(0.0));
+                    f16vec2 b1 = f16vec2(float16_t(0.0));
+                    for (uint j = 0u; j < 8u; ++j) b0 = fma(wv[j],      x_buf.data[x_off + j],      b0);
+                    for (uint j = 0u; j < 8u; ++j) b1 = fma(wv[j + 8u], x_buf.data[x_off + j + 8u], b1);
+                    float d = (float(b0.x) + float(b0.y)) * float(s.x) + (float(b1.x) + float(b1.y)) * float(s.y);
+                    if (m == 0u) m0 += d;
+                    else if (m == 1u) m1 += d;
+                    else if (m == 2u) m2 += d;
+                    else m3 += d;
+                }
+            }
+            m0 = subgroupAdd(m0);
+            if (pc.M > 1u) m1 = subgroupAdd(m1);
+            if (pc.M > 2u) m2 = subgroupAdd(m2);
+            if (pc.M > 3u) m3 = subgroupAdd(m3);
+
+            if (lane == 0u) {
+                uint b_base = row * 8u;
+                f16vec2 bv[8];
+                for (uint p = 0u; p < 8u; ++p) bv[p] = b_buf.data[b_base + p];
+                for (uint m = 0u; m < pc.M; ++m) {
+                    uint z_base = (m * 3u + qkv_bank) * 8u;
+                    f16vec2 la = f16vec2(float16_t(0.0));
+                    for (uint p = 0u; p < 8u; ++p) la = fma(bv[p], z_buf.data[z_base + p], la);
+                    float bv_s = (m == 0u) ? m0 : ((m == 1u) ? m1 : ((m == 2u) ? m2 : m3));
+                    out_buf.data[m * pc.N + row] = bv_s + pc.lora_scale * (float(la.x) + float(la.y));
+                }
+            }
+        }
+    }
+}

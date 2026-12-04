@@ -1,0 +1,83 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+
+// Exhaustive 16 x 256 (e2m1 x e4m3) hardware numeric verification on RX 7600 (gfx1102):
+// Tests (A) Banned FP16 e4m3*2^14 [DEAD_ENDS #18] vs (B) Split 2^7*2^7 FP16 vs (C) FP32 rescale.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer Results {
+    uint nan_inf_banned;
+    uint nan_inf_split;
+    uint ftz_err_split;
+    uint max_err_split_ulp;
+    uint nan_inf_fp32;
+    uint ftz_err_fp32;
+    uint sample_0x0200_bits;
+    uint pad;
+} res;
+
+float decode_e4m3_ref(uint b) {
+    // IEEE/OCP FP8 E4M3FN: 1 sign (always + for scale here, test unsigned 0..254; 0x7F/0xFF=NaN -> clamp to 448)
+    uint e = (b >> 3) & 0xFu;
+    uint m = b & 0x7u;
+    if (e == 15u && m == 7u) return 0.0; // NaN slot in E4M3FN
+    float s = ((b & 0x80u) != 0u) ? -1.0 : 1.0;
+    if (e == 0u) return s * (float(m) / 8.0) * exp2(-6.0);
+    return s * (1.0 + float(m) / 8.0) * exp2(float(int(e) - 7));
+}
+
+float decode_e2m1_ref(uint n) {
+    const float lut[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+    float v = lut[n & 7u];
+    return ((n & 8u) != 0u) ? -v : v;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x; // 0 .. 4095 (16 x 256)
+    if (idx >= 4096u) return;
+
+    uint n = idx & 15u;
+    uint s_byte = (idx >> 4) & 255u;
+    float s_ref = decode_e4m3_ref(s_byte);
+    float w_ref = decode_e2m1_ref(n);
+    float expected = w_ref * s_ref;
+
+    uint h_raw = ((n & 7u) << 9) | ((n & 8u) << 12);
+    f16vec2 pair = unpackFloat2x16(h_raw);
+    float16_t h_denorm = pair.x;
+
+    if (idx == 1u) {
+        // Record what happens to 0x0200 * 128.0 on live gfx1102
+        float16_t promoted = h_denorm * float16_t(128.0);
+        res.sample_0x0200_bits = packFloat2x16(f16vec2(promoted, float16_t(0.0)));
+    }
+
+    // (A) Banned: FP16 (e4m3 * 16384.0) * h_denorm
+    float16_t s_banned = float16_t(s_ref) * float16_t(16384.0);
+    float v_banned = float(h_denorm * s_banned);
+    if (isnan(v_banned) || isinf(v_banned)) {
+        atomicAdd(res.nan_inf_banned, 1u);
+    }
+
+    // (B) Split 2^7 * 2^7 in FP16
+    float16_t w_norm = h_denorm * float16_t(128.0);
+    float16_t s_split = float16_t(s_ref) * float16_t(128.0);
+    float v_split = float(w_norm) * float(s_split);
+    if (isnan(v_split) || isinf(v_split)) {
+        atomicAdd(res.nan_inf_split, 1u);
+    } else if (abs(v_split - expected) > max(1e-4, abs(expected) * 2e-3)) {
+        atomicAdd(res.ftz_err_split, 1u);
+    }
+
+    // (C) FP32 rescale (always FTZ-immune & overflow-free!)
+    float v_fp32 = (float(h_denorm) * 16384.0) * s_ref;
+    if (isnan(v_fp32) || isinf(v_fp32)) {
+        atomicAdd(res.nan_inf_fp32, 1u);
+    } else if (abs(v_fp32 - expected) > max(1e-6, abs(expected) * 1e-5)) {
+        atomicAdd(res.ftz_err_fp32, 1u);
+    }
+}

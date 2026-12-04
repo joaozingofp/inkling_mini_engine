@@ -1,0 +1,177 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// Dispatch: (S=64, num_kv_heads=8, 1) -> 512 WGs of 1 Wave32 each (0 LDS).
+// Each Wave32 processes all 3 GQA Q heads sharing 1 KV head over its [start_page, end_page) split.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint  seq_len;        // up to 264192
+    uint  q_pos;          // int32 distance anchor
+    uint  num_splits;     // S = 64
+    float inv_sqrt_d;     // 1.0 / sqrt(128.0)
+    float alibi_slope;    // FP32 relative-position bias slope (0.0 if unused)
+} pc;
+
+// Q rotated by the same 128-pt FWHT sign seed: [24 Q heads, 32 lanes, 4 FP16 = 2 f16vec2]
+layout(set = 0, binding = 0, std430) readonly buffer QBuf {
+    f16vec2 q_rot[];      // index: (q_head * 32 + lane) * 2 + {0,1}
+};
+
+// Bit-planed K3/V3 pages: [page][kv_head][half 0..1][plane 0..2][lane 0..31] -> uvec4
+// 1 page (P=64) per KV head = 2 * 3 * 32 * 16 B = 3,072 B codes + 128 B planar FP16 norms.
+layout(set = 0, binding = 1, std430) readonly buffer KCodeBuf { uvec4 k_planes[]; };
+layout(set = 0, binding = 2, std430) readonly buffer VCodeBuf { uvec4 v_planes[]; };
+layout(set = 0, binding = 3, std430) readonly buffer KNormBuf { float16_t k_norms[]; }; // [page][kv_head][64]
+layout(set = 0, binding = 4, std430) readonly buffer VNormBuf { float16_t v_norms[]; }; // [page][kv_head][64]
+
+// Split-K partial outputs for final deterministic reduction:
+// O_part: [24 Q heads, S, 128] FP32; ML_part: [24 Q heads, S] vec2(m, l)
+layout(set = 0, binding = 5, std430) writeonly buffer OPartBuf  { vec4 o_part[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer MLPartBuf { vec2 ml_part[]; };
+
+// Symmetric 3-bit unit-Gaussian Lloyd-Max positive centroids (1/(1-D_3) folded into norms)
+const float C0 = 0.2451;
+const float C1 = 0.7560;
+const float C2 = 1.3440;
+const float C3 = 2.1519;
+
+float decode_lm3(uint b0, uint b1, uint b2) {
+    float m01 = (b0 != 0u) ? C1 : C0;
+    float m23 = (b0 != 0u) ? C3 : C2;
+    float mag = (b1 != 0u) ? m23 : m01;
+    return (b2 != 0u) ? -mag : mag;
+}
+
+vec4 unpack4_tok(uvec4 p0, uvec4 p1, uvec4 p2, uint t) {
+    return vec4(
+        decode_lm3((p0.x >> t) & 1u, (p1.x >> t) & 1u, (p2.x >> t) & 1u),
+        decode_lm3((p0.y >> t) & 1u, (p1.y >> t) & 1u, (p2.y >> t) & 1u),
+        decode_lm3((p0.z >> t) & 1u, (p1.z >> t) & 1u, (p2.z >> t) & 1u),
+        decode_lm3((p0.w >> t) & 1u, (p1.w >> t) & 1u, (p2.w >> t) & 1u)
+    );
+}
+
+void main() {
+    uint split_id = gl_WorkGroupID.x;
+    uint kv_head  = gl_WorkGroupID.y;
+    uint lane     = gl_LocalInvocationID.x;
+    uint qh0      = kv_head * 3u;
+
+    // Load 4 dims of Q for all 3 GQA heads into 6 VGPRs (resident across entire 264k sweep)
+    uint q_idx0 = ((qh0 + 0u) * 32u + lane) * 2u;
+    uint q_idx1 = ((qh0 + 1u) * 32u + lane) * 2u;
+    uint q_idx2 = ((qh0 + 2u) * 32u + lane) * 2u;
+    vec4 q0 = vec4(vec2(q_rot[q_idx0]), vec2(q_rot[q_idx0 + 1u])) * pc.inv_sqrt_d;
+    vec4 q1 = vec4(vec2(q_rot[q_idx1]), vec2(q_rot[q_idx1 + 1u])) * pc.inv_sqrt_d;
+    vec4 q2 = vec4(vec2(q_rot[q_idx2]), vec2(q_rot[q_idx2 + 1u])) * pc.inv_sqrt_d;
+
+    uint total_pages = (pc.seq_len + 63u) >> 6;
+    uint pages_per_split = (total_pages + pc.num_splits - 1u) / pc.num_splits;
+    uint p_start = split_id * pages_per_split;
+    uint p_end   = min(p_start + pages_per_split, total_pages);
+
+    // Online softmax state (6 SGPRs) + 3 GQA O accumulators (12 VGPRs)
+    float m0 = -1e30, m1 = -1e30, m2 = -1e30;
+    float l0 = 0.0,   l1 = 0.0,   l2 = 0.0;
+    vec4  o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
+
+    for (uint pg = p_start; pg < p_end; ++pg) {
+        uint page_kv_base = (pg * 8u + kv_head);
+
+        for (uint half_id = 0u; half_id < 2u; ++half_id) {
+            uint tok_base = pg * 64u + half_id * 32u;
+            if (tok_base >= pc.seq_len) break;
+            uint valid_toks = min(32u, pc.seq_len - tok_base);
+
+            // 3 coalesced global_load_b128 for K bit-planes + 1 coalesced FP16 norm load
+            uint k_base = (page_kv_base * 2u + half_id) * 96u + lane;
+            uvec4 kb0 = k_planes[k_base + 0u];
+            uvec4 kb1 = k_planes[k_base + 32u];
+            uvec4 kb2 = k_planes[k_base + 64u];
+
+            uint norm_base = page_kv_base * 64u + half_id * 32u;
+            float kn_lane = (lane < valid_toks) ? float(k_norms[norm_base + lane]) : 0.0;
+            float vn_lane = (lane < valid_toks) ? float(v_norms[norm_base + lane]) : 0.0;
+
+            // Store 32 token scores across the 32 lanes (only 3 VGPRs total!)
+            float s0_lane = -1e30, s1_lane = -1e30, s2_lane = -1e30;
+
+            for (uint t = 0u; t < valid_toks; ++t) {
+                vec4 kv = unpack4_tok(kb0, kb1, kb2, t);
+                float d0 = subgroupAdd(dot(q0, kv));
+                float d1 = subgroupAdd(dot(q1, kv));
+                float d2 = subgroupAdd(dot(q2, kv));
+                if (lane == t) {
+                    // DEAD_ENDS #6: int32 distance + FP32 bias
+                    int dist = int(pc.q_pos) - int(tok_base + t);
+                    float bias = -pc.alibi_slope * float(dist);
+                    s0_lane = d0 * kn_lane + bias;
+                    s1_lane = d1 * kn_lane + bias;
+                    s2_lane = d2 * kn_lane + bias;
+                }
+            }
+
+            // Subgroup-wide online softmax update for all 32 tokens at once
+            float blk_m0 = subgroupMax(s0_lane);
+            float blk_m1 = subgroupMax(s1_lane);
+            float blk_m2 = subgroupMax(s2_lane);
+
+            float new_m0 = max(m0, blk_m0);
+            float new_m1 = max(m1, blk_m1);
+            float new_m2 = max(m2, blk_m2);
+
+            float alpha0 = exp(m0 - new_m0);
+            float alpha1 = exp(m1 - new_m1);
+            float alpha2 = exp(m2 - new_m2);
+
+            float p0_lane = (lane < valid_toks) ? exp(s0_lane - new_m0) : 0.0;
+            float p1_lane = (lane < valid_toks) ? exp(s1_lane - new_m1) : 0.0;
+            float p2_lane = (lane < valid_toks) ? exp(s2_lane - new_m2) : 0.0;
+
+            l0 = l0 * alpha0 + subgroupAdd(p0_lane);
+            l1 = l1 * alpha1 + subgroupAdd(p1_lane);
+            l2 = l2 * alpha2 + subgroupAdd(p2_lane);
+            m0 = new_m0; m1 = new_m1; m2 = new_m2;
+
+            o0 *= alpha0; o1 *= alpha1; o2 *= alpha2;
+
+            // Fold V norm into per-token weight before broadcasting via 1-cycle v_readlane_b32
+            float w0_lane = p0_lane * vn_lane;
+            float w1_lane = p1_lane * vn_lane;
+            float w2_lane = p2_lane * vn_lane;
+
+            // Reuse same 12 VGPRs for V bit-planes (3 coalesced global_load_b128)
+            uvec4 vb0 = v_planes[k_base + 0u];
+            uvec4 vb1 = v_planes[k_base + 32u];
+            uvec4 vb2 = v_planes[k_base + 64u];
+
+            for (uint t = 0u; t < valid_toks; ++t) {
+                vec4 vv = unpack4_tok(vb0, vb1, vb2, t);
+                float w0 = subgroupBroadcast(w0_lane, t);
+                float w1 = subgroupBroadcast(w1_lane, t);
+                float w2 = subgroupBroadcast(w2_lane, t);
+                o0 = fma(vec4(w0), vv, o0);
+                o1 = fma(vec4(w1), vv, o1);
+                o2 = fma(vec4(w2), vv, o2);
+            }
+        }
+    }
+
+    // Write Split-K partial outputs
+    uint out0 = ((qh0 + 0u) * pc.num_splits + split_id) * 32u + lane;
+    uint out1 = ((qh0 + 1u) * pc.num_splits + split_id) * 32u + lane;
+    uint out2 = ((qh0 + 2u) * pc.num_splits + split_id) * 32u + lane;
+    o_part[out0] = o0;
+    o_part[out1] = o1;
+    o_part[out2] = o2;
+
+    if (lane == 0u) {
+        ml_part[(qh0 + 0u) * pc.num_splits + split_id] = vec2(m0, l0);
+        ml_part[(qh0 + 1u) * pc.num_splits + split_id] = vec2(m1, l1);
+        ml_part[(qh0 + 2u) * pc.num_splits + split_id] = vec2(m2, l2);
+    }
+}

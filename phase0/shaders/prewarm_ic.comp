@@ -1,0 +1,95 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_realtime_clock : require
+#extension GL_KHR_memory_scope_semantics : require
+
+// Battle #7 Gate 0.7 — Path A1 (TEST_IN_PHASE_0): Preemptible Infinity Cache Pre-Warmer
+// - Warms <= 24 MiB of L+1 weights into Navi 33's 32 MB Infinity Cache (933-944 GB/s)
+// - WG0 Lane0 ONLY polls ReBAR cpu_done_flag every ~4 us via clockARB() -> broadcasts 4B L2 exit_flag
+// - All other WGs poll ONLY the 4B L2 exit_flag (1,770 GB/s, 0.007% PCIe overhead!)
+// - Target: <= 24 VGPRs, 0 LDS, 0 Scratch, preemption tail <= 5 us, zero ACQUIRE_MEM flush on weights!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf {
+    uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer FlagBuf {
+    uint flag;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer DummyBuf {
+    uvec4 data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t weight_addr;     // Base address of <= 24 MiB L+1 weight region
+    uint64_t rebar_flag_addr; // Coherent ReBAR cpu_done_flag (polled ONLY by WG0 Lane0!)
+    uint64_t l2_flag_addr;    // 4B VRAM L2 exit_flag (polled by all WGs!)
+    uint64_t dummy_addr;      // Isolated 16B scratch (never written unless sentinel hits)
+    uint num_uvec4;           // bytes / 16 (<= 24 MiB -> <= 1,572,864 uvec4s)
+    uint target_val;          // cpu_done_flag target epoch
+    uint poll_cycles;         // ~10,000 shader clock cycles (~4 us @ 2.5 GHz)
+    uint max_polls;           // Hard watchdog cap (e.g., 5000 polls = ~20 ms)
+} pc;
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint num_wgs = gl_NumWorkGroups.x;
+
+    Uvec4Buf w_buf = Uvec4Buf(pc.weight_addr);
+    FlagBuf rebar_f = FlagBuf(pc.rebar_flag_addr);
+    FlagBuf l2_f = FlagBuf(pc.l2_flag_addr);
+
+    // WG0 Lane0 acts as the dedicated ReBAR -> L2 watchdog (zero multi-WG PCIe traffic!)
+    if (wg == 0u) {
+        if (lid == 0u) {
+            // clockRealtimeEXT() = true 64-bit 100 MHz monotonic counter (NEVER wraps like 20-bit HW_REG_SHADER_CYCLES!)
+            uint64_t t_cur = clockRealtimeEXT();
+            uint64_t next_t = t_cur;
+            uint64_t clk_sink = 0ul;
+            for (uint p = 0u; p < pc.max_polls; ++p) {
+                uint v = atomicLoad(rebar_f.flag, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+                if (v >= pc.target_val) {
+                    atomicStore(l2_f.flag, pc.target_val, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+                    break;
+                }
+                next_t = t_cur + uint64_t(pc.poll_cycles);
+                while (t_cur < next_t) {
+                    t_cur = clockRealtimeEXT();
+                    clk_sink ^= t_cur;
+                }
+            }
+            atomicStore(l2_f.flag, pc.target_val, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+            if (clk_sink == 0xDEADBEEFCAFEBABEul) {
+                DummyBuf(pc.dummy_addr).data[0] = uvec4(uint(clk_sink));
+            }
+        }
+        return;
+    }
+
+    // Worker WGs (1 .. num_wgs-1) stream <= 24 MiB in 256 KiB strides, checking L2 exit_flag every stripe!
+    uint worker_id = wg - 1u;
+    uint num_workers = num_wgs - 1u;
+    const uint stripe_uvec4 = 16384u; // 256 KiB per stripe (~1 us at 252 GB/s)
+    uvec4 acc = uvec4(0u);
+
+    for (uint base = worker_id * stripe_uvec4; base < pc.num_uvec4; base += num_workers * stripe_uvec4) {
+        // Check 4B L2 exit_flag (1,770 GB/s, zero PCIe traffic)
+        uint done = atomicLoad(l2_f.flag, gl_ScopeDevice, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+        if (done >= pc.target_val) break;
+
+        uint end = min(base + stripe_uvec4, pc.num_uvec4);
+        // 4x unrolled global_load_b128 streaming stride (64 threads * 16B = 1 KiB per step -> 16 steps/stripe)
+        for (uint i = base + lid; i < end; i += 256u) {
+            acc ^= w_buf.data[i];
+            if (i + 64u  < end) acc ^= w_buf.data[i + 64u];
+            if (i + 128u < end) acc ^= w_buf.data[i + 128u];
+            if (i + 192u < end) acc ^= w_buf.data[i + 192u];
+        }
+    }
+
+    if (acc.x == 0xDEADBEEFu && acc.y == 0xCAFEBABEu) {
+        DummyBuf(pc.dummy_addr).data[0] = acc;
+    }
+}
