@@ -53,6 +53,20 @@ complete runnable engine; Milestones 1A–1D remain implementation work.
 Throughput figures in the plan are projections, not end-to-end benchmark
 results.
 
+## Roadmap and projected progress
+
+The effort weights below are planning estimates. On that basis, the completed
+Phase 0 work represents about **25% of the planned effort**; the remaining
+phases are future work, not delivery-date commitments.
+
+| Phase | Effort | Status | Core deliverables | Exit gate |
+| --- | ---: | --- | --- | --- |
+| **Phase 0 + Gate 0.8D: Silicon and spec lock** | 25% | **100% done** | Hardware characterization; ACO ISA and roofline probes; locked Qwen4 implementation plan and upstream model metadata. | `gate-0.8d-passed`; hardware assumptions validated on the target machine. |
+| **Phase 1A–1C: Core engine and dual slices** | 30% | **0% — next** | **1A:** HF-locked Python M0 oracle, streaming `.q4k` and `.engram` packers, quantization and quality guards. **1B:** Vulkan runtime, BDA arena, ReBAR, ERT, `io_uring`, AVX2 expert execution, and startup self-tests. **1C:** DeltaNet/Engram/MoE Slice A and QSA/MoE Slice B. | `ctest -L 1A/1B/1C` passes on target hardware; no ACO spills or scratch; MTP rollback is bit-exact. |
+| **Phase 1D: 40-layer real-checkpoint bring-up** | 20% | **0%** | Pack the Qwen4-35B-A3B checkpoint and Engram data; validate quality; bring up headless 32k/264k and Wayland 32k decode, `.kvc` v2 save/restore, and MTP. | Coherent generation with zero headless disk-expert misses, repeatable output, quality gates met, and bit-exact restore. |
+| **Phase 2: Prefill, serving, and polish** | 15% | **0%** | Chunked long-context prefill, CLI and OpenAI-compatible HTTP serving, and stability/performance validation. | Sustained multi-turn sessions at 32k–264k without OOM, TDR, or swap drift. |
+| **Phase 3: Qwen 4.x ecosystem** | 10% | **0%** | Config-driven support for additional Qwen 4.x checkpoints; optional vision and Multi-LoRA support; automated benchmark and quality-regression suite. | Bring up a second Qwen 4.x checkpoint without engine-code changes. |
+
 ## Project notes
 
 The material in [`.agents/context`](.agents/context) includes research that
