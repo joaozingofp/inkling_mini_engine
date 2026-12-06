@@ -36,34 +36,25 @@ The planned runtime is a hybrid CPU/GPU system:
 
 ## Current state
 
-The project has completed hardware characterization and documented the
-Phase 0.8D micro-gate results in
-[`EMPIRICAL_BASELINE.md`](.agents/context/EMPIRICAL_BASELINE.md). The
-documented GPU kernel/ISA gates pass. CPU AVX2 probes establish a useful
-execution range for cold experts. Engram I/O at the default MTP depth is a
-soft pass rather than a hard latency pass, so the plan calls for a host-RAM
-page cache and uses MTP depth 2 as the default.
-
-The Phase 1 architecture and acceptance criteria are recorded in the
-[Qwen4 implementation plan](IMPLEMENTATION_PLAN_QWEN4.md). The repository
-currently contains Phase 0 probes, selected GPU kernels, and upstream Qwen4
-model metadata. The planned packers, general runtime, end-to-end parity
-harnesses, and full 40-layer decode bring-up are not yet represented as a
-complete runnable engine; Milestones 1A–1D remain implementation work.
-Throughput figures in the plan are projections, not end-to-end benchmark
-results.
+The project has completed hardware characterization and Gate 0.8D, and
+Milestones 1A, 1B, and 1C have passed and been signed off. These milestones
+deliver the Python oracle and packers, Vulkan/`io_uring`/AVX2 runtime, and
+single-layer DeltaNet/Engram and QSA parity slices. Milestone 1D is ready to
+start; it covers full 40-layer real-checkpoint bring-up and long-context
+validation. Throughput figures in the plan are projections, not full-model
+end-to-end benchmark results.
 
 ## Roadmap and projected progress
 
-The effort weights below are planning estimates. On that basis, the completed
-Phase 0 work represents about **25% of the planned effort**; the remaining
-phases are future work, not delivery-date commitments.
+The effort weights below are planning estimates. On that basis, completed
+work through Milestone 1C represents about **55% of the planned effort**; the
+remaining phases are future work, not delivery-date commitments.
 
 | Phase | Effort | Status | Core deliverables | Exit gate |
 | --- | ---: | --- | --- | --- |
 | **Phase 0 + Gate 0.8D: Silicon and spec lock** | 25% | **100% done** | Hardware characterization; ACO ISA and roofline probes; locked Qwen4 implementation plan and upstream model metadata. | `gate-0.8d-passed`; hardware assumptions validated on the target machine. |
-| **Phase 1A–1C: Core engine and dual slices** | 30% | **0% — next** | **1A:** HF-locked Python M0 oracle, streaming `.q4k` and `.engram` packers, quantization and quality guards. **1B:** Vulkan runtime, BDA arena, ReBAR, ERT, `io_uring`, AVX2 expert execution, and startup self-tests. **1C:** DeltaNet/Engram/MoE Slice A and QSA/MoE Slice B. | `ctest -L 1A/1B/1C` passes on target hardware; no ACO spills or scratch; MTP rollback is bit-exact. |
-| **Phase 1D: 40-layer real-checkpoint bring-up** | 20% | **0%** | Pack the Qwen4-35B-A3B checkpoint and Engram data; validate quality; bring up headless 32k/264k and Wayland 32k decode, `.kvc` v2 save/restore, and MTP. | Coherent generation with zero headless disk-expert misses, repeatable output, quality gates met, and bit-exact restore. |
+| **Phase 1A–1C: Core engine and dual slices** | 30% | **100% done** | **1A:** HF-locked Python M0 oracle, streaming `.q4k` and `.engram` packers, quantization and quality guards. **1B:** Vulkan runtime, BDA arena, ReBAR, ERT, `io_uring`, AVX2 expert execution, and startup self-tests. **1C:** DeltaNet/Engram/MoE Slice A and QSA/MoE Slice B. | `ctest -L 1A/1B/1C` passes on target hardware; no ACO spills or scratch; MTP rollback is bit-exact. |
+| **Phase 1D: 40-layer real-checkpoint bring-up** | 20% | **0% — ready to start** | Pack the Qwen4-35B-A3B checkpoint and Engram data; validate quality; bring up headless 32k/264k and Wayland 32k decode, `.kvc` v2 save/restore, and MTP. | Coherent generation with zero headless disk-expert misses, repeatable output, quality gates met, and bit-exact restore. |
 | **Phase 2: Prefill, serving, and polish** | 15% | **0%** | Chunked long-context prefill, CLI and OpenAI-compatible HTTP serving, and stability/performance validation. | Sustained multi-turn sessions at 32k–264k without OOM, TDR, or swap drift. |
 | **Phase 3: Qwen 4.x ecosystem** | 10% | **0%** | Config-driven support for additional Qwen 4.x checkpoints; optional vision and Multi-LoRA support; automated benchmark and quality-regression suite. | Bring up a second Qwen 4.x checkpoint without engine-code changes. |
 
