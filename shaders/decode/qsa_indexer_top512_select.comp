@@ -375,6 +375,14 @@ void main() {
                         }
                     }
                 }
+                if (tid < (pc.num_blocks - tail_beg)) {
+                    uint blk = tail_beg + tid;
+                    uint s = sc_ro.data[score_base + blk];
+                    if (coarse_bin_11(s) == piv0 && ((s >> l1_shift) & 0x7FFu) == piv1) {
+                        uint b2 = (s >> l2_shift) & l2_mask;
+                        if (inc_eq ? (b2 >= piv2) : (b2 > piv2)) s_sel[atomicAdd(s_meta[4], 1u)] = blk;
+                    }
+                }
                 barrier();
             }
 

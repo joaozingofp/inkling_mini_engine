@@ -79,18 +79,28 @@ uint coarse_bin_11(uint su) {
     return (b == 0u) ? 1u : b;
 }
 
+f16vec2 unpack_2_e4m3_signed_raw(uint u16_val) {
+    uint b0 = u16_val & 0xFFu;
+    uint b1 = (u16_val >> 8) & 0xFFu;
+    uint m0 = b0 & 0x7Fu;
+    uint m1 = b1 & 0x7Fu;
+    uint h0 = (m0 == 0x7Fu) ? 0u : ((m0 << 7) | ((b0 & 0x80u) << 8));
+    uint h1 = (m1 == 0x7Fu) ? 0u : ((m1 << 7) | ((b1 & 0x80u) << 8));
+    return unpackFloat2x16(h0 | (h1 << 16));
+}
+
 float score_uvec4_8lanes(uvec4 kw, float k_scl_x32,
                          f16vec2 q0[8], f16vec2 q1[8], f16vec2 q2[8], f16vec2 q3[8],
                          float w0, float w1, float w2, float w3,
                          uint sub_lane, uint blk_id, uint q_pos) {
-    f16vec2 k0 = unpack_2_e4m3_signed_norm(kw.x & 0xFFFFu);
-    f16vec2 k1 = unpack_2_e4m3_signed_norm(kw.x >> 16);
-    f16vec2 k2 = unpack_2_e4m3_signed_norm(kw.y & 0xFFFFu);
-    f16vec2 k3 = unpack_2_e4m3_signed_norm(kw.y >> 16);
-    f16vec2 k4 = unpack_2_e4m3_signed_norm(kw.z & 0xFFFFu);
-    f16vec2 k5 = unpack_2_e4m3_signed_norm(kw.z >> 16);
-    f16vec2 k6 = unpack_2_e4m3_signed_norm(kw.w & 0xFFFFu);
-    f16vec2 k7 = unpack_2_e4m3_signed_norm(kw.w >> 16);
+    f16vec2 k0 = unpack_2_e4m3_signed_raw(kw.x & 0xFFFFu);
+    f16vec2 k1 = unpack_2_e4m3_signed_raw(kw.x >> 16);
+    f16vec2 k2 = unpack_2_e4m3_signed_raw(kw.y & 0xFFFFu);
+    f16vec2 k3 = unpack_2_e4m3_signed_raw(kw.y >> 16);
+    f16vec2 k4 = unpack_2_e4m3_signed_raw(kw.z & 0xFFFFu);
+    f16vec2 k5 = unpack_2_e4m3_signed_raw(kw.z >> 16);
+    f16vec2 k6 = unpack_2_e4m3_signed_raw(kw.w & 0xFFFFu);
+    f16vec2 k7 = unpack_2_e4m3_signed_raw(kw.w >> 16);
 
     f16vec2 a0 = fma(k0, q0[0], f16vec2(float16_t(0.0)));
     a0 = fma(k1, q0[1], a0); a0 = fma(k2, q0[2], a0); a0 = fma(k3, q0[3], a0);
@@ -165,14 +175,15 @@ void main() {
     U32WO     sc_wo = U32WO(pc.scores_u32_addr);
     U32RW     hg_rw = U32RW(pc.hist_global_addr);
 
-    // Load 16 FP16 Q dims per head (8 f16vec2 x 4 heads = 32 VGPRs)
+    // Load 16 FP16 Q dims per head (pre-scaled by 8.0 once -> eliminates 16x v_pk_mul_f16 per iter!)
     f16vec2 q0[8], q1[8], q2[8], q3[8];
     uint q_lane_off = sub_lane * 8u;
+    const f16vec2 Q_SCALE_8 = f16vec2(float16_t(8.0));
     [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-        q0[j] = (0u < SPEC_H_IDX) ? q_buf.data[(m * SPEC_H_IDX + 0u) * 64u + q_lane_off + j] : f16vec2(float16_t(0.0));
-        q1[j] = (1u < SPEC_H_IDX) ? q_buf.data[(m * SPEC_H_IDX + 1u) * 64u + q_lane_off + j] : f16vec2(float16_t(0.0));
-        q2[j] = (2u < SPEC_H_IDX) ? q_buf.data[(m * SPEC_H_IDX + 2u) * 64u + q_lane_off + j] : f16vec2(float16_t(0.0));
-        q3[j] = (3u < SPEC_H_IDX) ? q_buf.data[(m * SPEC_H_IDX + 3u) * 64u + q_lane_off + j] : f16vec2(float16_t(0.0));
+        q0[j] = (0u < SPEC_H_IDX) ? (q_buf.data[(m * SPEC_H_IDX + 0u) * 64u + q_lane_off + j] * Q_SCALE_8) : f16vec2(float16_t(0.0));
+        q1[j] = (1u < SPEC_H_IDX) ? (q_buf.data[(m * SPEC_H_IDX + 1u) * 64u + q_lane_off + j] * Q_SCALE_8) : f16vec2(float16_t(0.0));
+        q2[j] = (2u < SPEC_H_IDX) ? (q_buf.data[(m * SPEC_H_IDX + 2u) * 64u + q_lane_off + j] * Q_SCALE_8) : f16vec2(float16_t(0.0));
+        q3[j] = (3u < SPEC_H_IDX) ? (q_buf.data[(m * SPEC_H_IDX + 3u) * 64u + q_lane_off + j] * Q_SCALE_8) : f16vec2(float16_t(0.0));
     }
     float w0 = (0u < SPEC_H_IDX) ? w_buf.data[m * SPEC_H_IDX + 0u] : 0.0;
     float w1 = (1u < SPEC_H_IDX) ? w_buf.data[m * SPEC_H_IDX + 1u] : 0.0;
@@ -185,6 +196,7 @@ void main() {
     uint num_pages = (pc.num_blocks + 511u) >> 9;
     uint score_base = m * pc.score_stride;
 
+    uint bin1_cnt = 0u;
     // Each WG processes whole 512-block pages (uniform page_bda in SGPRs -> 0 v_readfirstlane!)
     // 8 Wave32s x 4 blocks/wave = 32 blocks per step -> 16 steps/page (unrolled 2x = 8 iters/page!)
     for (uint pg = gl_WorkGroupID.x; pg < num_pages; pg += gl_NumWorkGroups.x) {
@@ -218,16 +230,23 @@ void main() {
                     uint su0 = (gb0 > max_valid_blk) ? 0u
                              : ((gb0 < pc.sink_blocks || gb0 >= local_start_blk) ? 0xFFFFFFFFu : float_to_ordered_u32(s0));
                     sc_wo.data[score_base + gb0] = su0;
-                    atomicAdd(s_hist[coarse_bin_11(su0)], 1u);
+                    uint bin0 = coarse_bin_11(su0);
+                    if (bin0 == 1u) bin1_cnt += 1u;
+                    else atomicAdd(s_hist[bin0], 1u);
                 }
                 if (v1) {
                     uint su1 = (gb1 > max_valid_blk) ? 0u
                              : ((gb1 < pc.sink_blocks || gb1 >= local_start_blk) ? 0xFFFFFFFFu : float_to_ordered_u32(s1));
                     sc_wo.data[score_base + gb1] = su1;
-                    atomicAdd(s_hist[coarse_bin_11(su1)], 1u);
+                    uint bin1 = coarse_bin_11(su1);
+                    if (bin1 == 1u) bin1_cnt += 1u;
+                    else atomicAdd(s_hist[bin1], 1u);
                 }
             }
         }
+    }
+    if (bin1_cnt != 0u) {
+        atomicAdd(s_hist[1], bin1_cnt);
     }
 
     barrier();

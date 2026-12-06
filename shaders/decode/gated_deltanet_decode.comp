@@ -1,20 +1,29 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 #include "deltanet_math.glslh"
+#include "rmsnorm_common.glslh"
 
-// Gate 0.8D / Production 1C: Gated DeltaNet FP32 Recurrent Decode (M=1..4)
+// Gate 0.8D / Production 1C: Gated DeltaNet FP32 Recurrent Decode (M=1..4) + Plain-Weight RMSNormGated * sigmoid(z_t)
 // - State layout: [num_layers, H_v=32, d_v=128, d_k=128] FP32 (2.000 MiB/layer, 60.000 MiB total)
-// - Wave32 tiling: WG=(32,1,1), R_v=4 rows/WG, grid=(32, H_v=32, num_layers) -> 1,024 WGs/layer (16 waves/SIMD32)
-// - Reads S_in (S_commit) ONCE into 16 VGPRs (4 x vec4), loops m=0..active_m-1 strictly in registers,
-//   writes S_out (S_work) ONCE (4x state-traffic amortization for M=4, S_commit untouched for 0-ULP rollback!).
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// - Wave32 tiling: WG=(32, 32, 1) = 32 waves/WG (1 WG per vh head, 16 waves/SIMD32), grid=(1, H_v=32, num_layers).
+//   Each wave row_blk = gl_LocalInvocationID.y (0..31) owns 4 d_v rows; lane = gl_LocalInvocationID.x owns 4 d_k cols.
+// - Reads S_in (S_commit) ONCE into 16 VGPRs, loops m=0..active_m-1 in registers via deltanet_update_row() (0-ULP
+//   identical to gated_deltanet_rollback_commit.comp), writes S_out (S_work) ONCE!
+// - When (flags & GDN_DECODE_FLAG_APPLY_GATED_NORM) != 0: applies Qwen4MoeTextRMSNormGated
+//   (plain weight, NO +1.0 offset, * sigmoid(z_t)) across all 128 d_v dims via 128 B LDS s_sq[32]!
+layout(local_size_x = 32, local_size_y = 32, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_GDN_VH = 32u;
 layout(constant_id = 1) const uint SPEC_GDN_KH = 16u;
+
+#define GDN_DECODE_FLAG_APPLY_GATED_NORM (1u << 0)
+#define GDN_DECODE_FLAG_OUT_FP16         (1u << 1)
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
     vec4 data[];
@@ -25,27 +34,34 @@ layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer V
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
     float data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F16Vec2WO {
+    f16vec2 data[];
+};
 
 layout(push_constant) uniform PC {
-    uint64_t s_in_addr;    // [L, H_v, 128, 32] vec4 (S_commit, strictly read-only!)
-    uint64_t s_out_addr;   // [L, H_v, 128, 32] vec4 (S_work)
-    uint64_t q_addr;       // [L, M, H_k, 32] vec4 (L2-normed & pre-scaled by 1/sqrt(128))
-    uint64_t k_addr;       // [L, M, H_k, 32] vec4 (L2-normed)
-    uint64_t v_addr;       // [L, M, H_v, 32] vec4 (128 floats = 32 vec4 per head)
-    uint64_t alpha_addr;   // [L, M, H_v] float (exp(-exp(A_log) * softplus(a + dt_bias)))
-    uint64_t beta_addr;    // [L, M, H_v] float (sigmoid(b))
-    uint64_t o_out_addr;   // [L, M, H_v, 32] vec4 (4 rows packed per WG write)
-    uint     active_m;     // 1..4
-    uint     layer_stride_m; // M stride in q/k/v/alpha/beta/o buffers (e.g. 4)
-    uint     pad0;
-    uint     pad1;
+    uint64_t s_in_addr;        // +0x00: [L, H_v, 128, 32] vec4 (S_commit, read-only)
+    uint64_t s_out_addr;       // +0x08: [L, H_v, 128, 32] vec4 (S_work)
+    uint64_t q_addr;           // +0x10: [L, M, H_k, 32] vec4
+    uint64_t k_addr;           // +0x18: [L, M, H_k, 32] vec4
+    uint64_t v_addr;           // +0x20: [L, M, H_v, 32] vec4
+    uint64_t alpha_addr;       // +0x28: [L, M, H_v] float
+    uint64_t beta_addr;        // +0x30: [L, M, H_v] float
+    uint64_t o_out_addr;       // +0x38: [L, M, H_v, 32] vec4 (or FP16 when OUT_FP16)
+    uint     active_m;         // +0x40: 1..4
+    uint     layer_stride_m;   // +0x44: M stride in q/k/v/alpha/beta/o/z buffers
+    uint64_t z_addr;           // +0x48: [L, M, H_v, 32] vec4 (z_t for sigmoid(z_t); 0 = skip)
+    uint64_t norm_weight_addr; // +0x50: [128] FP32 plain RMSNorm weight (NO +1.0!)
+    float    norm_eps;         // +0x58: 1e-6
+    uint     flags;            // +0x5C: Q4GdnDecodeFlags
 } pc;
 
+shared float s_sq[32]; // 128 B LDS for exact per-head d_v=128 RMSNorm reduction
+
 void main() {
-    uint row_blk = gl_WorkGroupID.x; // 0..31 (4 rows per WG -> 128 d_v rows)
-    uint vh      = gl_WorkGroupID.y; // 0..31
-    uint layer   = gl_WorkGroupID.z; // 0 for 1L, 0..29 for 30L batch
-    uint lane    = gl_LocalInvocationID.x;
+    uint row_blk = gl_LocalInvocationID.y; // 0..31 (4 rows per wave -> 128 d_v rows)
+    uint vh      = gl_WorkGroupID.y;       // 0..31
+    uint layer   = gl_WorkGroupID.z;       // 0 for 1L, 0..29 for 30L batch
+    uint lane    = gl_LocalInvocationID.x; // 0..31
 
     uint gqa_ratio = SPEC_GDN_VH / SPEC_GDN_KH; // 2
     uint kh        = vh / gqa_ratio;
@@ -57,9 +73,11 @@ void main() {
     Vec4RO v_buf = Vec4RO(pc.v_addr);
     F32RO  a_buf = F32RO(pc.alpha_addr);
     F32RO  b_buf = F32RO(pc.beta_addr);
-    Vec4WO o_buf = Vec4WO(pc.o_out_addr);
 
-    // State base: [layer][vh][row_blk * 4][lane] in vec4 units (4096 vec4 per head)
+    bool do_norm = ((pc.flags & GDN_DECODE_FLAG_APPLY_GATED_NORM) != 0u) &&
+                   (pc.z_addr != 0ul) && (pc.norm_weight_addr != 0ul);
+    bool out_f16 = (pc.flags & GDN_DECODE_FLAG_OUT_FP16) != 0u;
+
     uint s_base = ((layer * SPEC_GDN_VH + vh) * 128u + row_blk * 4u) * 32u + lane;
 
     // Burst-load 4 rows of FP32 state ONCE (4 x global_load_b128 -> s_clause)
@@ -77,9 +95,9 @@ void main() {
 
         vec4 k_vec = k_buf.data[qk_idx];
         vec4 q_vec = q_buf.data[qk_idx];
-        vec4 v_vec = v_buf.data[vh_idx * 32u + row_blk]; // wave-uniform s_load_b128!
-        float alpha = a_buf.data[vh_idx];                // wave-uniform s_load_b32
-        float beta  = b_buf.data[vh_idx];                // wave-uniform s_load_b32
+        vec4 v_vec = v_buf.data[vh_idx * 32u + row_blk];
+        float alpha = a_buf.data[vh_idx];
+        float beta  = b_buf.data[vh_idx];
 
         deltanet_update_row(s0, k_vec, alpha, beta, v_vec.x);
         deltanet_update_row(s1, k_vec, alpha, beta, v_vec.y);
@@ -90,9 +108,36 @@ void main() {
         float o1 = deltanet_query_row(s1, q_vec);
         float o2 = deltanet_query_row(s2, q_vec);
         float o3 = deltanet_query_row(s3, q_vec);
+        vec4 o_vec = vec4(o0, o1, o2, o3);
+
+        if (do_norm) {
+            if (lane == 0u) {
+                s_sq[row_blk] = dot(o_vec, o_vec);
+            }
+            barrier();
+            if (row_blk == 0u) {
+                float tot = subgroupAdd(s_sq[lane]);
+                if (lane == 0u) s_sq[0] = tot;
+            }
+            barrier();
+            if (lane == 0u) {
+                float inv_rms = qwen4_rmsnorm_inv_rms(s_sq[0], 1.0 / 128.0, pc.norm_eps);
+                vec4 w_vec = Vec4RO(pc.norm_weight_addr).data[row_blk];
+                vec4 z_vec = Vec4RO(pc.z_addr).data[vh_idx * 32u + row_blk];
+                o_vec = qwen4_rmsnorm_gated_plain_sigmoid_v4(o_vec, inv_rms, w_vec, z_vec);
+            }
+            barrier();
+        }
 
         if (lane == 0u) {
-            o_buf.data[vh_idx * 32u + row_blk] = vec4(o0, o1, o2, o3);
+            uint dst_v4 = vh_idx * 32u + row_blk;
+            if (out_f16) {
+                F16Vec2WO o16 = F16Vec2WO(pc.o_out_addr);
+                o16.data[dst_v4 * 2u + 0u] = f16vec2(float16_t(o_vec.x), float16_t(o_vec.y));
+                o16.data[dst_v4 * 2u + 1u] = f16vec2(float16_t(o_vec.z), float16_t(o_vec.w));
+            } else {
+                Vec4WO(pc.o_out_addr).data[dst_v4] = o_vec;
+            }
         }
     }
 

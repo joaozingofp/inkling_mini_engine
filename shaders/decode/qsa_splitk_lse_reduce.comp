@@ -1,17 +1,29 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Gate 0.8D / Production 1C: QSA Split-K Deterministic Online-Softmax Merge
+#include "rmsnorm_common.glslh"
+
+// Gate 0.8D / Production 1C: QSA Split-K Deterministic Online-Softmax Merge + Fused * sigmoid(gate)
 // - WG=(32,1,1), grid=(16, M, 1), LDS=0 B, VGPR <= 48, 0 atomics, 0-ULP repeatable!
 // - Each lane owns 8 dims (8*l .. 8*l+7) of head_dim = 256, merges s = 0..S-1 in canonical ascending order.
+// - When (flags & QSA_REDUCE_FLAG_APPLY_SIGMOID_GATE) != 0 and gate_addr != 0:
+//     multiplies attn_out by sigmoid(gate) from 2x q_proj right before O_proj!
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#define QSA_REDUCE_FLAG_APPLY_SIGMOID_GATE (1u << 0)
+#define QSA_REDUCE_FLAG_GATE_IS_FP16       (1u << 1)
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
     float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16RO {
+    float16_t data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2RO {
     vec2 data[];
@@ -21,11 +33,14 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F1
 };
 
 layout(push_constant) uniform PC {
-    uint64_t o_part_addr;  // [M, 16, S, 256] float
-    uint64_t ml_part_addr; // [M, 16, S] vec2 (m_s in log2 domain, l_s)
-    uint64_t o_out_addr;   // [M, 16, 128] f16vec2
-    uint     num_splits;   // S (1..32)
-    uint     pad0;
+    uint64_t o_part_addr;  // +0x00: [M, 16, S, 256] float
+    uint64_t ml_part_addr; // +0x08: [M, 16, S] vec2 (m_s in log2 domain, l_s)
+    uint64_t o_out_addr;   // +0x10: [M, 16, 128] f16vec2
+    uint     num_splits;   // +0x18: S (1..64)
+    uint     pad0;         // +0x1C
+    uint64_t gate_addr;    // +0x20: optional [M, gate_stride] FP32/FP16 gate slice (0 = skip)
+    uint     gate_stride;  // +0x28: elements per token (e.g. 9856 inside qkv_idx_out, or 4096)
+    uint     flags;        // +0x2C: Q4QsaReduceFlags
 } pc;
 
 void main() {
@@ -63,9 +78,26 @@ void main() {
     }
 
     float inv_l = (l_tot > 0.0) ? (1.0 / l_tot) : 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) acc[i] *= inv_l;
+
+    if ((pc.flags & QSA_REDUCE_FLAG_APPLY_SIGMOID_GATE) != 0u && pc.gate_addr != 0ul) {
+        uint g_base = m * pc.gate_stride + q_head * 256u + lane * 8u;
+        if ((pc.flags & QSA_REDUCE_FLAG_GATE_IS_FP16) != 0u) {
+            F16RO g16 = F16RO(pc.gate_addr);
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                acc[i] *= qwen4_sigmoid_f32(float(g16.data[g_base + i]));
+            }
+        } else {
+            F32RO g32 = F32RO(pc.gate_addr);
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                acc[i] *= qwen4_sigmoid_f32(g32.data[g_base + i]);
+            }
+        }
+    }
+
     uint out_off = (m * 16u + q_head) * 128u + lane * 4u;
-    o_wo.data[out_off + 0u] = f16vec2(float16_t(acc[0] * inv_l), float16_t(acc[1] * inv_l));
-    o_wo.data[out_off + 1u] = f16vec2(float16_t(acc[2] * inv_l), float16_t(acc[3] * inv_l));
-    o_wo.data[out_off + 2u] = f16vec2(float16_t(acc[4] * inv_l), float16_t(acc[5] * inv_l));
-    o_wo.data[out_off + 3u] = f16vec2(float16_t(acc[6] * inv_l), float16_t(acc[7] * inv_l));
+    o_wo.data[out_off + 0u] = f16vec2(float16_t(acc[0]), float16_t(acc[1]));
+    o_wo.data[out_off + 1u] = f16vec2(float16_t(acc[2]), float16_t(acc[3]));
+    o_wo.data[out_off + 2u] = f16vec2(float16_t(acc[4]), float16_t(acc[5]));
+    o_wo.data[out_off + 3u] = f16vec2(float16_t(acc[6]), float16_t(acc[7]));
 }
