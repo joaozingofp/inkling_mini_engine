@@ -1,0 +1,139 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "qwen4_types.glslh"
+#include "nvfp4_unpack.glslh"
+
+// Milestone 1C Shared Shader 1.7: moe_nvfp4_down_proj_q4.comp
+// - WG=(32,1,1), Indirect grid=(128, total_dispatched, 1) (16 rows/WG = 2,048 hidden dims).
+// - K = 512 = 16 uvec4/row -> 16 lanes cover an ENTIRE row in ONE load (2 rows in parallel per Wave32!).
+// - 4-XOR half-wave reduction (XOR 1,2,4,8), 0 B LDS, <= 48 VGPRs, >= 200 GB/s, 0 atomics.
+// - Writes router-weighted FP32 partials to down_partials_addr[(slot_idx * active_m + m) * 2048 + row].
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#define MOE_FLAG_SWIGLU_FP32 (1u << 1)
+
+#define SLOT_OFF_DOWN_NIB  0x100000ul
+#define SLOT_OFF_DOWN_SCL  0x1A0000ul
+#define SLOT_OFF_META_TAIL 0x1B0000ul
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO {
+    uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16RO {
+    uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F16Vec2RO {
+    f16vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2RO {
+    vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 64) readonly buffer RoutingPlanRO {
+    Q4RoutingPlan plan;
+};
+
+layout(push_constant) uniform PC {
+    uint64_t swiglu_in_addr;     // +0x00: [33, M, 512] FP16 or FP32
+    uint64_t routing_plan_addr;  // +0x08: Q4RoutingPlan BDA
+    uint64_t expert_arena_base;  // +0x10: base BDA of 1,773,568 B NVFP4 VRAM slots
+    uint64_t shared_slot_bda;    // +0x18: BDA of folded shared expert slot
+    uint64_t down_partials_addr; // +0x20: [33, M, 2048] FP32 router-weighted partials
+    uint     active_m;           // +0x28: 1..4
+    uint     slot_stride_bytes;  // +0x2C: 1,773,568 (0x1B1000)
+    uint     flags;              // +0x30
+    uint     pad0;               // +0x34
+} pc;
+
+void load_h32(uint slot_idx, uint m, uint sub_lane, bool in_is_f32, out f16vec2 xv[16]) {
+    uint base = ((slot_idx * pc.active_m + m) * QWEN4_MOE_INTER + sub_lane * 32u) >> 1;
+    if (in_is_f32) {
+        Vec2RO h32 = Vec2RO(pc.swiglu_in_addr);
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+            vec2 v = h32.data[base + j];
+            xv[j] = f16vec2(float16_t(v.x), float16_t(v.y));
+        }
+    } else {
+        F16Vec2RO h16 = F16Vec2RO(pc.swiglu_in_addr);
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+            xv[j] = h16.data[base + j];
+        }
+    }
+}
+
+float reduce16(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
+
+void main() {
+    uint row0     = gl_WorkGroupID.x * 16u; // 0..2032
+    uint slot_idx = gl_WorkGroupID.y;       // 0..total_dispatched-1
+    uint lane     = gl_LocalInvocationID.x;
+    uint sub_id   = lane >> 4;              // 0..1 (2 rows in parallel!)
+    uint sub_lane = lane & 15u;             // 0..15 (16 x 32 = 512 K!)
+
+    RoutingPlanRO rp = RoutingPlanRO(pc.routing_plan_addr);
+    Q4RoutedExpertSlot slot = rp.plan.slots[slot_idx];
+    uint active_mask = slot.active_mask;
+
+    F32WO dp_wo = F32WO(pc.down_partials_addr);
+
+    uint64_t slot_bda = ((slot.flags & QWEN4_ROUTING_SLOT_IS_SHARED) != 0u)
+                        ? pc.shared_slot_bda
+                        : (pc.expert_arena_base + uint64_t(slot.vram_slot_idx) * uint64_t(pc.slot_stride_bytes));
+
+    Uvec4RO dn = Uvec4RO(slot_bda + SLOT_OFF_DOWN_NIB);
+    U16RO   ds = U16RO(slot_bda + SLOT_OFF_DOWN_SCL);
+    F32RO   mt = F32RO(slot_bda + SLOT_OFF_META_TAIL);
+    float ts_down = mt.data[2];
+
+    bool in_is_f32 = (pc.flags & MOE_FLAG_SWIGLU_FP32) != 0u;
+
+    // For inactive tokens, zero out partials so hc_pre_mix_rebar_merge sums unconditionally
+    for (uint m = 0u; m < pc.active_m; ++m) {
+        if ((active_mask & (1u << m)) == 0u) {
+            if (lane < 16u) {
+                dp_wo.data[(slot_idx * pc.active_m + m) * QWEN4_HIDDEN_DIM + row0 + lane] = 0.0;
+            }
+        }
+    }
+    if (active_mask == 0u) return;
+
+    // Preload active tokens' h vectors into registers? Better: iterate m in outer or pair rows in inner!
+    // Outer loop over 4-row chunks (4 x 2 = 8 rows per pass -> 2 passes for 16 rows) to keep VGPRs <= 48!
+    for (uint m = 0u; m < pc.active_m; ++m) {
+        if ((active_mask & (1u << m)) == 0u) continue;
+
+        f16vec2 xv[16];
+        load_h32(slot_idx, m, sub_lane, in_is_f32, xv);
+        float scale_w = ts_down * slot.weight[m];
+        uint out_base = (slot_idx * pc.active_m + m) * QWEN4_HIDDEN_DIM + row0;
+
+        [[unroll]] for (uint r = 0u; r < 16u; r += 2u) {
+            uint row = row0 + r + sub_id;
+            uvec4 p = dn.data[row * 16u + sub_lane];
+            f16vec2 s = unpack_2_e4m3_scale_x16(uint(ds.data[row * 16u + sub_lane]));
+            float dot_val = reduce16(dot32_pk_f16(p, s, xv));
+            if (sub_lane == 0u) {
+                dp_wo.data[out_base + r + sub_id] = dot_val * scale_w;
+            }
+        }
+    }
+}

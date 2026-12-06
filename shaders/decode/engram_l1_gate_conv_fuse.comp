@@ -1,0 +1,233 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "rmsnorm_common.glslh"
+
+// Milestone 1C: Layer-1 Entry PLE/Engram Signed-Sqrt Gate + Dilated Causal Conv1d + Residual Fuse
+// - WG=(256,1,1) = 8 Wave32s (2 waves = 64 threads per HC stream), grid=(1,1,1).
+// - 8,192 channels (4 streams x 2,048 dims) -> 32 channels/thread, 64 B LDS (<= 1,024 B), <= 64 VGPR.
+// - Matches tools/oracle/q4_ref_math.py:ple_step verbatim:
+//     * Group RMSNorm (+1.0, group_size=2048) on key[4,2048] & query X_1[4,2048]
+//     * Per-stream dot g[s] = sum_d(key_normed * query_normed) / sqrt(2048.0)
+//     * Signed-sqrt compression: g = sqrt(max(abs(g), 1e-6)) * sign(g)
+//     * gated_val[s,d] = sigmoid(g[s]) * val[d]
+//     * Group RMSNorm (+1.0, group_size=2048) on gated_val -> gated_val_normed
+//     * Dilated causal conv1d (K=4, dilation=pc.conv_dilation=3, state_len=9) + SiLU
+//     * X_1 += gated_val + conv_out
+// - Supports ENGRAM_FUSE_FLAG_ROLLBACK_COMMIT_ONLY (0-ULP exact conv state replay)
+//   and ENGRAM_FUSE_FLAG_NORM_W_FP16.
+// - conv_state_in ([9, 8192] FP32) is strictly read-only; conv_state_out updated race-free per channel.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint  ENGRAM_FUSE_FLAG_ROLLBACK_COMMIT_ONLY = 1u << 0;
+const uint  ENGRAM_FUSE_FLAG_NORM_W_FP16          = 1u << 1;
+const uint  ENGRAM_CHANNELS                       = 8192u;
+const uint  ENGRAM_STREAM_DIM                     = 2048u;
+const uint  ENGRAM_KV_STRIDE                      = 10240u; // key[8192] + val[2048]
+const float INV_2048                              = 1.0 / 2048.0;
+const float INV_SQRT_2048                         = 0.02209708691207961;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32RW {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16RO {
+    float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+
+// Exact byte-for-byte mirror of qwen4::PcEngramL1GateConvFuse (72 B, push_constants_1c.h)
+layout(push_constant) uniform PC {
+    uint64_t x_addr;              // +0x00: [M, 4, 2048] FP32 X_1 in/out (X_1 += ple_out)
+    uint64_t kv_eng_addr;         // +0x08: [M, 10240] FP32 output of W_KV_eng (key[8192], val[2048])
+    uint64_t norm_weights_addr;   // +0x10: [3, 8192] FP32/FP16 packed (norm_key, norm_query, norm_conv; all +1.0)
+    uint64_t conv_w_addr;         // +0x18: [8192, 4] FP32 depthwise dilated conv1d weights (K=4, d=3)
+    uint64_t conv_state_in_addr;  // +0x20: [9, 8192] FP32 engram_conv_buf[cur] (288 KiB, read-only)
+    uint64_t conv_state_out_addr; // +0x28: [9, 8192] FP32 engram_conv_buf[cur^1] (288 KiB)
+    uint64_t conv_replay_addr;    // +0x30: [3, 8192] FP32 saved gated_val_normed for 0-ULP rollback
+    uint     active_m;            // +0x38: 1..4 (or commit_count when ROLLBACK_COMMIT_ONLY)
+    uint     conv_dilation;       // +0x3C: 3 (short_conv_state_len = (4-1)*3 = 9)
+    float    norm_eps;            // +0x40: 1e-6f
+    uint     flags;               // +0x44: Q4EngramFuseFlags
+} pc;
+
+// 64 B LDS: 4 streams x 2 waves x 2 slots
+shared float s_red0[8];
+shared float s_red1[8];
+
+float load_norm_w(uint idx, bool is_fp16) {
+    if (is_fp16) {
+        return float(F16RO(pc.norm_weights_addr).data[idx]);
+    }
+    return F32RO(pc.norm_weights_addr).data[idx];
+}
+
+void main() {
+    uint tid      = gl_LocalInvocationID.x; // 0..255
+    uint stream_s = tid >> 6;               // 0..3 (4 HC streams)
+    uint local_t  = tid & 63u;              // 0..63 (64 threads per stream)
+    uint sub_wave = (tid >> 5) & 1u;        // 0..1 (2 Wave32s per stream)
+    uint lane     = tid & 31u;              // 0..31
+
+    uint dil       = (pc.conv_dilation > 0u) ? pc.conv_dilation : 3u;
+    uint state_len = 3u * dil; // (K - 1) * dilation = 9
+
+    F32RO st_in  = F32RO(pc.conv_state_in_addr);
+    F32RW st_out = F32RW(pc.conv_state_out_addr);
+
+    // 0-ULP Rollback Commit-Only Replay Mode
+    if ((pc.flags & ENGRAM_FUSE_FLAG_ROLLBACK_COMMIT_ONLY) != 0u) {
+        F32RO replay_ro = F32RO(pc.conv_replay_addr);
+        if (pc.active_m == 0u) {
+            for (uint i = 0u; i < 32u; ++i) {
+                uint ch = stream_s * ENGRAM_STREAM_DIM + i * 64u + local_t;
+                for (uint k = 0u; k < state_len; ++k) {
+                    st_out.data[k * ENGRAM_CHANNELS + ch] = st_in.data[k * ENGRAM_CHANNELS + ch];
+                }
+            }
+            return;
+        }
+        for (uint m = 0u; m < pc.active_m; ++m) {
+            for (uint i = 0u; i < 32u; ++i) {
+                uint ch = stream_s * ENGRAM_STREAM_DIM + i * 64u + local_t;
+                float gvn = replay_ro.data[m * ENGRAM_CHANNELS + ch];
+                if (m == 0u) {
+                    for (uint k = 0u; k < state_len - 1u; ++k) {
+                        st_out.data[k * ENGRAM_CHANNELS + ch] = st_in.data[(k + 1u) * ENGRAM_CHANNELS + ch];
+                    }
+                } else {
+                    for (uint k = 0u; k < state_len - 1u; ++k) {
+                        st_out.data[k * ENGRAM_CHANNELS + ch] = st_out.data[(k + 1u) * ENGRAM_CHANNELS + ch];
+                    }
+                }
+                st_out.data[(state_len - 1u) * ENGRAM_CHANNELS + ch] = gvn;
+            }
+        }
+        return;
+    }
+
+    bool norm_w_fp16 = (pc.flags & ENGRAM_FUSE_FLAG_NORM_W_FP16) != 0u;
+
+    F32RW  x_buf     = F32RW(pc.x_addr);
+    F32RO  kv_eng    = F32RO(pc.kv_eng_addr);
+    Vec4RO conv_w    = Vec4RO(pc.conv_w_addr);
+    F32WO  replay_wo = F32WO(pc.conv_replay_addr);
+
+    for (uint m = 0u; m < pc.active_m; ++m) {
+        uint x_base   = m * ENGRAM_CHANNELS + stream_s * ENGRAM_STREAM_DIM;
+        uint key_base = m * ENGRAM_KV_STRIDE + stream_s * ENGRAM_STREAM_DIM;
+        uint val_base = m * ENGRAM_KV_STRIDE + ENGRAM_CHANNELS;
+
+        // Pass 1: Sum-of-squares for key and query (X_1) per stream
+        float k_sq = 0.0;
+        float q_sq = 0.0;
+        for (uint i = 0u; i < 32u; ++i) {
+            uint d = i * 64u + local_t;
+            float kv = kv_eng.data[key_base + d];
+            float qv = x_buf.data[x_base + d];
+            k_sq = fma(kv, kv, k_sq);
+            q_sq = fma(qv, qv, q_sq);
+        }
+        float wk_sq = subgroupAdd(k_sq);
+        float wq_sq = subgroupAdd(q_sq);
+        if (lane == 0u) {
+            s_red0[stream_s * 2u + sub_wave] = wk_sq;
+            s_red1[stream_s * 2u + sub_wave] = wq_sq;
+        }
+        barrier();
+
+        float inv_rms_k = qwen4_rmsnorm_inv_rms(
+            s_red0[stream_s * 2u + 0u] + s_red0[stream_s * 2u + 1u], INV_2048, pc.norm_eps);
+        float inv_rms_q = qwen4_rmsnorm_inv_rms(
+            s_red1[stream_s * 2u + 0u] + s_red1[stream_s * 2u + 1u], INV_2048, pc.norm_eps);
+
+        // Pass 2: Per-stream dot(key_normed, query_normed)
+        float dot_kq = 0.0;
+        for (uint i = 0u; i < 32u; ++i) {
+            uint d  = i * 64u + local_t;
+            uint ch = stream_s * ENGRAM_STREAM_DIM + d;
+            float kn = qwen4_rmsnorm_weight_plus_one(
+                kv_eng.data[key_base + d], inv_rms_k, load_norm_w(ch, norm_w_fp16));
+            float qn = qwen4_rmsnorm_weight_plus_one(
+                x_buf.data[x_base + d], inv_rms_q, load_norm_w(ENGRAM_CHANNELS + ch, norm_w_fp16));
+            dot_kq = fma(kn, qn, dot_kq);
+        }
+        float w_dot = subgroupAdd(dot_kq);
+        barrier();
+        if (lane == 0u) {
+            s_red0[stream_s * 2u + sub_wave] = w_dot;
+        }
+        barrier();
+
+        float g_raw = (s_red0[stream_s * 2u + 0u] + s_red0[stream_s * 2u + 1u]) * INV_SQRT_2048;
+        float g_ss  = sqrt(max(abs(g_raw), 1e-6)) * sign(g_raw);
+        float sig_g = qwen4_sigmoid_f32(g_ss);
+
+        // Pass 3: Sum-of-squares for gated_val = sigmoid(g) * val
+        float gv_sq = 0.0;
+        for (uint i = 0u; i < 32u; ++i) {
+            uint d = i * 64u + local_t;
+            float gv = sig_g * kv_eng.data[val_base + d];
+            gv_sq = fma(gv, gv, gv_sq);
+        }
+        float wgv_sq = subgroupAdd(gv_sq);
+        barrier();
+        if (lane == 0u) {
+            s_red0[stream_s * 2u + sub_wave] = wgv_sq;
+        }
+        barrier();
+
+        float inv_rms_gv = qwen4_rmsnorm_inv_rms(
+            s_red0[stream_s * 2u + 0u] + s_red0[stream_s * 2u + 1u], INV_2048, pc.norm_eps);
+
+        // Pass 4: Group RMSNorm(gated_val) -> replay save -> dilated causal conv1d + SiLU -> X_1 += ple_out
+        for (uint i = 0u; i < 32u; ++i) {
+            uint d  = i * 64u + local_t;
+            uint ch = stream_s * ENGRAM_STREAM_DIM + d;
+            float gv  = sig_g * kv_eng.data[val_base + d];
+            float gvn = qwen4_rmsnorm_weight_plus_one(
+                gv, inv_rms_gv, load_norm_w(2u * ENGRAM_CHANNELS + ch, norm_w_fp16));
+
+            if (pc.conv_replay_addr != 0ul && m < 3u) {
+                replay_wo.data[m * ENGRAM_CHANNELS + ch] = gvn;
+            }
+
+            float t0, t1, t2;
+            if (m == 0u) {
+                t0 = st_in.data[0u * ENGRAM_CHANNELS + ch];
+                t1 = st_in.data[dil * ENGRAM_CHANNELS + ch];
+                t2 = st_in.data[(2u * dil) * ENGRAM_CHANNELS + ch];
+                for (uint k = 0u; k < state_len - 1u; ++k) {
+                    st_out.data[k * ENGRAM_CHANNELS + ch] = st_in.data[(k + 1u) * ENGRAM_CHANNELS + ch];
+                }
+            } else {
+                t0 = st_out.data[0u * ENGRAM_CHANNELS + ch];
+                t1 = st_out.data[dil * ENGRAM_CHANNELS + ch];
+                t2 = st_out.data[(2u * dil) * ENGRAM_CHANNELS + ch];
+                for (uint k = 0u; k < state_len - 1u; ++k) {
+                    st_out.data[k * ENGRAM_CHANNELS + ch] = st_out.data[(k + 1u) * ENGRAM_CHANNELS + ch];
+                }
+            }
+            st_out.data[(state_len - 1u) * ENGRAM_CHANNELS + ch] = gvn;
+
+            vec4 cw = conv_w.data[ch];
+            float conv_sum = fma(cw.w, gvn, fma(cw.z, t2, fma(cw.y, t1, cw.x * t0)));
+            float conv_out = conv_sum * qwen4_sigmoid_f32(conv_sum);
+            x_buf.data[x_base + d] += (gv + conv_out);
+        }
+        barrier();
+    }
+}

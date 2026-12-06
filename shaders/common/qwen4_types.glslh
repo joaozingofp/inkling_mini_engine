@@ -1,0 +1,227 @@
+#ifndef QWEN4_TYPES_GLSLH
+#define QWEN4_TYPES_GLSLH
+
+// GLSL std430 ABI Mirror of include/qwen4/{ert_abi,rebar_abi,routing_abi,kv_page_abi}.h
+// Anchored to IMPLEMENTATION_PLAN_QWEN4.md v1.2 §1.6 & §1.7.
+//
+// Requires in the including shader:
+//   #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+//   #extension GL_EXT_buffer_reference : require
+
+// ---- Model & Geometry Constants ----
+#define QWEN4_HIDDEN_DIM            2048u
+#define QWEN4_MOE_INTER             512u
+#define QWEN4_NUM_LAYERS            40u
+#define QWEN4_EXPERTS_PER_LAYER     256u
+#define QWEN4_TOP_K                 8u
+#define QWEN4_TOTAL_ROUTED_EXPERTS  10240u
+#define QWEN4_VOCAB_SIZE            248320u
+#define QWEN4_EOS_TOKEN_ID          248044u
+
+#define QWEN4_SLOT_4P5_BYTES        1773568u  // 0x1B1000 (NVFP4 4.5-bpw)
+#define QWEN4_SLOT_3P5_BYTES        1384448u  // 0x152000 (Q3_SYM_E4M3 3.5-bpw, CPU-only)
+
+// ---- Expert Format & Tier Constants (HQ-1..HQ-3) ----
+#define QWEN4_FMT_NVFP4_4_5BPW      0u
+#define QWEN4_FMT_Q3_SYM_E4M3       1u
+
+#define QWEN4_TIER_VRAM_SLOT        0u
+#define QWEN4_TIER_RAM_SLOT         1u
+#define QWEN4_TIER_DISK_ONLY        2u
+
+// ---- 80 KiB ERT Bitfield Layout (include/qwen4/ert_abi.h) ----
+#define QWEN4_ERT_INVALID_VRAM_SLOT 0xFFFu
+#define QWEN4_ERT_INVALID_RAM_SLOT  0x3FFFu
+
+#define QWEN4_ERT_TIER_SHIFT        0u
+#define QWEN4_ERT_TIER_MASK         0x3u
+#define QWEN4_ERT_LOCK_SHIFT        2u
+#define QWEN4_ERT_LOCK_MASK         0x3u
+#define QWEN4_ERT_FORMAT_SHIFT      4u
+#define QWEN4_ERT_FORMAT_MASK       0x1u
+#define QWEN4_ERT_BOUNDARY_SHIFT    5u
+#define QWEN4_ERT_BOUNDARY_MASK     0x1u
+#define QWEN4_ERT_VRAM_SLOT_SHIFT   6u
+#define QWEN4_ERT_VRAM_SLOT_MASK    0xFFFu
+#define QWEN4_ERT_RAM_SLOT_SHIFT    18u
+#define QWEN4_ERT_RAM_SLOT_MASK     0x3FFFu
+
+struct Q4ErtEntry {
+    uint word0; // [1:0] tier, [3:2] lock_state, [4] format_id, [5] boundary_4p5_sealed, [17:6] vram_slot_idx, [31:18] ram_slot_idx
+    uint word1; // [15:0] tinylfu_heat, [23:16] hit_streak, [31:24] last_epoch
+};
+
+uint ert_flat_index(uint layer_id, uint expert_id) {
+    return layer_id * QWEN4_EXPERTS_PER_LAYER + expert_id;
+}
+uint ert_get_tier(Q4ErtEntry e)            { return (e.word0 >> QWEN4_ERT_TIER_SHIFT)      & QWEN4_ERT_TIER_MASK; }
+uint ert_get_lock_state(Q4ErtEntry e)      { return (e.word0 >> QWEN4_ERT_LOCK_SHIFT)      & QWEN4_ERT_LOCK_MASK; }
+uint ert_get_format_id(Q4ErtEntry e)       { return (e.word0 >> QWEN4_ERT_FORMAT_SHIFT)    & QWEN4_ERT_FORMAT_MASK; }
+bool ert_is_boundary_sealed(Q4ErtEntry e)  { return ((e.word0 >> QWEN4_ERT_BOUNDARY_SHIFT) & QWEN4_ERT_BOUNDARY_MASK) != 0u; }
+uint ert_get_vram_slot(Q4ErtEntry e)       { return (e.word0 >> QWEN4_ERT_VRAM_SLOT_SHIFT) & QWEN4_ERT_VRAM_SLOT_MASK; }
+uint ert_get_ram_slot(Q4ErtEntry e)        { return (e.word0 >> QWEN4_ERT_RAM_SLOT_SHIFT)  & QWEN4_ERT_RAM_SLOT_MASK; }
+
+// ---- 2 MiB M_REBAR Mailbox Offsets & Constants (include/qwen4/rebar_abi.h) ----
+#define QWEN4_REBAR_MAILBOX_BYTES       2097152u
+#define QWEN4_REBAR_MAX_M               4u
+#define QWEN4_REBAR_MAX_MISSES          32u
+#define QWEN4_REBAR_CLOCK_MHZ           100u
+#define QWEN4_REBAR_TICKS_PER_US        100ul
+
+#define QWEN4_REBAR_WD_OK               0u
+#define QWEN4_REBAR_WD_MOE_TIMEOUT      1u
+#define QWEN4_REBAR_WD_ENGRAM_TIMEOUT   2u
+
+// Exact byte offsets inside Q4RebarMailbox (verified by C++ static_assert in rebar_abi.h)
+#define QWEN4_REBAR_OFF_CTRL                0x00000ul
+#define QWEN4_REBAR_OFF_MISSES              0x00100ul
+#define QWEN4_REBAR_OFF_GPU_TO_CPU_X        0x00400ul
+#define QWEN4_REBAR_OFF_CPU_SUMMED_PARTIAL  0x08400ul
+#define QWEN4_REBAR_OFF_ENGRAM_L1_ROWS      0x10400ul
+#define QWEN4_REBAR_OFF_CPU_EXPERT_PARTIALS 0x18400ul
+#define QWEN4_REBAR_OFF_LAYER_LOG           0x58400ul
+#define QWEN4_REBAR_OFF_HOST_IN             0x58F00ul
+#define QWEN4_REBAR_OFF_HOST_EMBED_IN       0x58F40ul
+#define QWEN4_REBAR_OFF_LM_OUT              0x5CF40ul
+
+// Exact byte offsets inside Q4RebarControl (256 B = 4 x 64 B cachelines)
+#define QWEN4_CTRL_OFF_GPU_REQ_SEQ          0x00ul
+#define QWEN4_CTRL_OFF_CPU_DONE_FLAG        0x40ul
+#define QWEN4_CTRL_OFF_ENGRAM_DONE_SEQ      0x80ul
+#define QWEN4_CTRL_OFF_WATCHDOG_TIMEOUT     0xC0ul
+#define QWEN4_CTRL_OFF_WATCHDOG_START       0xC8ul
+#define QWEN4_CTRL_OFF_WATCHDOG_LAST        0xD0ul
+#define QWEN4_CTRL_OFF_WATCHDOG_TRIPPED     0xD8ul
+#define QWEN4_CTRL_OFF_INITIAL_M            0xDCul
+
+struct Q4RebarControl {
+    // CL0 (+0x00..+0x3F): GPU -> CPU MoE doorbell
+    uint     gpu_req_seq;           // +0x00
+    uint     layer_id;              // +0x04
+    uint     token_seq;             // +0x08
+    uint     num_misses;            // +0x0C
+    uint     active_m;              // +0x10
+    uint     gpu_flags;             // +0x14
+    uint64_t gpu_req_clock_ticks;   // +0x18
+    uint     cl0_pad[8];            // +0x20..+0x3F
+
+    // CL1 (+0x40..+0x7F): CPU -> GPU MoE completion
+    uint     cpu_done_flag;         // +0x40
+    uint     cpu_status;            // +0x44
+    uint     cpu_experts_done;      // +0x48
+    uint     cpu_flags;             // +0x4C
+    uint64_t cpu_exec_ns;           // +0x50
+    uint     cl1_pad[10];           // +0x58..+0x7F
+
+    // CL2 (+0x80..+0xBF): Isolated CPU -> GPU Engram completion
+    uint     engram_done_seq;       // +0x80
+    uint     engram_unique_pages;   // +0x84
+    uint     engram_cache_hits;     // +0x88
+    uint     engram_status;         // +0x8C
+    uint64_t engram_io_ns;          // +0x90
+    uint     cl2_pad[10];           // +0x98..+0xBF
+
+    // CL3 (+0xC0..+0xFF): clockRealtimeEXT() watchdogs + initial_m
+    uint64_t watchdog_timeout_ticks;// +0xC0
+    uint64_t watchdog_start_ticks;  // +0xC8
+    uint64_t watchdog_last_ticks;   // +0xD0
+    uint     watchdog_tripped;      // +0xD8
+    uint     initial_m;             // +0xDC
+    uint     clock_mhz;             // +0xE0
+    uint     session_flags;         // +0xE4
+    uint     cl3_pad[6];            // +0xE8..+0xFF
+};
+
+struct Q4RebarMissDesc {
+    uint  packed_meta;      // +0x00: [7:0] expert_id, [15:8] layer_id, [19:16] token_m, [23:20] topk_slot, [31:24] flags
+    float router_weight;    // +0x04
+    uint  ert_tier;         // +0x08
+    uint  ram_slot_and_fmt; // +0x0C: [13:0] ram_slot_idx, [14] format_id {0=4.5, 1=3.5}
+};
+
+struct Q4HostTokenInput {
+    uint  seq_len;           // +0x00
+    uint  pos_base;          // +0x04
+    uint  initial_m;         // +0x08
+    uint  token_seq;         // +0x0C
+    uint  engram_target_seq; // +0x10
+    uint  gdn_state_buf_idx; // +0x14
+    uint  mtp_commit_count;  // +0x18
+    uint  resskip_enabled;   // +0x1C
+    float resskip_thresh;    // +0x20
+    uint  vocab_size;        // +0x24
+    uint  debug_flags;       // +0x28
+    uint  qsa_sink_blocks;   // +0x2C
+    uint  qsa_local_blocks;  // +0x30
+    uint  pad[3];            // +0x34..+0x3F
+};
+
+// ---- GPU TokenRuntimeState, RoutingPlan & IndirectDispatch (include/qwen4/routing_abi.h) ----
+#define QWEN4_ROUTING_MAX_VRAM_EXPERTS  32u
+#define QWEN4_ROUTING_SHARED_SLOT_IDX   32u
+#define QWEN4_ROUTING_TOTAL_SLOTS       33u
+#define QWEN4_ROUTING_SLOT_IS_SHARED    (1u << 0)
+#define QWEN4_ROUTING_SLOT_IS_MTP       (1u << 1)
+
+struct Q4TokenRuntimeState {
+    uint  seq_len;              // +0x00
+    uint  pos_base;             // +0x04
+    uint  initial_m;            // +0x08
+    uint  token_seq;            // +0x0C
+    uint  engram_target_seq;    // +0x10
+    uint  gdn_state_buf_idx;    // +0x14
+    uint  mtp_commit_count;     // +0x18
+    uint  resskip_enabled;      // +0x1C
+    float resskip_thresh;       // +0x20
+    uint  vocab_size;           // +0x24
+    uint  debug_flags;          // +0x28
+    uint  qsa_sink_blocks;      // +0x2C
+    uint  qsa_local_blocks;     // +0x30
+    uint  qsa_num_blocks;       // +0x34
+    uint  qsa_num_pages;        // +0x38
+    uint  qsa_active_kv_tokens; // +0x3C
+    uint  reserved[16];         // +0x40..+0x7F
+};
+
+struct Q4RoutedExpertSlot {
+    uint  expert_id;      // +0x00
+    uint  vram_slot_idx;  // +0x04
+    uint  active_mask;    // +0x08
+    uint  flags;          // +0x0C
+    float weight[4];      // +0x10..+0x1F
+};
+
+struct Q4RoutingPlan {
+    uint              layer_id;          // +0x000
+    uint              active_m;          // +0x004
+    uint              num_vram_experts;  // +0x008
+    uint              num_cpu_misses;    // +0x00C
+    uint              total_dispatched;  // +0x010
+    uint              shared_slot_idx;   // +0x014
+    uint              flags;             // +0x018
+    uint              pad0[9];           // +0x01C..+0x03F
+    Q4RoutedExpertSlot slots[33];        // +0x040..+0x45F
+    uint              vram_hit_count[4]; // +0x460
+    uint              cpu_miss_count[4]; // +0x470
+    uint              pad1[16];          // +0x480..+0x4BF
+};
+
+struct Q4IndirectDispatchCmd {
+    uint x;
+    uint y;
+    uint z;
+    uint pad;
+};
+
+// ---- QSA KV & Indexer Constants (include/qwen4/kv_page_abi.h) ----
+#define QWEN4_QSA_BLOCK_TOKENS      4u
+#define QWEN4_QSA_KV_PAGE_TOKENS    64u
+#define QWEN4_QSA_KV_BLOCK4_BYTES   1152u
+#define QWEN4_QSA_KV_PAGE_BYTES     36864u
+#define QWEN4_QSA_IDX_BLOCKS_PAGE   512u
+#define QWEN4_QSA_IDX_PAGE_BYTES    66560u
+#define QWEN4_QSA_ROTARY_DIM        64u
+#define QWEN4_QSA_HEAD_DIM          256u
+#define QWEN4_QSA_IDX_HEAD_DIM      128u
+
+#endif

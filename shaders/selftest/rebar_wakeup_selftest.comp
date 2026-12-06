@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_realtime_clock : require
+#extension GL_KHR_memory_scope_semantics : require
+
+#include "rebar_sync.glslh"
+
+// Milestone 1B M_REBAR Live Wakeup (< 2 us) & Bounded Watchdog Trip Self-Test
+// Anchored to IMPLEMENTATION_PLAN_QWEN4.md v1.2 §4.2 & DEAD_ENDS.md #56, #58, #59.
+//
+// Strictly single-WG Wave32 (grid=(1,1,1), WG=(32,1,1)), Wave-0 Lane-0 ONLY.
+// Mode 0: Rings GPU -> CPU MoE doorbell (gpu_req_seq = target_seq), polls
+//         cpu_done_flag >= target_seq via rebar_poll_cpu_moe() (clockRealtimeEXT()).
+// Mode 1: Watchdog trip test (does not ring doorbell; polls cpu_done_flag >= target_seq
+//         with short timeout_ticks until bounded watchdog trips REBAR_WD_MOE_TIMEOUT).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out {
+    uint data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t rebar_bda;
+    uint64_t out_result_addr; // uint32[4]: [0]=woke_ok (1/0), [1]=polls, [2]=elapsed_ticks_lo, [3]=elapsed_ticks_hi
+    uint     target_seq;
+    uint     poll_backoff_ticks; // e.g., 10 = 100 ns, 0 = tight poll for < 2 us wakeup measurement
+    uint     timeout_ticks_lo;
+    uint     timeout_ticks_hi;
+    uint     mode;               // 0 = ring + poll wakeup, 1 = watchdog trip test
+    uint     pad0;
+} pc;
+
+void main() {
+    if (gl_LocalInvocationIndex != 0u) return;
+
+    uint64_t timeout_ticks = uint64_t(pc.timeout_ticks_lo) | (uint64_t(pc.timeout_ticks_hi) << 32ul);
+
+    if (pc.mode == 0u) {
+        rebar_ring_gpu_moe_doorbell(pc.rebar_bda, pc.target_seq, 0u, pc.target_seq, 1u, 1u, 0u);
+    }
+
+    uint polls = 0u;
+    uint64_t elapsed_ticks = 0ul;
+    bool woke = rebar_poll_cpu_moe(pc.rebar_bda, pc.target_seq, pc.poll_backoff_ticks,
+                                   timeout_ticks, polls, elapsed_ticks);
+
+    U32Out out_buf = U32Out(pc.out_result_addr);
+    out_buf.data[0] = woke ? 1u : 0u;
+    out_buf.data[1] = polls;
+    out_buf.data[2] = uint(elapsed_ticks & 0xFFFFFFFFul);
+    out_buf.data[3] = uint(elapsed_ticks >> 32ul);
+}

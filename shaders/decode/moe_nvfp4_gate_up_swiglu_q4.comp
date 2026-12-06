@@ -1,0 +1,167 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "qwen4_types.glslh"
+#include "nvfp4_unpack.glslh"
+
+// Milestone 1C Shared Shader 1.6: moe_nvfp4_gate_up_swiglu_q4.comp
+// - WG=(32,1,1), Indirect grid=(128, total_dispatched, 1) (4 gate+up pairs/WG = 512 inter).
+// - Processes 2 (gate, up) pairs per pass (2 passes = 4 rows/WG) to stay <= 64 VGPRs (16 waves/SIMD32!).
+// - Reads planar Q4Nvfp4ExpertSlot (1,773,568 B):
+//     gate_nib @ +0x000000, up_nib @ +0x080000, gate_scl @ +0x180000, up_scl @ +0x190000, meta_tail @ +0x1B0000.
+// - 0 B LDS, <= 64 VGPRs, >= 200 GB/s via dot32_pk_f16 (v_pk_fma_f16 + mandatory FP32 scale widening #18).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#define MOE_FLAG_X_IS_FP32   (1u << 0)
+#define MOE_FLAG_SWIGLU_FP32 (1u << 1)
+
+#define SLOT_OFF_GATE_NIB  0x000000ul
+#define SLOT_OFF_UP_NIB    0x080000ul
+#define SLOT_OFF_GATE_SCL  0x180000ul
+#define SLOT_OFF_UP_SCL    0x190000ul
+#define SLOT_OFF_META_TAIL 0x1B0000ul
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO {
+    uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16RO {
+    uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F16Vec2RO {
+    f16vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2RO {
+    vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16WO {
+    float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 64) readonly buffer RoutingPlanRO {
+    Q4RoutingPlan plan;
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;            // +0x00: [M, 2048] FP32/FP16
+    uint64_t routing_plan_addr; // +0x08: Q4RoutingPlan BDA
+    uint64_t expert_arena_base; // +0x10: base BDA of 1,773,568 B NVFP4 VRAM slots
+    uint64_t shared_slot_bda;   // +0x18: BDA of folded shared expert slot
+    uint64_t swiglu_out_addr;   // +0x20: [33, M, 512] FP16 or FP32
+    uint     active_m;          // +0x28: 1..4
+    uint     slot_stride_bytes; // +0x2C: 1,773,568 (0x1B1000)
+    uint     flags;             // +0x30
+    uint     pad0;              // +0x34
+} pc;
+
+void load_x32(uint m, uint k_off, bool x_is_f32, out f16vec2 xv[16]) {
+    uint base = (m * QWEN4_HIDDEN_DIM + k_off) >> 1;
+    if (x_is_f32) {
+        Vec2RO x32 = Vec2RO(pc.x_addr);
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+            vec2 v = x32.data[base + j];
+            xv[j] = f16vec2(float16_t(v.x), float16_t(v.y));
+        }
+    } else {
+        F16Vec2RO x16 = F16Vec2RO(pc.x_addr);
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+            xv[j] = x16.data[base + j];
+        }
+    }
+}
+
+void main() {
+    uint row0     = gl_WorkGroupID.x * 4u; // 0..508
+    uint slot_idx = gl_WorkGroupID.y;      // 0..total_dispatched-1
+    uint lane     = gl_LocalInvocationID.x;
+
+    RoutingPlanRO rp = RoutingPlanRO(pc.routing_plan_addr);
+    Q4RoutedExpertSlot slot = rp.plan.slots[slot_idx];
+    uint active_mask = slot.active_mask;
+    if (active_mask == 0u) return;
+
+    uint64_t slot_bda = ((slot.flags & QWEN4_ROUTING_SLOT_IS_SHARED) != 0u)
+                        ? pc.shared_slot_bda
+                        : (pc.expert_arena_base + uint64_t(slot.vram_slot_idx) * uint64_t(pc.slot_stride_bytes));
+
+    Uvec4RO gn = Uvec4RO(slot_bda + SLOT_OFF_GATE_NIB);
+    Uvec4RO un = Uvec4RO(slot_bda + SLOT_OFF_UP_NIB);
+    U16RO   gs = U16RO(slot_bda + SLOT_OFF_GATE_SCL);
+    U16RO   us = U16RO(slot_bda + SLOT_OFF_UP_SCL);
+    F32RO   mt = F32RO(slot_bda + SLOT_OFF_META_TAIL);
+
+    float ts_gate = mt.data[0];
+    float ts_up   = mt.data[1];
+
+    bool x_is_f32   = (pc.flags & MOE_FLAG_X_IS_FP32) != 0u;
+    bool out_is_f32 = (pc.flags & MOE_FLAG_SWIGLU_FP32) != 0u;
+
+    // Process 2 (gate, up) rows per pass -> 2 passes = 4 rows/WG, keeping VGPRs <= 64 (16 waves/SIMD32)!
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint r0 = row0 + pass * 2u;
+        uint r1 = r0 + 1u;
+
+        float g0[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float g1[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float u0[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        float u1[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+        for (uint step = 0u; step < 2u; ++step) {
+            uint kb = lane + step * 32u;
+            uint k_off = kb * 32u;
+
+            uvec4 gp0 = gn.data[r0 * 64u + kb];
+            uvec4 gp1 = gn.data[r1 * 64u + kb];
+            f16vec2 gsc0 = unpack_2_e4m3_scale_x16(uint(gs.data[r0 * 64u + kb]));
+            f16vec2 gsc1 = unpack_2_e4m3_scale_x16(uint(gs.data[r1 * 64u + kb]));
+
+            uvec4 up0 = un.data[r0 * 64u + kb];
+            uvec4 up1 = un.data[r1 * 64u + kb];
+            f16vec2 usc0 = unpack_2_e4m3_scale_x16(uint(us.data[r0 * 64u + kb]));
+            f16vec2 usc1 = unpack_2_e4m3_scale_x16(uint(us.data[r1 * 64u + kb]));
+
+            for (uint m = 0u; m < pc.active_m; ++m) {
+                if ((active_mask & (1u << m)) == 0u) continue;
+                f16vec2 xv[16];
+                load_x32(m, k_off, x_is_f32, xv);
+                g0[m] += dot32_pk_f16(gp0, gsc0, xv);
+                g1[m] += dot32_pk_f16(gp1, gsc1, xv);
+                u0[m] += dot32_pk_f16(up0, usc0, xv);
+                u1[m] += dot32_pk_f16(up1, usc1, xv);
+            }
+        }
+
+        for (uint m = 0u; m < pc.active_m; ++m) {
+            if ((active_mask & (1u << m)) == 0u) continue;
+            float gv0 = subgroupAdd(g0[m]) * ts_gate;
+            float uv0 = subgroupAdd(u0[m]) * ts_up;
+            float gv1 = subgroupAdd(g1[m]) * ts_gate;
+            float uv1 = subgroupAdd(u1[m]) * ts_up;
+            if (lane == 0u) {
+                float sw0 = (gv0 / (1.0 + exp(-gv0))) * uv0;
+                float sw1 = (gv1 / (1.0 + exp(-gv1))) * uv1;
+                uint out_base = (slot_idx * pc.active_m + m) * QWEN4_MOE_INTER + r0;
+                if (out_is_f32) {
+                    F32WO ow = F32WO(pc.swiglu_out_addr);
+                    ow.data[out_base + 0u] = sw0;
+                    ow.data[out_base + 1u] = sw1;
+                } else {
+                    F16WO ow = F16WO(pc.swiglu_out_addr);
+                    ow.data[out_base + 0u] = float16_t(sw0);
+                    ow.data[out_base + 1u] = float16_t(sw1);
+                }
+            }
+        }
+    }
+}

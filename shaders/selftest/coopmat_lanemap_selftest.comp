@@ -1,0 +1,127 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Milestone 1B Mandatory Startup ACO Self-Test: Cooperative Matrix Lane Mapping
+// Anchored to IMPLEMENTATION_PLAN_QWEN4.md v1.2 §4.2 & DEAD_ENDS.md #63.
+//
+// Verifies 256/256 exact element mapping for gfx1102 Wave32 16x16x16 FP16->FP32 WMMA:
+//   Element i in [0..7] on lane l in [0..31] maps to:
+//     row = 2 * i + (l >> 4)
+//     col = l & 15
+//
+// Test 1: Direct coopMatLoad of unique 16x16 FP32 IDs [0..255] -> in-register element check
+//         (256/256 exact).
+// Test 2: WMMA coopMatMulAdd(A_fp16, B_fp16, 0.0) where A = I_16 and B[r,c] = float16(r*16 + c)
+//         -> in-register element check AND coopMatStore round-trip check (256/256 exact).
+// Fault injection: if pc.fault_inject != 0, corrupts 1 element in Test 1/2 to verify
+//                  startup_selftest deterministically detects mismatch and aborts.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf {
+    uint data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t out_result_addr; // uint32[4]: [0]=test1_exact, [1]=test2_reg_exact, [2]=test2_store_exact, [3]=coopmat_len
+    uint     fault_inject;    // 0 = normal, 1 = inject Test 1 lane fault, 2 = inject Test 2 fault
+    uint     pad0;
+} pc;
+
+shared float     lds_f32[256];
+shared float16_t lds_a[256];
+shared float16_t lds_b[256];
+shared float     lds_c_out[256];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row_parity = lane >> 4u;
+    uint col16      = lane & 15u;
+
+    // Populate LDS matrices cooperatively across 32 lanes (8 elements/lane = 256)
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        uint idx = i * 32u + lane;
+        uint r = idx >> 4u;
+        uint c = idx & 15u;
+        lds_f32[idx]   = float(idx);
+        lds_a[idx]     = (r == c) ? float16_t(1.0) : float16_t(0.0);
+        lds_b[idx]     = float16_t(float(idx));
+        lds_c_out[idx] = -1.0;
+    }
+    barrier();
+
+    // ---- Test 1: Direct coopMatLoad -> in-register lane mapping check (256/256) ----
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1;
+    coopMatLoad(c1, lds_f32, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+
+    uint t1_ok = 0u;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        uint expected_r = i * 2u + row_parity;
+        uint expected_c = col16;
+        float expected_v = float(expected_r * 16u + expected_c);
+        float actual_v = c1[i];
+        if (pc.fault_inject == 1u && lane == 0u && i == 0u) {
+            actual_v += 1.0;
+        }
+        if (actual_v == expected_v) {
+            t1_ok += 1u;
+        }
+    }
+    uint t1_total = subgroupAdd(t1_ok);
+
+    // ---- Test 2: WMMA coopMatMulAdd(I_16, B, 0) -> reg lane map + coopMatStore check ----
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a_frag;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b_frag;
+    coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c2 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    coopMatLoad(a_frag, lds_a, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b_frag, lds_b, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    c2 = coopMatMulAdd(a_frag, b_frag, c2);
+
+    uint t2_reg_ok = 0u;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        uint expected_r = i * 2u + row_parity;
+        uint expected_c = col16;
+        float expected_v = float(expected_r * 16u + expected_c);
+        float actual_v = c2[i];
+        if (pc.fault_inject == 2u && lane == 17u && i == 3u) {
+            actual_v += 1.0;
+        }
+        if (actual_v == expected_v) {
+            t2_reg_ok += 1u;
+        }
+    }
+    uint t2_reg_total = subgroupAdd(t2_reg_ok);
+
+    coopMatStore(c2, lds_c_out, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    uint t2_store_ok = 0u;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        uint idx = i * 32u + lane;
+        float actual_v = lds_c_out[idx];
+        if (pc.fault_inject == 2u && idx == 123u) {
+            actual_v += 1.0;
+        }
+        if (actual_v == float(idx)) {
+            t2_store_ok += 1u;
+        }
+    }
+    uint t2_store_total = subgroupAdd(t2_store_ok);
+
+    if (lane == 0u) {
+        U32Buf out_buf = U32Buf(pc.out_result_addr);
+        out_buf.data[0] = t1_total;
+        out_buf.data[1] = t2_reg_total;
+        out_buf.data[2] = t2_store_total;
+        out_buf.data[3] = uint(c1.length());
+    }
+}

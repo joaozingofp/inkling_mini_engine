@@ -1,0 +1,163 @@
+#ifndef QWEN4_REBAR_SYNC_GLSLH
+#define QWEN4_REBAR_SYNC_GLSLH
+
+// Qwen4-35B-A3B Device-Coherent M_REBAR Synchronization Helpers
+// Anchored to IMPLEMENTATION_PLAN_QWEN4.md v1.2 §1.7 (2) & DEAD_ENDS.md #56, #58, #59.
+//
+// HARD HARDWARE LAWS:
+// 1. Wave-0 Lane-0 ONLY (#56): Multi-WG / multi-lane coherent polling floods PCIe 4.0 x8.
+//    All rebar_poll_* / rebar_ring_* helpers MUST be called inside a single-WG dispatch
+//    by gl_LocalInvocationIndex == 0u (guarded defensively inside each helper).
+// 2. clockRealtimeEXT() ONLY (#58): True 64-bit 100 MHz counter (10 ns/tick, s_sendmsg_rtn_b64
+//    MSG_RTN_GET_REALTIME). NEVER use clockARB() (20-bit wrapping HW_REG_SHADER_CYCLES).
+// 3. Zero Stale-L2 Hangs (#59): M_REBAR lives in MemType[10/8/9] (VK_AMD_device_coherent_memory),
+//    accessed via volatile coherent buffer + atomicLoad/atomicStore with Acquire/Release + Volatile.
+// 4. Bounded Watchdog: Every poll loop terminates cleanly when (t_cur - t0) >= timeout_ticks,
+//    recording watchdog_start_ticks, watchdog_last_ticks, and watchdog_tripped.
+//
+// Requires in the including shader:
+//   #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+//   #extension GL_EXT_buffer_reference : require
+//   #extension GL_EXT_shader_realtime_clock : require
+//   #extension GL_KHR_memory_scope_semantics : require
+
+#include "qwen4_types.glslh"
+
+layout(buffer_reference, std430, buffer_reference_align = 64) buffer Q4RebarCtrlBuf {
+    Q4RebarControl ctrl;
+};
+
+// Wave-0 Lane-0 ONLY: Ring GPU -> CPU MoE doorbell (payload -> barrier -> monotonic gpu_req_seq).
+void rebar_ring_gpu_moe_doorbell(uint64_t rebar_bda,
+                                 uint req_seq,
+                                 uint layer_id,
+                                 uint token_seq,
+                                 uint num_misses,
+                                 uint active_m,
+                                 uint gpu_flags) {
+    if (gl_LocalInvocationIndex != 0u) return;
+    Q4RebarCtrlBuf cb = Q4RebarCtrlBuf(rebar_bda);
+    cb.ctrl.layer_id            = layer_id;
+    cb.ctrl.token_seq           = token_seq;
+    cb.ctrl.num_misses          = num_misses;
+    cb.ctrl.active_m            = active_m;
+    cb.ctrl.gpu_flags           = gpu_flags;
+    cb.ctrl.gpu_req_clock_ticks = clockRealtimeEXT();
+    memoryBarrier(gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+    atomicStore(cb.ctrl.gpu_req_seq, req_seq,
+                gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                gl_SemanticsRelease | gl_SemanticsVolatile);
+}
+
+// Wave-0 Lane-0 ONLY: Poll CPU -> GPU MoE completion (cpu_done_flag >= target_seq).
+// Returns true on wakeup, false if bounded clockRealtimeEXT() watchdog tripped.
+bool rebar_poll_cpu_moe(uint64_t rebar_bda,
+                        uint target_seq,
+                        uint poll_backoff_ticks,
+                        uint64_t timeout_ticks,
+                        out uint out_polls,
+                        out uint64_t out_elapsed_ticks) {
+    out_polls = 0u;
+    out_elapsed_ticks = 0ul;
+    if (gl_LocalInvocationIndex != 0u) return true;
+
+    Q4RebarCtrlBuf cb = Q4RebarCtrlBuf(rebar_bda);
+    uint64_t t0 = clockRealtimeEXT();
+    uint64_t t_cur = t0;
+    cb.ctrl.watchdog_start_ticks = t0;
+
+    uint polls = 0u;
+    bool woke = false;
+    while (true) {
+        uint seen = atomicLoad(cb.ctrl.cpu_done_flag,
+                               gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                               gl_SemanticsAcquire | gl_SemanticsVolatile);
+        if (seen >= target_seq) {
+            woke = true;
+            break;
+        }
+        t_cur = clockRealtimeEXT();
+        if ((t_cur - t0) >= timeout_ticks) {
+            break;
+        }
+        polls += 1u;
+        if (poll_backoff_ticks > 0u) {
+            uint64_t next_t = t_cur + uint64_t(poll_backoff_ticks);
+            while (t_cur < next_t) {
+                t_cur = clockRealtimeEXT();
+            }
+        }
+    }
+
+    uint64_t t1 = clockRealtimeEXT();
+    cb.ctrl.watchdog_last_ticks = t1;
+    if (!woke) {
+        atomicStore(cb.ctrl.watchdog_tripped, QWEN4_REBAR_WD_MOE_TIMEOUT,
+                    gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                    gl_SemanticsRelease | gl_SemanticsVolatile);
+    }
+    memoryBarrier(gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+
+    out_polls = polls;
+    out_elapsed_ticks = t1 - t0;
+    return woke;
+}
+
+// Wave-0 Lane-0 ONLY: Poll CPU -> GPU Layer-1 Engram completion (engram_done_seq >= target_seq).
+// Returns true on wakeup, false if bounded clockRealtimeEXT() watchdog tripped.
+bool rebar_poll_engram_l1(uint64_t rebar_bda,
+                          uint target_seq,
+                          uint poll_backoff_ticks,
+                          uint64_t timeout_ticks,
+                          out uint out_polls,
+                          out uint64_t out_elapsed_ticks) {
+    out_polls = 0u;
+    out_elapsed_ticks = 0ul;
+    if (gl_LocalInvocationIndex != 0u) return true;
+
+    Q4RebarCtrlBuf cb = Q4RebarCtrlBuf(rebar_bda);
+    uint64_t t0 = clockRealtimeEXT();
+    uint64_t t_cur = t0;
+    cb.ctrl.watchdog_start_ticks = t0;
+
+    uint polls = 0u;
+    bool woke = false;
+    while (true) {
+        uint seen = atomicLoad(cb.ctrl.engram_done_seq,
+                               gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                               gl_SemanticsAcquire | gl_SemanticsVolatile);
+        if (seen >= target_seq) {
+            woke = true;
+            break;
+        }
+        t_cur = clockRealtimeEXT();
+        if ((t_cur - t0) >= timeout_ticks) {
+            break;
+        }
+        polls += 1u;
+        if (poll_backoff_ticks > 0u) {
+            uint64_t next_t = t_cur + uint64_t(poll_backoff_ticks);
+            while (t_cur < next_t) {
+                t_cur = clockRealtimeEXT();
+            }
+        }
+    }
+
+    uint64_t t1 = clockRealtimeEXT();
+    cb.ctrl.watchdog_last_ticks = t1;
+    if (!woke) {
+        atomicStore(cb.ctrl.watchdog_tripped, QWEN4_REBAR_WD_ENGRAM_TIMEOUT,
+                    gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                    gl_SemanticsRelease | gl_SemanticsVolatile);
+    }
+    memoryBarrier(gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+
+    out_polls = polls;
+    out_elapsed_ticks = t1 - t0;
+    return woke;
+}
+
+#endif

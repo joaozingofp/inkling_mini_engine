@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_realtime_clock : require
+#extension GL_KHR_memory_scope_semantics : require
+
+#include "rebar_sync.glslh"
+
+// Milestone 1C: Layer-1 Entry Engram M_REBAR Completion Poll-Wait
+// - WG=(32,1,1), grid=(1,1,1).
+// - Wave-0 Lane-0 ONLY polls engram_done_seq >= target_engram_seq via rebar_poll_engram_l1()
+//   using clockRealtimeEXT() bounded watchdog (DEAD_ENDS #56, #58, #59).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+// Exact byte-for-byte mirror of qwen4::PcEngramL1PollWait (32 B, push_constants_1c.h)
+layout(push_constant) uniform PC {
+    uint64_t rebar_bda;              // +0x00: 2 MiB M_REBAR BDA
+    uint64_t watchdog_timeout_ticks; // +0x08: 100 MHz clockRealtimeEXT() watchdog ticks
+    uint     target_engram_seq;      // +0x10: expected engram_done_seq >= target_engram_seq
+    uint     poll_backoff_ticks;     // +0x14: Wave-0 Lane-0 backoff ticks
+    uint     layer_id;               // +0x18: 1
+    uint     flags;                  // +0x1C: 0
+} pc;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        uint polls = 0u;
+        uint64_t elapsed_ticks = 0ul;
+        rebar_poll_engram_l1(
+            pc.rebar_bda,
+            pc.target_engram_seq,
+            pc.poll_backoff_ticks,
+            pc.watchdog_timeout_ticks,
+            polls,
+            elapsed_ticks
+        );
+    }
+}

@@ -1,0 +1,160 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "rmsnorm_common.glslh"
+
+// Milestone 1C: Gated DeltaNet Depthwise Causal Conv1d (K=4) + SiLU + L2-Norm + Gate Prep (M=1..4)
+// - WG=(128,1,1) = 4 Wave32s, grid=(64,1,1): 64 WGs x 128 channels = 8,192 conv channels
+//   (WGs 0..15: Q[16, 128], WGs 16..31: K[16, 128], WGs 32..63: V[32, 128]).
+// - 16 B LDS for 4-wave L2-norm sum-of-squares reduction within each 128-dim Q/K head.
+// - Reads conv_state_in ([3, 8192] FP32, strictly read-only) into 3 FP32 registers (s0, s1, s2),
+//   updates sequentially for m = 0..active_m-1, and writes conv_state_out ONCE at end.
+// - Supports GDN_CONV_FLAG_ROLLBACK_COMMIT_ONLY for 0-ULP exact conv1d state replay.
+// - WG 0 lanes 0..31 compute alpha_t = exp(-exp(A_log) * softplus(a_t + dt_bias)) & beta_t = sigmoid(b_t).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const uint  GDN_CONV_FLAG_ROLLBACK_COMMIT_ONLY = 1u << 0;
+const uint  GDN_CONV_CHANNELS                  = 8192u;
+const float INV_SQRT_128                       = 0.08838834764831845;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+
+// Exact byte-for-byte mirror of qwen4::PcGdnConv1dSiluL2norm (112 B, push_constants_1c.h)
+layout(push_constant) uniform PC {
+    uint64_t inproj_addr;         // +0x00: [M, inproj_stride] FP32 raw (q[2048], k[2048], v[4096], z[4096], ...)
+    uint64_t ba_in_addr;          // +0x08: [M, 64] FP32 (a_t[32], b_t[32]); 0 = packed at inproj + 12288
+    uint64_t conv_w_addr;         // +0x10: [8192, 4] FP32 depthwise conv1d weights (K=4)
+    uint64_t conv_state_in_addr;  // +0x18: [3, 8192] FP32 conv_buf[cur] (read-only)
+    uint64_t conv_state_out_addr; // +0x20: [3, 8192] FP32 conv_buf[cur^1]
+    uint64_t a_log_dt_bias_addr;  // +0x28: [64] FP32 (A_log[0..31], dt_bias[0..31])
+    uint64_t q_out_addr;          // +0x30: [M, 16, 128] FP32 L2-normed & 1/sqrt(128)-scaled Q
+    uint64_t k_out_addr;          // +0x38: [M, 16, 128] FP32 L2-normed K
+    uint64_t v_out_addr;          // +0x40: [M, 32, 128] FP32 SiLU(conv(v))
+    uint64_t alpha_out_addr;      // +0x48: [M, 32] FP32 alpha_t
+    uint64_t beta_out_addr;       // +0x50: [M, 32] FP32 beta_t
+    uint64_t conv_replay_addr;    // +0x58: [3, 8192] FP32 saved raw (q,k,v) for 0-ULP rollback
+    uint     active_m;            // +0x60: 1..4 (or commit_count when ROLLBACK_COMMIT_ONLY)
+    uint     inproj_stride;       // +0x64: floats per token in inproj_addr (12288 or 12352)
+    float    l2_eps;              // +0x68: 1e-6f
+    uint     flags;               // +0x6C: Q4GdnConvFlags
+} pc;
+
+shared float s_wave_sq[4]; // 16 B LDS for 4-wave L2-norm reduction
+
+void main() {
+    uint wg_id   = gl_WorkGroupID.x;      // 0..63 (1 head of 128 dims per WG)
+    uint tid     = gl_LocalInvocationID.x;// 0..127
+    uint wave_id = tid >> 5;              // 0..3
+    uint lane    = tid & 31u;             // 0..31
+    uint ch      = wg_id * 128u + tid;    // 0..8191
+
+    F32RO st_in  = F32RO(pc.conv_state_in_addr);
+    F32WO st_out = F32WO(pc.conv_state_out_addr);
+
+    // Load 3-tap history into registers (conv_state_in strictly read-only)
+    float s0 = st_in.data[0u * GDN_CONV_CHANNELS + ch];
+    float s1 = st_in.data[1u * GDN_CONV_CHANNELS + ch];
+    float s2 = st_in.data[2u * GDN_CONV_CHANNELS + ch];
+
+    if ((pc.flags & GDN_CONV_FLAG_ROLLBACK_COMMIT_ONLY) != 0u) {
+        F32RO replay_ro = F32RO(pc.conv_replay_addr);
+        for (uint m = 0u; m < pc.active_m; ++m) {
+            float x = replay_ro.data[m * GDN_CONV_CHANNELS + ch];
+            s0 = s1;
+            s1 = s2;
+            s2 = x;
+        }
+        st_out.data[0u * GDN_CONV_CHANNELS + ch] = s0;
+        st_out.data[1u * GDN_CONV_CHANNELS + ch] = s1;
+        st_out.data[2u * GDN_CONV_CHANNELS + ch] = s2;
+        return;
+    }
+
+    F32RO  inproj    = F32RO(pc.inproj_addr);
+    Vec4RO conv_w    = Vec4RO(pc.conv_w_addr);
+    F32WO  q_out     = F32WO(pc.q_out_addr);
+    F32WO  k_out     = F32WO(pc.k_out_addr);
+    F32WO  v_out     = F32WO(pc.v_out_addr);
+    F32WO  replay_wo = F32WO(pc.conv_replay_addr);
+
+    vec4 cw = conv_w.data[ch];
+
+    for (uint m = 0u; m < pc.active_m; ++m) {
+        float x = inproj.data[m * pc.inproj_stride + ch];
+        if (pc.conv_replay_addr != 0ul && m < 3u) {
+            replay_wo.data[m * GDN_CONV_CHANNELS + ch] = x;
+        }
+
+        float conv_val = fma(cw.w, x, fma(cw.z, s2, fma(cw.y, s1, cw.x * s0)));
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+
+        // SiLU(conv_val)
+        float y = conv_val * qwen4_sigmoid_f32(conv_val);
+
+        if (wg_id < 32u) {
+            // Q (WGs 0..15) and K (WGs 16..31): exact 128-dim L2-norm
+            float wsq = subgroupAdd(y * y);
+            if (lane == 0u) {
+                s_wave_sq[wave_id] = wsq;
+            }
+            barrier();
+            float total_sq = (s_wave_sq[0] + s_wave_sq[1]) + (s_wave_sq[2] + s_wave_sq[3]);
+            float inv_norm = inversesqrt(total_sq + pc.l2_eps);
+            if (wg_id < 16u) {
+                q_out.data[m * 2048u + ch] = (y * inv_norm) * INV_SQRT_128;
+            } else {
+                k_out.data[m * 2048u + (ch - 2048u)] = y * inv_norm;
+            }
+            barrier();
+        } else {
+            // V (WGs 32..63): direct write
+            v_out.data[m * 4096u + (ch - 4096u)] = y;
+        }
+    }
+
+    // Write updated conv state ONCE at end
+    st_out.data[0u * GDN_CONV_CHANNELS + ch] = s0;
+    st_out.data[1u * GDN_CONV_CHANNELS + ch] = s1;
+    st_out.data[2u * GDN_CONV_CHANNELS + ch] = s2;
+
+    // WG 0 lanes 0..31 compute alpha_t and beta_t for all 32 V-heads (barrier-free)
+    if (wg_id == 0u && tid < 32u) {
+        F32RO ab_params = F32RO(pc.a_log_dt_bias_addr);
+        F32WO alpha_wo  = F32WO(pc.alpha_out_addr);
+        F32WO beta_wo   = F32WO(pc.beta_out_addr);
+
+        float neg_exp_a = -exp(ab_params.data[tid]);
+        float dt_bias   = ab_params.data[32u + tid];
+
+        for (uint m = 0u; m < pc.active_m; ++m) {
+            float a_t;
+            float b_t;
+            if (pc.ba_in_addr != 0ul) {
+                F32RO ba_ro = F32RO(pc.ba_in_addr);
+                a_t = ba_ro.data[m * 64u + tid];
+                b_t = ba_ro.data[m * 64u + 32u + tid];
+            } else {
+                a_t = inproj.data[m * pc.inproj_stride + 12288u + tid];
+                b_t = inproj.data[m * pc.inproj_stride + 12288u + 32u + tid];
+            }
+
+            float apd = a_t + dt_bias;
+            float sp  = (apd <= 20.0) ? log(1.0 + exp(apd)) : apd;
+            alpha_wo.data[m * 32u + tid] = exp(neg_exp_a * sp);
+            beta_wo.data[m * 32u + tid]  = qwen4_sigmoid_f32(b_t);
+        }
+    }
+}

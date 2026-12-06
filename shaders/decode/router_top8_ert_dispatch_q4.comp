@@ -1,0 +1,289 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_realtime_clock : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+#include "qwen4_types.glslh"
+#include "rebar_sync.glslh"
+#include "rmsnorm_common.glslh"
+
+// Milestone 1C Shared Shader 1.5: router_top8_ert_dispatch_q4.comp
+// - WG=(256,1,1), grid=(1,1,1), SPEC_IS_MTP in {0, 1}.
+// - Deterministic Top-8 softmax routing (vram_affinity_beta == 0.0 #45, lowest expert_id tie-break).
+// - SPEC_IS_MTP == 0: probes 80 KiB ERT, applies Wayland ResSkip (#32), writes M_REBAR misses + doorbell.
+// - SPEC_IS_MTP == 1: bypasses ERT (vram_slot_idx = expert_id, num_cpu_misses = 0).
+// - Writes Q4RoutingPlan (1,216 B) and Q4IndirectDispatchBlock (cmds[0]=gate_up, cmds[1]=down_proj).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_IS_MTP = 0u;
+
+#define ROUTER_DISP_FLAG_NORM_TOPK     (1u << 0)
+#define ROUTER_DISP_FLAG_SHARED_EXPERT (1u << 1)
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer ErtBufRO {
+    Q4ErtEntry data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 64) buffer RoutingPlanRW {
+    Q4RoutingPlan plan;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer IndirectBlockWO {
+    Q4IndirectDispatchCmd cmds[16];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer RebarMissesWO {
+    Q4RebarMissDesc misses[32];
+};
+layout(buffer_reference, std430, buffer_reference_align = 64) buffer LayerLogRW {
+    uint layer_id;
+    uint vram_hits;
+    uint cpu_misses;
+    uint resskip_skipped;
+};
+
+layout(push_constant) uniform PC {
+    uint64_t logits_addr;         // +0x00: [M, 256] FP32
+    uint64_t shared_gate_addr;    // +0x08: [M] FP32 (0 = none)
+    uint64_t ert_addr;            // +0x10: Q4ErtEntry[10240]
+    uint64_t routing_plan_addr;   // +0x18: Q4RoutingPlan
+    uint64_t indirect_block_addr; // +0x20: Q4IndirectDispatchBlock
+    uint64_t rebar_bda;           // +0x28: 2 MiB M_REBAR
+    uint     layer_id;            // +0x30: 0..39 (40 for MTP)
+    uint     active_m;            // +0x34: 1..4
+    uint     token_seq;           // +0x38
+    uint     next_req_seq;        // +0x3C
+    uint     resskip_enabled;     // +0x40
+    float    resskip_thresh;      // +0x44
+    uint     flags;               // +0x48
+    uint     pad0;                // +0x4C
+} pc;
+
+shared float s_prob[256];
+shared float s_wave_val[8];
+shared uint  s_wave_idx[8];
+shared uint  s_topk_id[4 * 8];
+shared float s_topk_w[4 * 8];
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x; // 0..255 (1 thread per expert)
+    uint wave_id = tid >> 5;               // 0..7
+    uint lane    = tid & 31u;              // 0..31
+
+    F32RO logits_ro = F32RO(pc.logits_addr);
+
+    for (uint m = 0u; m < pc.active_m; ++m) {
+        float logit = logits_ro.data[m * QWEN4_EXPERTS_PER_LAYER + tid];
+
+        // 1. Softmax max
+        float wmax = subgroupMax(logit);
+        if (lane == 0u) s_wave_val[wave_id] = wmax;
+        barrier();
+        if (wave_id == 0u) {
+            float v = (lane < 8u) ? s_wave_val[lane] : -3.402823466e+38;
+            float gmax = subgroupMax(v);
+            if (lane == 0u) s_wave_val[0] = gmax;
+        }
+        barrier();
+        float m_max = s_wave_val[0];
+
+        // 2. Softmax exp & sum
+        float ex = exp(logit - m_max);
+        float wsum = subgroupAdd(ex);
+        if (lane == 0u) s_wave_val[wave_id] = wsum;
+        barrier();
+        if (wave_id == 0u) {
+            float v = (lane < 8u) ? s_wave_val[lane] : 0.0;
+            float gsum = subgroupAdd(v);
+            if (lane == 0u) s_wave_val[0] = gsum;
+        }
+        barrier();
+        float inv_sum = (s_wave_val[0] > 0.0) ? (1.0 / s_wave_val[0]) : 0.0;
+        s_prob[tid] = ex * inv_sum;
+        barrier();
+
+        // 3. Exact deterministic Top-8 selection (lowest expert_id wins ties)
+        for (uint k = 0u; k < QWEN4_TOP_K; ++k) {
+            float pv = s_prob[tid];
+            float wm = subgroupMax(pv);
+            uvec4 eq_b = subgroupBallot(pv == wm);
+            uint best_lane = findLSB(eq_b.x);
+            if (lane == 0u) {
+                s_wave_val[wave_id] = wm;
+                s_wave_idx[wave_id] = (wave_id << 5) | best_lane;
+            }
+            barrier();
+
+            if (tid == 0u) {
+                float best_v = -1.0;
+                uint  best_e = 0u;
+                for (uint w = 0u; w < 8u; ++w) {
+                    float cv = s_wave_val[w];
+                    uint  ce = s_wave_idx[w];
+                    if (cv > best_v || (cv == best_v && ce < best_e)) {
+                        best_v = cv;
+                        best_e = ce;
+                    }
+                }
+                s_topk_id[m * 8u + k] = best_e;
+                s_topk_w[m * 8u + k]  = best_v;
+                s_prob[best_e] = -2.0;
+            }
+            barrier();
+        }
+
+        // 4. Optional Top-8 probability renormalization
+        if ((pc.flags & ROUTER_DISP_FLAG_NORM_TOPK) != 0u && tid == 0u) {
+            float tsum = 0.0;
+            for (uint k = 0u; k < QWEN4_TOP_K; ++k) tsum += s_topk_w[m * 8u + k];
+            float inv_t = (tsum > 0.0) ? (1.0 / tsum) : 0.0;
+            for (uint k = 0u; k < QWEN4_TOP_K; ++k) s_topk_w[m * 8u + k] *= inv_t;
+        }
+        barrier();
+    }
+
+    // 5. Wave-0 Lane-0 builds Q4RoutingPlan, Q4IndirectDispatchBlock, M_REBAR misses + doorbell
+    if (tid == 0u) {
+        RoutingPlanRW   rp  = RoutingPlanRW(pc.routing_plan_addr);
+        IndirectBlockWO ind = IndirectBlockWO(pc.indirect_block_addr);
+
+        uint num_vram = 0u;
+        uint num_cpu  = 0u;
+        uint skipped  = 0u;
+
+        uint vhit[4]  = uint[4](0u, 0u, 0u, 0u);
+        uint cmiss[4] = uint[4](0u, 0u, 0u, 0u);
+
+        for (uint m = 0u; m < pc.active_m; ++m) {
+            for (uint k = 0u; k < QWEN4_TOP_K; ++k) {
+                uint  eid = s_topk_id[m * 8u + k];
+                float w   = s_topk_w[m * 8u + k];
+
+                bool is_vram = false;
+                uint vslot   = 0u;
+                uint sflags  = 0u;
+                uint tier    = QWEN4_TIER_VRAM_SLOT;
+                uint rslot   = 0u;
+                uint fmt_id  = QWEN4_FMT_NVFP4_4_5BPW;
+
+                if (SPEC_IS_MTP == 1u) {
+                    is_vram = true;
+                    vslot   = eid;
+                    sflags  = QWEN4_ROUTING_SLOT_IS_MTP;
+                } else {
+                    ErtBufRO ert = ErtBufRO(pc.ert_addr);
+                    Q4ErtEntry ent = ert.data[ert_flat_index(pc.layer_id, eid)];
+                    tier   = ert_get_tier(ent);
+                    fmt_id = ert_get_format_id(ent);
+                    if (tier == QWEN4_TIER_VRAM_SLOT) {
+                        is_vram = true;
+                        vslot   = ert_get_vram_slot(ent);
+                    } else {
+                        rslot = ert_get_ram_slot(ent);
+                    }
+                }
+
+                if (is_vram) {
+                    vhit[m] += 1u;
+                    // Dedup into unique VRAM expert slot list
+                    uint found = num_vram;
+                    for (uint s = 0u; s < num_vram; ++s) {
+                        if (rp.plan.slots[s].expert_id == eid) {
+                            found = s;
+                            break;
+                        }
+                    }
+                    if (found == num_vram) {
+                        rp.plan.slots[found].expert_id     = eid;
+                        rp.plan.slots[found].vram_slot_idx = vslot;
+                        rp.plan.slots[found].active_mask   = (1u << m);
+                        rp.plan.slots[found].flags         = sflags;
+                        rp.plan.slots[found].weight[0]     = 0.0;
+                        rp.plan.slots[found].weight[1]     = 0.0;
+                        rp.plan.slots[found].weight[2]     = 0.0;
+                        rp.plan.slots[found].weight[3]     = 0.0;
+                        rp.plan.slots[found].weight[m]     = w;
+                        num_vram += 1u;
+                    } else {
+                        rp.plan.slots[found].active_mask |= (1u << m);
+                        rp.plan.slots[found].weight[m]    = w;
+                    }
+                } else {
+                    // Wayland ResSkip for low-weight DISK_ONLY tails (#32)
+                    if (tier == QWEN4_TIER_DISK_ONLY && pc.resskip_enabled != 0u && w < pc.resskip_thresh) {
+                        skipped += 1u;
+                    } else {
+                        cmiss[m] += 1u;
+                        if (pc.rebar_bda != 0ul && num_cpu < QWEN4_REBAR_MAX_MISSES) {
+                            RebarMissesWO mb = RebarMissesWO(pc.rebar_bda + QWEN4_REBAR_OFF_MISSES);
+                            uint packed_meta = (eid & 0xFFu) |
+                                               ((pc.layer_id & 0xFFu) << 8) |
+                                               ((m & 0xFu) << 16) |
+                                               ((k & 0xFu) << 20);
+                            mb.misses[num_cpu].packed_meta      = packed_meta;
+                            mb.misses[num_cpu].router_weight    = w;
+                            mb.misses[num_cpu].ert_tier         = tier;
+                            mb.misses[num_cpu].ram_slot_and_fmt = (rslot & 0x3FFFu) | ((fmt_id & 1u) << 14);
+                        }
+                        num_cpu += 1u;
+                    }
+                }
+            }
+        }
+
+        uint total_disp = num_vram;
+        uint shared_idx = QWEN4_ROUTING_SHARED_SLOT_IDX;
+        if ((pc.flags & ROUTER_DISP_FLAG_SHARED_EXPERT) != 0u) {
+            shared_idx = num_vram;
+            rp.plan.slots[shared_idx].expert_id     = 0xFFFFFFFFu;
+            rp.plan.slots[shared_idx].vram_slot_idx = 0u;
+            rp.plan.slots[shared_idx].active_mask   = (1u << pc.active_m) - 1u;
+            rp.plan.slots[shared_idx].flags         = QWEN4_ROUTING_SLOT_IS_SHARED;
+            for (uint m = 0u; m < 4u; ++m) {
+                float sw = 0.0;
+                if (m < pc.active_m) {
+                    sw = (pc.shared_gate_addr != 0ul)
+                         ? qwen4_sigmoid_f32(F32RO(pc.shared_gate_addr).data[m])
+                         : 1.0;
+                }
+                rp.plan.slots[shared_idx].weight[m] = sw;
+            }
+            total_disp += 1u;
+        }
+
+        rp.plan.layer_id         = pc.layer_id;
+        rp.plan.active_m         = pc.active_m;
+        rp.plan.num_vram_experts = num_vram;
+        rp.plan.num_cpu_misses   = num_cpu;
+        rp.plan.total_dispatched = total_disp;
+        rp.plan.shared_slot_idx  = shared_idx;
+        rp.plan.flags            = pc.flags;
+        for (uint m = 0u; m < 4u; ++m) {
+            rp.plan.vram_hit_count[m] = vhit[m];
+            rp.plan.cpu_miss_count[m] = cmiss[m];
+        }
+
+        // Indirect dispatch commands: cmds[0] = gate_up_swiglu, cmds[1] = down_proj
+        ind.cmds[0] = Q4IndirectDispatchCmd(128u, total_disp, 1u, 0u);
+        ind.cmds[1] = Q4IndirectDispatchCmd(128u, total_disp, 1u, 0u);
+
+        // Update layer telemetry log & ring GPU -> CPU doorbell if any CPU misses
+        if (SPEC_IS_MTP == 0u && pc.rebar_bda != 0ul) {
+            if (pc.layer_id < 44u) {
+                LayerLogRW ll = LayerLogRW(pc.rebar_bda + QWEN4_REBAR_OFF_LAYER_LOG + uint64_t(pc.layer_id) * 64ul);
+                ll.layer_id        = pc.layer_id;
+                ll.vram_hits       = vhit[0] + vhit[1] + vhit[2] + vhit[3];
+                ll.cpu_misses      = num_cpu;
+                ll.resskip_skipped = skipped;
+            }
+            if (num_cpu > 0u) {
+                rebar_ring_gpu_moe_doorbell(pc.rebar_bda, pc.next_req_seq, pc.layer_id,
+                                            pc.token_seq, num_cpu, pc.active_m, 0u);
+            }
+        }
+    }
+}

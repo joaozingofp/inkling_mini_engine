@@ -1,0 +1,211 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "nvfp4_unpack.glslh"
+
+// Milestone 1C Shared Shader 1.3: dense_nvfp4_gemv.comp
+// - Full-32-CU NVFP4 GEMV reused for HC W_down/W_up, O_proj, W_KV_eng, W_eh.
+// - WG=(128,1,1) = 4 Wave32s/WG (1 Wave32 per row, grid=((n_dim + 3)/4, 1, 1)).
+// - 0 B LDS, <= 64 VGPRs, 16 waves/SIMD32, >= 200 GB/s!
+// - Fast DenormPreserve-16 unpack: pre-scales xv by 2^6 (64.0) once and widens scale by 2^8 (256.0) in FP32
+//   (total 2^14 = 16,384 exact, zero FP16 overflow for |x|<=1023 & e4m3<=448, eliminates 16x v_pk_mul_f16!).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#define DENSE_ACT_NONE    0u
+#define DENSE_ACT_SILU    1u
+#define DENSE_ACT_SIGMOID 2u
+
+#define DENSE_FLAG_X_IS_FP32    (1u << 0)
+#define DENSE_FLAG_Y_IS_FP16    (1u << 1)
+#define DENSE_FLAG_ACCUMULATE_Y (1u << 2)
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO {
+    uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16RO {
+    uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32RW {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16RW {
+    float16_t data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;       // +0x00: [M, K] FP16 or FP32
+    uint64_t w_nib_addr;   // +0x08: [N, K/2] planar NVFP4 e2m1 nibbles
+    uint64_t w_scl_addr;   // +0x10: [N, K/16] planar e4m3fn uint8 scales
+    uint64_t y_addr;       // +0x18: [M, N] FP32 or FP16
+    uint64_t bias_addr;    // +0x20: optional [N] FP32 bias (0 = none)
+    uint     m_count;      // +0x28: 1..4
+    uint     n_dim;        // +0x2C
+    uint     k_dim;        // +0x30: multiple of 64
+    float    tensor_scale; // +0x34
+    uint     act_mode;     // +0x38: 0=NONE, 1=SILU, 2=SIGMOID
+    uint     flags;        // +0x3C
+} pc;
+
+// Raw bit-placed e2m1 pair (value * 2^-14, zero multiply!)
+f16vec2 unpack_2_e2m1_raw(uint b) {
+    uint h = ((b & 0x07u) << 9) | ((b & 0x08u) << 12) | ((b & 0x70u) << 21) | ((b & 0x80u) << 24);
+    return unpackFloat2x16(h);
+}
+
+// Fast 32-weight NVFP4 dot: xv is pre-scaled by 64.0 (2^6); scl_x16 is scale*16 (2^4);
+// final FP32 widen multiplies by 16.0 (2^4) -> total 2^6 * 2^4 * 2^4 = 2^14 exact!
+float dot32_pk_f16_fast(uvec4 p, uint scl_u16, f16vec2 xv[16]) {
+    f16vec2 b0 = f16vec2(float16_t(0.0));
+    f16vec2 b1 = f16vec2(float16_t(0.0));
+    b0 = fma(unpack_2_e2m1_raw(p.x),        xv[0],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.x >> 8),   xv[1],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.x >> 16),  xv[2],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.x >> 24),  xv[3],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.y),        xv[4],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.y >> 8),   xv[5],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.y >> 16),  xv[6],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.y >> 24),  xv[7],  b0);
+
+    b1 = fma(unpack_2_e2m1_raw(p.z),        xv[8],  b1);
+    b1 = fma(unpack_2_e2m1_raw(p.z >> 8),   xv[9],  b1);
+    b1 = fma(unpack_2_e2m1_raw(p.z >> 16),  xv[10], b1);
+    b1 = fma(unpack_2_e2m1_raw(p.z >> 24),  xv[11], b1);
+    b1 = fma(unpack_2_e2m1_raw(p.w),        xv[12], b1);
+    b1 = fma(unpack_2_e2m1_raw(p.w >> 8),   xv[13], b1);
+    b1 = fma(unpack_2_e2m1_raw(p.w >> 16),  xv[14], b1);
+    b1 = fma(unpack_2_e2m1_raw(p.w >> 24),  xv[15], b1);
+
+    f16vec2 scl_x16 = unpack_2_e4m3_scale_x16(scl_u16);
+    float acc = (float(b0.x) + float(b0.y)) * float(scl_x16.x);
+    return fma(float(b1.x) + float(b1.y), float(scl_x16.y), acc) * 16.0;
+}
+
+float apply_act(float v) {
+    if (pc.act_mode == DENSE_ACT_SILU) {
+        return v / (1.0 + exp(-v));
+    }
+    if (pc.act_mode == DENSE_ACT_SIGMOID) {
+        return 1.0 / (1.0 + exp(-v));
+    }
+    return v;
+}
+
+void load_x32_x64(uint m, uint k_off, bool x_is_f32, out f16vec2 xv[16]) {
+    if (x_is_f32) {
+        Vec4RO x32 = Vec4RO(pc.x_addr);
+        uint base = (m * pc.k_dim + k_off) >> 2;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            vec4 v = x32.data[base + j] * 64.0;
+            xv[j * 2u + 0u] = f16vec2(float16_t(v.x), float16_t(v.y));
+            xv[j * 2u + 1u] = f16vec2(float16_t(v.z), float16_t(v.w));
+        }
+    } else {
+        Uvec4RO x16 = Uvec4RO(pc.x_addr);
+        uint base = (m * pc.k_dim + k_off) >> 3;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uvec4 v = x16.data[base + j];
+            xv[j * 4u + 0u] = unpackFloat2x16(v.x) * f16vec2(float16_t(64.0));
+            xv[j * 4u + 1u] = unpackFloat2x16(v.y) * f16vec2(float16_t(64.0));
+            xv[j * 4u + 2u] = unpackFloat2x16(v.z) * f16vec2(float16_t(64.0));
+            xv[j * 4u + 3u] = unpackFloat2x16(v.w) * f16vec2(float16_t(64.0));
+        }
+    }
+}
+
+void store_y(uint m, uint row, float raw_val, bool y_is_f16, bool accum_y) {
+    float out_v = raw_val * pc.tensor_scale;
+    if (pc.bias_addr != 0ul) {
+        out_v += F32RO(pc.bias_addr).data[row];
+    }
+    out_v = apply_act(out_v);
+    uint dst = m * pc.n_dim + row;
+    if (y_is_f16) {
+        F16RW y16 = F16RW(pc.y_addr);
+        if (accum_y) out_v += float(y16.data[dst]);
+        y16.data[dst] = float16_t(out_v);
+    } else {
+        F32RW y32 = F32RW(pc.y_addr);
+        if (accum_y) out_v += y32.data[dst];
+        y32.data[dst] = out_v;
+    }
+}
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5;   // 0..3
+    uint lane    = tid & 31u;  // 0..31
+    uint row     = gl_WorkGroupID.x * 4u + wave_id;
+    if (row >= pc.n_dim) return;
+
+    Uvec4RO w_nib = Uvec4RO(pc.w_nib_addr);
+    U16RO   w_scl = U16RO(pc.w_scl_addr);
+
+    uint nib_stride_v4 = pc.k_dim >> 5;
+    uint wb            = row * nib_stride_v4;
+
+    bool x_is_f32 = (pc.flags & DENSE_FLAG_X_IS_FP32) != 0u;
+    bool y_is_f16 = (pc.flags & DENSE_FLAG_Y_IS_FP16) != 0u;
+    bool accum_y  = (pc.flags & DENSE_FLAG_ACCUMULATE_Y) != 0u;
+
+    if (pc.m_count == 1u) {
+        float acc = 0.0;
+        uint k_lim = nib_stride_v4 & ~63u;
+        for (uint k_blk = lane; k_blk < k_lim; k_blk += 64u) {
+            uvec4 p0 = w_nib.data[wb + k_blk];
+            uvec4 p1 = w_nib.data[wb + k_blk + 32u];
+            uint  r0 = uint(w_scl.data[wb + k_blk]);
+            uint  r1 = uint(w_scl.data[wb + k_blk + 32u]);
+
+            f16vec2 xv[16];
+            load_x32_x64(0u, k_blk * 32u, x_is_f32, xv);
+            acc += dot32_pk_f16_fast(p0, r0, xv);
+
+            load_x32_x64(0u, (k_blk + 32u) * 32u, x_is_f32, xv);
+            acc += dot32_pk_f16_fast(p1, r1, xv);
+        }
+        for (uint k_blk = k_lim + lane; k_blk < nib_stride_v4; k_blk += 32u) {
+            uvec4 p = w_nib.data[wb + k_blk];
+            uint  r = uint(w_scl.data[wb + k_blk]);
+            f16vec2 xv[16];
+            load_x32_x64(0u, k_blk * 32u, x_is_f32, xv);
+            acc += dot32_pk_f16_fast(p, r, xv);
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) store_y(0u, row, acc, y_is_f16, accum_y);
+    } else {
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+        for (uint k_blk = lane; k_blk < nib_stride_v4; k_blk += 32u) {
+            uvec4 p = w_nib.data[wb + k_blk];
+            uint  r = uint(w_scl.data[wb + k_blk]);
+            uint k_off = k_blk * 32u;
+            f16vec2 xv[16];
+            load_x32_x64(0u, k_off, x_is_f32, xv); m0 += dot32_pk_f16_fast(p, r, xv);
+            if (pc.m_count > 1u) { load_x32_x64(1u, k_off, x_is_f32, xv); m1 += dot32_pk_f16_fast(p, r, xv); }
+            if (pc.m_count > 2u) { load_x32_x64(2u, k_off, x_is_f32, xv); m2 += dot32_pk_f16_fast(p, r, xv); }
+            if (pc.m_count > 3u) { load_x32_x64(3u, k_off, x_is_f32, xv); m3 += dot32_pk_f16_fast(p, r, xv); }
+        }
+        m0 = subgroupAdd(m0);
+        if (pc.m_count > 1u) m1 = subgroupAdd(m1);
+        if (pc.m_count > 2u) m2 = subgroupAdd(m2);
+        if (pc.m_count > 3u) m3 = subgroupAdd(m3);
+        if (lane == 0u) {
+            store_y(0u, row, m0, y_is_f16, accum_y);
+            if (pc.m_count > 1u) store_y(1u, row, m1, y_is_f16, accum_y);
+            if (pc.m_count > 2u) store_y(2u, row, m2, y_is_f16, accum_y);
+            if (pc.m_count > 3u) store_y(3u, row, m3, y_is_f16, accum_y);
+        }
+    }
+}

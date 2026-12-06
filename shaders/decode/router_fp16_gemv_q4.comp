@@ -1,0 +1,152 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Milestone 1C Shared Shader 1.4: router_fp16_gemv_q4.comp
+// - WG=(128,1,1) = 4 Wave32s/WG (1 Wave32 per expert -> 256 Wave32s across grid=(64,1,1) = 4 waves/SIMD32!).
+// - 0 B LDS, <= 48 VGPRs, 16 waves/SIMD32, >= 220 GB/s via 2x K-unrolled global_load_b128 + v_pk_fma_f16!
+// - WG 0 Wave 0 also computes optional shared_expert_gate ([1, hidden_dim] FP16) -> shared_gate_out_addr[m].
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#define ROUTER_GEMV_FLAG_X_IS_FP32 (1u << 0)
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO {
+    uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;               // +0x00: [M, 2048] FP32/FP16
+    uint64_t w_router_addr;        // +0x08: [256, 2048] FP16
+    uint64_t w_shared_gate_addr;   // +0x10: [1, 2048] FP16 (0 = skip)
+    uint64_t logits_out_addr;      // +0x18: [M, 256] FP32
+    uint64_t shared_gate_out_addr; // +0x20: [M] FP32
+    uint     active_m;             // +0x28: 1..4
+    uint     num_experts;          // +0x2C: 256
+    uint     hidden_dim;           // +0x30: 2048
+    uint     flags;                // +0x34
+} pc;
+
+float dot8_f16_uvec4(uvec4 w, f16vec2 x0, f16vec2 x1, f16vec2 x2, f16vec2 x3) {
+    f16vec2 a = fma(unpackFloat2x16(w.x), x0, f16vec2(float16_t(0.0)));
+    a = fma(unpackFloat2x16(w.y), x1, a);
+    a = fma(unpackFloat2x16(w.z), x2, a);
+    a = fma(unpackFloat2x16(w.w), x3, a);
+    return float(a.x) + float(a.y);
+}
+
+void load_x8(uint m, uint k_v4, bool x_is_f32,
+             out f16vec2 x0, out f16vec2 x1, out f16vec2 x2, out f16vec2 x3) {
+    if (x_is_f32) {
+        Vec4RO x32 = Vec4RO(pc.x_addr);
+        uint o = ((m * pc.hidden_dim) >> 2) + k_v4 * 2u;
+        vec4 v0 = x32.data[o + 0u];
+        vec4 v1 = x32.data[o + 1u];
+        x0 = f16vec2(float16_t(v0.x), float16_t(v0.y));
+        x1 = f16vec2(float16_t(v0.z), float16_t(v0.w));
+        x2 = f16vec2(float16_t(v1.x), float16_t(v1.y));
+        x3 = f16vec2(float16_t(v1.z), float16_t(v1.w));
+    } else {
+        Uvec4RO x16 = Uvec4RO(pc.x_addr);
+        uint stride_v4 = pc.hidden_dim >> 3;
+        uvec4 xv = x16.data[m * stride_v4 + k_v4];
+        x0 = unpackFloat2x16(xv.x);
+        x1 = unpackFloat2x16(xv.y);
+        x2 = unpackFloat2x16(xv.z);
+        x3 = unpackFloat2x16(xv.w);
+    }
+}
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5;   // 0..3
+    uint lane    = tid & 31u;  // 0..31
+    uint e       = gl_WorkGroupID.x * 4u + wave_id;
+    if (e >= pc.num_experts) return;
+
+    Uvec4RO wr = Uvec4RO(pc.w_router_addr);
+    F32WO   lo = F32WO(pc.logits_out_addr);
+
+    uint stride_v4 = pc.hidden_dim >> 3; // 256 uvec4 per row for H=2048
+    bool x_is_f32  = (pc.flags & ROUTER_GEMV_FLAG_X_IS_FP32) != 0u;
+    uint rb        = e * stride_v4;
+
+    if (pc.active_m == 1u) {
+        float acc = 0.0;
+        uint k_lim = stride_v4 & ~127u;
+        for (uint k = lane; k < k_lim; k += 128u) {
+            uvec4 w0 = wr.data[rb + k];
+            uvec4 w1 = wr.data[rb + k + 32u];
+            uvec4 w2 = wr.data[rb + k + 64u];
+            uvec4 w3 = wr.data[rb + k + 96u];
+
+            f16vec2 x0, x1, x2, x3;
+            load_x8(0u, k,        x_is_f32, x0, x1, x2, x3); acc += dot8_f16_uvec4(w0, x0, x1, x2, x3);
+            load_x8(0u, k + 32u,  x_is_f32, x0, x1, x2, x3); acc += dot8_f16_uvec4(w1, x0, x1, x2, x3);
+            load_x8(0u, k + 64u,  x_is_f32, x0, x1, x2, x3); acc += dot8_f16_uvec4(w2, x0, x1, x2, x3);
+            load_x8(0u, k + 96u,  x_is_f32, x0, x1, x2, x3); acc += dot8_f16_uvec4(w3, x0, x1, x2, x3);
+        }
+        for (uint k = k_lim + lane; k < stride_v4; k += 32u) {
+            uvec4 w = wr.data[rb + k];
+            f16vec2 x0, x1, x2, x3;
+            load_x8(0u, k, x_is_f32, x0, x1, x2, x3);
+            acc += dot8_f16_uvec4(w, x0, x1, x2, x3);
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) lo.data[e] = acc;
+    } else {
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+        for (uint k = lane; k < stride_v4; k += 32u) {
+            uvec4 w = wr.data[rb + k];
+            f16vec2 x0, x1, x2, x3;
+            load_x8(0u, k, x_is_f32, x0, x1, x2, x3); m0 += dot8_f16_uvec4(w, x0, x1, x2, x3);
+            if (pc.active_m > 1u) { load_x8(1u, k, x_is_f32, x0, x1, x2, x3); m1 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
+            if (pc.active_m > 2u) { load_x8(2u, k, x_is_f32, x0, x1, x2, x3); m2 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
+            if (pc.active_m > 3u) { load_x8(3u, k, x_is_f32, x0, x1, x2, x3); m3 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
+        }
+        m0 = subgroupAdd(m0);
+        if (pc.active_m > 1u) m1 = subgroupAdd(m1);
+        if (pc.active_m > 2u) m2 = subgroupAdd(m2);
+        if (pc.active_m > 3u) m3 = subgroupAdd(m3);
+        if (lane == 0u) {
+            lo.data[0u * pc.num_experts + e] = m0;
+            if (pc.active_m > 1u) lo.data[1u * pc.num_experts + e] = m1;
+            if (pc.active_m > 2u) lo.data[2u * pc.num_experts + e] = m2;
+            if (pc.active_m > 3u) lo.data[3u * pc.num_experts + e] = m3;
+        }
+    }
+
+    // Optional shared_expert_gate projection on WG 0 Wave 0
+    if (e == 0u && pc.w_shared_gate_addr != 0ul && pc.shared_gate_out_addr != 0ul) {
+        Uvec4RO ws = Uvec4RO(pc.w_shared_gate_addr);
+        F32WO   so = F32WO(pc.shared_gate_out_addr);
+        float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (uint k = lane; k < stride_v4; k += 32u) {
+            uvec4 w = ws.data[k];
+            f16vec2 x0, x1, x2, x3;
+            load_x8(0u, k, x_is_f32, x0, x1, x2, x3); s0 += dot8_f16_uvec4(w, x0, x1, x2, x3);
+            if (pc.active_m > 1u) { load_x8(1u, k, x_is_f32, x0, x1, x2, x3); s1 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
+            if (pc.active_m > 2u) { load_x8(2u, k, x_is_f32, x0, x1, x2, x3); s2 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
+            if (pc.active_m > 3u) { load_x8(3u, k, x_is_f32, x0, x1, x2, x3); s3 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
+        }
+        s0 = subgroupAdd(s0);
+        if (pc.active_m > 1u) s1 = subgroupAdd(s1);
+        if (pc.active_m > 2u) s2 = subgroupAdd(s2);
+        if (pc.active_m > 3u) s3 = subgroupAdd(s3);
+        if (lane == 0u) {
+            so.data[0] = s0;
+            if (pc.active_m > 1u) so.data[1] = s1;
+            if (pc.active_m > 2u) so.data[2] = s2;
+            if (pc.active_m > 3u) so.data[3] = s3;
+        }
+    }
+}

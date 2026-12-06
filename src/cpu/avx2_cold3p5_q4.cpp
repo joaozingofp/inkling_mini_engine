@@ -1,0 +1,331 @@
+#include "avx2_cold3p5_q4.h"
+
+#include <immintrin.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace qwen4::cpu {
+
+namespace {
+
+constexpr int kHidden = static_cast<int>(kHiddenDim);   // 2048
+constexpr int kInter  = static_cast<int>(kMoeInterDim); // 512
+
+struct E4M3Div16Lut {
+    alignas(64) float div16[256];
+
+    E4M3Div16Lut() noexcept {
+        for (int b = 0; b < 256; ++b) {
+            const int mag = b & 0x7F;
+            if (mag == 0x7F) {
+                div16[b] = 0.0f;
+            } else {
+                const int e = (mag >> 3) & 0xF;
+                const int m = mag & 0x7;
+                const float v = (e == 0)
+                    ? (static_cast<float>(m) * std::ldexp(1.0f, -9))
+                    : ((1.0f + static_cast<float>(m) / 8.0f) * std::ldexp(1.0f, e - 7));
+                // Exact power-of-2 scale so {0, 0.25, 0.5625, 1.0} = {0, 4, 9, 16} / 16
+                div16[b] = v * 0.0625f;
+            }
+        }
+    }
+};
+
+const float* get_e4m3_div16_lut() noexcept {
+    static const E4M3Div16Lut kLut;
+    return kLut.div16;
+}
+
+static inline float hsum256_ps(__m256 v) noexcept {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+
+// Branchless Zen 3 AVX2 Q3_SYM_E4M3 dot product (M_reg in 1..4, 0 inner-loop spills).
+// Zero-preserving dyadic codebook {0.0, 0.25, 0.5625, 1.0} = {0, 4, 9, 16} / 16 via vpshufb + vpsignb.
+template <int MC>
+static inline void dot_row_q3_mc_inline(const uint8_t* __restrict__ qlo,
+                                        const uint8_t* __restrict__ qhi,
+                                        const uint8_t* __restrict__ scl,
+                                        const float* __restrict__ div16_lut,
+                                        const float* const x_ptrs[4],
+                                        int K,
+                                        float tensor_scale,
+                                        float out[4]) noexcept {
+    const __m128i lut_even = _mm_setr_epi8(0, 4, 9, 16,  0, 4, 9, 16,  0, 4, 9, 16,  0, 4, 9, 16);
+    const __m128i lut_odd  = _mm_setr_epi8(0, 0, 0,  0,  4, 4, 4,  4,  9, 9, 9,  9, 16,16,16, 16);
+    const __m128i mask_0f  = _mm_set1_epi8(0x0F);
+    const __m256i shuf_qhi32 = _mm256_setr_epi8(
+        0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+        2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+    const __m256i bit_mask32 = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128));
+    const __m256i ones32 = _mm256_set1_epi8(1);
+
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    const float* x0 = x_ptrs[0];
+    const float* x1 = (MC > 1) ? x_ptrs[1] : x_ptrs[0];
+    const float* x2 = (MC > 2) ? x_ptrs[2] : x_ptrs[0];
+    const float* x3 = (MC > 3) ? x_ptrs[3] : x_ptrs[0];
+
+    const int blocks = K >> 4;
+    for (int b = 0; b < blocks; b += 2) {
+        const __m128i q8     = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qlo + (b << 2)));
+        const __m128i q_lo   = _mm_and_si128(q8, mask_0f);
+        const __m128i q_hi   = _mm_and_si128(_mm_srli_epi16(q8, 4), mask_0f);
+        const __m128i nibs16 = _mm_unpacklo_epi8(q_lo, q_hi);
+        const __m128i w_even = _mm_shuffle_epi8(lut_even, nibs16);
+        const __m128i w_odd  = _mm_shuffle_epi8(lut_odd,  nibs16);
+        const __m128i mag0   = _mm_unpacklo_epi8(w_even, w_odd);
+        const __m128i mag1   = _mm_unpackhi_epi8(w_even, w_odd);
+
+        uint32_t qhi32 = 0;
+        std::memcpy(&qhi32, qhi + (b << 1), 4);
+        const __m256i qh32  = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(qhi32)), shuf_qhi32);
+        const __m256i sgn32 = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh32, bit_mask32), bit_mask32), ones32);
+
+        // Block b (weights [0..15])
+        {
+            const __m128i s16 = _mm_sign_epi8(mag0, _mm256_castsi256_si128(sgn32));
+            const __m256  sc  = _mm256_broadcast_ss(&div16_lut[scl[b]]);
+            const int     off = b << 4;
+
+            const __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s16)), sc);
+            acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x0 + off), acc0);
+            if constexpr (MC > 1) acc1 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x1 + off), acc1);
+            if constexpr (MC > 2) acc2 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x2 + off), acc2);
+            if constexpr (MC > 3) acc3 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x3 + off), acc3);
+
+            const __m256 w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(s16, 8))), sc);
+            acc0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x0 + off + 8), acc0);
+            if constexpr (MC > 1) acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x1 + off + 8), acc1);
+            if constexpr (MC > 2) acc2 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x2 + off + 8), acc2);
+            if constexpr (MC > 3) acc3 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x3 + off + 8), acc3);
+        }
+
+        // Block b + 1 (weights [16..31])
+        {
+            const __m128i s16 = _mm_sign_epi8(mag1, _mm256_extracti128_si256(sgn32, 1));
+            const __m256  sc  = _mm256_broadcast_ss(&div16_lut[scl[b + 1]]);
+            const int     off = (b + 1) << 4;
+
+            const __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(s16)), sc);
+            acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x0 + off), acc0);
+            if constexpr (MC > 1) acc1 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x1 + off), acc1);
+            if constexpr (MC > 2) acc2 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x2 + off), acc2);
+            if constexpr (MC > 3) acc3 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x3 + off), acc3);
+
+            const __m256 w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(s16, 8))), sc);
+            acc0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x0 + off + 8), acc0);
+            if constexpr (MC > 1) acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x1 + off + 8), acc1);
+            if constexpr (MC > 2) acc2 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x2 + off + 8), acc2);
+            if constexpr (MC > 3) acc3 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x3 + off + 8), acc3);
+        }
+    }
+
+    out[0] = hsum256_ps(acc0) * tensor_scale;
+    if constexpr (MC > 1) out[1] = hsum256_ps(acc1) * tensor_scale;
+    if constexpr (MC > 2) out[2] = hsum256_ps(acc2) * tensor_scale;
+    if constexpr (MC > 3) out[3] = hsum256_ps(acc3) * tensor_scale;
+}
+
+template <int MC>
+__attribute__((noinline))
+void run_gate_up_rows_q3(const Q4Cold3p5ExpertSlot* __restrict__ e,
+                         const float* __restrict__ div16_lut,
+                         const float* const xp[4],
+                         int m0,
+                         int g_beg,
+                         int g_end,
+                         float* __restrict__ mid_act) noexcept {
+    const float g_ts = e->meta_tail.tensor_scale[0];
+    const float u_ts = e->meta_tail.tensor_scale[1];
+    for (int r = g_beg; r < g_end; ++r) {
+        float gv[4], uv[4];
+        dot_row_q3_mc_inline<MC>(e->gate_qlo + static_cast<size_t>(r) * (kHidden / 4),
+                                 e->gate_qhi + static_cast<size_t>(r) * (kHidden / 8),
+                                 e->gate_scl + static_cast<size_t>(r) * (kHidden / 16),
+                                 div16_lut, xp, kHidden, g_ts, gv);
+        dot_row_q3_mc_inline<MC>(e->up_qlo + static_cast<size_t>(r) * (kHidden / 4),
+                                 e->up_qhi + static_cast<size_t>(r) * (kHidden / 8),
+                                 e->up_scl + static_cast<size_t>(r) * (kHidden / 16),
+                                 div16_lut, xp, kHidden, u_ts, uv);
+        for (int k = 0; k < MC; ++k) {
+            const float sig = 1.0f / (1.0f + std::exp(-gv[k]));
+            mid_act[static_cast<size_t>(m0 + k) * kInter + r] = (gv[k] * sig) * uv[k];
+        }
+    }
+}
+
+template <int MC>
+__attribute__((noinline))
+void run_down_rows_q3(const Q4Cold3p5ExpertSlot* __restrict__ e,
+                      const float* __restrict__ div16_lut,
+                      const float* const mp[4],
+                      int m0,
+                      int d_beg,
+                      int d_end,
+                      const float* router_weights,
+                      bool accumulate,
+                      float* __restrict__ y_out) noexcept {
+    const float d_ts = e->meta_tail.tensor_scale[2];
+    for (int r = d_beg; r < d_end; ++r) {
+        float dv[4];
+        dot_row_q3_mc_inline<MC>(e->down_qlo + static_cast<size_t>(r) * (kInter / 4),
+                                 e->down_qhi + static_cast<size_t>(r) * (kInter / 8),
+                                 e->down_scl + static_cast<size_t>(r) * (kInter / 16),
+                                 div16_lut, mp, kInter, d_ts, dv);
+        if (accumulate) {
+            for (int k = 0; k < MC; ++k) {
+                y_out[static_cast<size_t>(m0 + k) * kHidden + r] += router_weights[m0 + k] * dv[k];
+            }
+        } else {
+            for (int k = 0; k < MC; ++k) {
+                y_out[static_cast<size_t>(m0 + k) * kHidden + r] = dv[k];
+            }
+        }
+    }
+}
+
+struct Cold3p5JobCtx {
+    const Q4Cold3p5ExpertSlot* expert;
+    const float* div16_lut;
+    const float* x_in;
+    const float* router_weights;
+    float* mid_act;
+    float* y_out;
+    int M;
+    bool accumulate;
+};
+
+void cold3p5_phase1_worker(int tid, int num_workers, void* raw_ctx) noexcept {
+    auto* ctx = static_cast<Cold3p5JobCtx*>(raw_ctx);
+    const int g_beg = (kInter * tid) / num_workers;
+    const int g_end = (kInter * (tid + 1)) / num_workers;
+    for (int m0 = 0; m0 < ctx->M; m0 += 4) {
+        const int mc = std::min(4, ctx->M - m0);
+        const float* xp[4] = {
+            ctx->x_in + static_cast<size_t>(m0 + 0) * kHidden,
+            ctx->x_in + static_cast<size_t>(m0 + (mc > 1 ? 1 : 0)) * kHidden,
+            ctx->x_in + static_cast<size_t>(m0 + (mc > 2 ? 2 : 0)) * kHidden,
+            ctx->x_in + static_cast<size_t>(m0 + (mc > 3 ? 3 : 0)) * kHidden
+        };
+        switch (mc) {
+            case 1: run_gate_up_rows_q3<1>(ctx->expert, ctx->div16_lut, xp, m0, g_beg, g_end, ctx->mid_act); break;
+            case 2: run_gate_up_rows_q3<2>(ctx->expert, ctx->div16_lut, xp, m0, g_beg, g_end, ctx->mid_act); break;
+            case 3: run_gate_up_rows_q3<3>(ctx->expert, ctx->div16_lut, xp, m0, g_beg, g_end, ctx->mid_act); break;
+            default: run_gate_up_rows_q3<4>(ctx->expert, ctx->div16_lut, xp, m0, g_beg, g_end, ctx->mid_act); break;
+        }
+    }
+}
+
+void cold3p5_phase2_worker(int tid, int num_workers, void* raw_ctx) noexcept {
+    auto* ctx = static_cast<Cold3p5JobCtx*>(raw_ctx);
+    const int d_beg = (kHidden * tid) / num_workers;
+    const int d_end = (kHidden * (tid + 1)) / num_workers;
+    for (int m0 = 0; m0 < ctx->M; m0 += 4) {
+        const int mc = std::min(4, ctx->M - m0);
+        const float* mp[4] = {
+            ctx->mid_act + static_cast<size_t>(m0 + 0) * kInter,
+            ctx->mid_act + static_cast<size_t>(m0 + (mc > 1 ? 1 : 0)) * kInter,
+            ctx->mid_act + static_cast<size_t>(m0 + (mc > 2 ? 2 : 0)) * kInter,
+            ctx->mid_act + static_cast<size_t>(m0 + (mc > 3 ? 3 : 0)) * kInter
+        };
+        switch (mc) {
+            case 1: run_down_rows_q3<1>(ctx->expert, ctx->div16_lut, mp, m0, d_beg, d_end, ctx->router_weights, ctx->accumulate, ctx->y_out); break;
+            case 2: run_down_rows_q3<2>(ctx->expert, ctx->div16_lut, mp, m0, d_beg, d_end, ctx->router_weights, ctx->accumulate, ctx->y_out); break;
+            case 3: run_down_rows_q3<3>(ctx->expert, ctx->div16_lut, mp, m0, d_beg, d_end, ctx->router_weights, ctx->accumulate, ctx->y_out); break;
+            default: run_down_rows_q3<4>(ctx->expert, ctx->div16_lut, mp, m0, d_beg, d_end, ctx->router_weights, ctx->accumulate, ctx->y_out); break;
+        }
+    }
+}
+
+} // namespace
+
+void avx2_cold3p5_gemv_rows(const uint8_t* qlo,
+                            const uint8_t* qhi,
+                            const uint8_t* scl,
+                            float tensor_scale,
+                            const float* x_in,
+                            int M,
+                            int N,
+                            int K,
+                            float* y_out) noexcept {
+    const float* div16_lut = get_e4m3_div16_lut();
+    const size_t qlo_stride = static_cast<size_t>(K / 4);
+    const size_t qhi_stride = static_cast<size_t>(K / 8);
+    const size_t scl_stride = static_cast<size_t>(K / 16);
+
+    for (int m0 = 0; m0 < M; m0 += 4) {
+        const int mc = std::min(4, M - m0);
+        const float* xp[4] = {
+            x_in + static_cast<size_t>(m0 + 0) * K,
+            x_in + static_cast<size_t>(m0 + (mc > 1 ? 1 : 0)) * K,
+            x_in + static_cast<size_t>(m0 + (mc > 2 ? 2 : 0)) * K,
+            x_in + static_cast<size_t>(m0 + (mc > 3 ? 3 : 0)) * K
+        };
+        for (int r = 0; r < N; ++r) {
+            float out[4];
+            const uint8_t* r_qlo = qlo + static_cast<size_t>(r) * qlo_stride;
+            const uint8_t* r_qhi = qhi + static_cast<size_t>(r) * qhi_stride;
+            const uint8_t* r_scl = scl + static_cast<size_t>(r) * scl_stride;
+            switch (mc) {
+                case 1: dot_row_q3_mc_inline<1>(r_qlo, r_qhi, r_scl, div16_lut, xp, K, tensor_scale, out); break;
+                case 2: dot_row_q3_mc_inline<2>(r_qlo, r_qhi, r_scl, div16_lut, xp, K, tensor_scale, out); break;
+                case 3: dot_row_q3_mc_inline<3>(r_qlo, r_qhi, r_scl, div16_lut, xp, K, tensor_scale, out); break;
+                default: dot_row_q3_mc_inline<4>(r_qlo, r_qhi, r_scl, div16_lut, xp, K, tensor_scale, out); break;
+            }
+            for (int k = 0; k < mc; ++k) {
+                y_out[static_cast<size_t>(m0 + k) * N + r] = out[k];
+            }
+        }
+    }
+}
+
+void avx2_cold3p5_expert_swiglu_st(const Q4Cold3p5ExpertSlot& expert,
+                                   const float* x_in,
+                                   int M,
+                                   float* y_out) noexcept {
+    alignas(64) float local_mid[4 * kInter];
+    Cold3p5JobCtx ctx{&expert, get_e4m3_div16_lut(), x_in, nullptr, local_mid, y_out, M, false};
+    cold3p5_phase1_worker(0, 1, &ctx);
+    cold3p5_phase2_worker(0, 1, &ctx);
+}
+
+void avx2_cold3p5_expert_swiglu(WorkerPool& pool,
+                                const Q4Cold3p5ExpertSlot& expert,
+                                const float* x_in,
+                                int M,
+                                float* mid_act_scratch,
+                                float* y_out) noexcept {
+    alignas(64) float fallback_mid[4 * kInter];
+    float* mid = (mid_act_scratch != nullptr) ? mid_act_scratch : fallback_mid;
+    Cold3p5JobCtx ctx{&expert, get_e4m3_div16_lut(), x_in, nullptr, mid, y_out, M, false};
+    pool.run_two_phase(&cold3p5_phase1_worker, &cold3p5_phase2_worker, &ctx);
+}
+
+void avx2_cold3p5_expert_swiglu_accum(WorkerPool& pool,
+                                      const Q4Cold3p5ExpertSlot& expert,
+                                      const float* x_in,
+                                      const float* router_weights,
+                                      int M,
+                                      float* mid_act_scratch,
+                                      float* y_accum) noexcept {
+    alignas(64) float fallback_mid[4 * kInter];
+    float* mid = (mid_act_scratch != nullptr) ? mid_act_scratch : fallback_mid;
+    Cold3p5JobCtx ctx{&expert, get_e4m3_div16_lut(), x_in, router_weights, mid, y_accum, M, true};
+    pool.run_two_phase(&cold3p5_phase1_worker, &cold3p5_phase2_worker, &ctx);
+}
+
+} // namespace qwen4::cpu

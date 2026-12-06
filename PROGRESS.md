@@ -1,0 +1,102 @@
+# Qwen4-35B-A3B Engine Implementation Progress
+
+> **Target Platform:** AMD Radeon RX 7600 (`gfx1102`, Mesa 26.3.1 RADV ACO, Vulkan 1.4.363) + AMD Ryzen 5 5600X (6C/12T Zen 3) + CachyOS Linux (`7.3.6-3-cachyos`)
+> **Master Spec:** `IMPLEMENTATION_PLAN_QWEN4.md` (v1.2, synced with `refs/qwen4_meta/UPSTREAM_DELTAS_PRE_1A.md`)
+
+---
+
+## Milestone Status Overview
+
+| Milestone | Scope | Status | Audit Verdict |
+| :--- | :--- | :---: | :---: |
+| **Gate 0.8D** | Live `gfx1102` ACO ISA, 5c AVX2 `Q3_SYM_E4M3`, & `QD=48/64` Btrfs Engram Probes | **PASSED** (2026-12-04) | Signed Off (`EMPIRICAL_BASELINE.md §8`) |
+| **Milestone 1A** | ABI Headers, CMake/CTest, Python M0 Oracle & KLD Gate, C++20 `.q4k`/`.engram` Packers & Inspector | **PASSED & SIGNED OFF** (2026-12-06) | `@silicon-redteamer` **PASS** (0 P0/P1 remaining) |
+| **Milestone 1B** | Model-Agnostic Vulkan 1.4 / `io_uring` / ReBAR / 5c AVX2 Runtime | **PASSED & SIGNED OFF** (2026-12-06) | `@silicon-redteamer` **PASS** (0 P0/P1) |
+| **Milestone 1C** | Dual Single-Layer End-to-End Parity Slices (Slice A GDN+Engram, Slice B QSA) | **PASSED & SIGNED OFF** (2026-12-06) | `@silicon-redteamer` **PASS** (0 P0/P1) |
+| **Milestone 1D** | Full 40-Layer Headless 32k/264k + Wayland 32k + `.kvc` v2 + MTP Bring-Up | **READY TO START** | — |
+
+---
+
+## Milestone 1A Sign-Off Record (2026-12-06)
+
+### 1. Deliverables by Role (Strict Zero-Overlap Ownership)
+- **`@judge-verifier` (Phase 1 Tech Lead & ABI/CMake):**
+  - Verified all 6 Pre-1A upstream deltas (`refs/qwen4_meta/UPSTREAM_DELTAS_PRE_1A.md`) are synced cleanly in `IMPLEMENTATION_PLAN_QWEN4.md` (v1.2).
+  - Implemented `include/qwen4/{hybrid_quant_guard.h, q4k_format.h, engram_format.h, oracle_abi.h}` with full C++20 `static_assert` verification of sizes, alignments, offsets, magic/versions, and HQ-1..HQ-5 compile-time & runtime guards.
+  - Implemented `CMakeLists.txt`, `cmake/Qwen4Options.cmake` (`-Wall -Wextra -Werror -O3 -march=znver3 -mavx2 -mfma -mf16c -msse4.2`, banned FP flags enforced), `cmake/Qwen4Shaders.cmake` (`glslangValidator` + `spirv-val` Vulkan 1.3 ready for 1B+), and `tests/1a/test_abi_and_hq_guards.cpp`.
+- **`@algo-hacker` (Python M0 Oracle & HQ-4 KLD Gate — `tools/oracle/`):**
+  - Implemented `q4_ref_math.py`, `hf_qwen4_loader.py`, `q4_kld_gate.py`, `q4_golden_gen.py`, `q4_trace_extractor.py`, `q4_packer_iface.py`, `README.md`, and 19 `unittest`-discoverable parity/ABI/tokenizer/KLD tests under `tools/oracle/tests/`.
+- **`@systems-io-eng` (C++20 Packers, Checksum & Inspector — `tools/q4_packer/`):**
+  - Implemented `checksum.{h,cpp}`, `nocow_io.{h,cpp}`, `safetensors_reader.{h,cpp}`, `quant_packer.{h,cpp}`, `engram_packer.{h,cpp}`, `q4_packer_main.cpp`, `q4_inspector.cpp`, `CMakeLists.txt`, and `tests/test_q4_packer_1a.cpp`.
+
+### 2. Exit Gate & Audit Verification
+- **Compile Gate:** Clean GCC 16.2.1 C++20 build (`cmake --build build -j6`) with **`0` warnings under `-Werror`**.
+- **Full CTest `-L 1A` Suite (`ctest --test-dir build --output-on-failure -L 1A`):** **`3/3 Passed` (`13.00s`)**
+  1. `test_1a_abi_hq_guards` (`0.00s` PASS) — ABI `static_assert`s + HQ-1..HQ-5 compile-time & runtime guards.
+  2. `test_1a_oracle_suite` (`0.36s` PASS) — 19/19 tests: upstream `modeling_qwen4_moe.py` Patches 1–6 math parity, E2M1/Q3/Q8_0_BLK32 numeric gates, `encoding_qwen4.py` 256-prompt checksum & drift rejection (no `cl100k_base` fallback), HQ-4 4-slice KLD gate (`max_indist_kld=0.0123 <= 0.055`, `max_ood_kld=0.0298 <= 0.072`), and `.q4fx`/`.q4rtr`/`.q4k`/`.engram` binary ABI validation.
+  3. `q4_packer_test_q4_packer_1a` (`12.64s` PASS) — FIPS 180-4 SHA-256 & SSE4.2 CRC32C, exhaustive 4,096 NVFP4 + 2,048 Q3 NaN/INF-free gates, bit-exact C++ ↔ Python quantization & Engram prime/multiplier parity, live Btrfs `FS_NOCOW_FL` (set before byte 0) + `pread(O_DIRECT)` CRC32C/SHA-256 verification on 1L/40L synthetic dual-slab & `--fp8-block128` safetensors packs, negative tamper rejection, peak RSS `~20.8 MiB <= 4.0 GiB`, and `SwapFree` Δ `== 0`.
+- **Adversarial Read-Only Audit (`@silicon-redteamer`):** Initial audit (#10) caught 2 P0 + 1 P1 defects (NVFP4/Q3 `tensor_scale` & E2M1 tie-break parity, Engram `hash_size[15]` & upstream multiplier table, `cl100k_base` fallback); all 3 fixed (#11, #12) and re-audited **PASS (0 P0/P1 findings remaining)** (#13).
+
+---
+
+## Milestone 1B Sign-Off Record (2026-12-06 — `m1b-passed`)
+
+### 1. Deliverables by Role (Strict Zero-Overlap Ownership)
+- **`@judge-verifier` (Phase 1 Tech Lead, ABI Headers & Root CMake):**
+  - Implemented all 7 Milestone 1B ABI headers in `include/qwen4/`: `error.h`, `ert_abi.h` (`80 KiB` ERT, HQ-1..HQ-3), `rebar_abi.h` (`2 MiB` `M_REBAR`, monotonic doorbells, `engram_l1_rows[4][16][128]`, watchdogs), `routing_abi.h`, `kv_page_abi.h` (11 QSA layers), `isa_audit_abi.h`, and `kvc_format.h` (`.kvc` v2 w/ `288 KiB` PLE conv1d + `24 KiB` 11L QSA tail), all C++20 `static_assert`-verified.
+  - Updated `cmake/Qwen4Shaders.cmake` (`-I<dir>` no-space fix + `.glslh` dependency tracking) and root `CMakeLists.txt` (`Vulkan::Vulkan`, `PkgConfig::LIBURING`, `qwen4_shaders_1b`, `qwen4_cpu`, `qwen4_io`, `qwen4_pipelines`, `qwen4_runtime`, `selftest_1b`, and 4 `tests/parity/` CTest `-L 1B` targets).
+- **`@kernel-architect` (GLSL Common/Selftest Shaders & Pipeline/ISA Auditor — `shaders/`, `src/gpu/pipelines/`):**
+  - Implemented `shaders/common/{qwen4_types,rebar_sync,rmsnorm_common}.glslh` (verified `nvfp4_unpack.glslh` mandatory FP32 widening before scale multiply & `deltanet_math.glslh`), `shaders/selftest/{coopmat_lanemap_selftest,e2m1_numeric_selftest,rebar_wakeup_selftest}.comp`, and `src/gpu/pipelines/{pipeline_compiler,startup_selftest}.{h,cpp}` (forced Wave32 + live `VK_KHR_pipeline_executable_properties` ACO ISA audit + unconditional `<= 5.0 ms` startup selftest w/ fault-injected abort).
+- **`@systems-io-eng` / `@systems-io-eng-2` (Runtime, `io_uring`, Engram Cache & 5c AVX2 — `src/runtime/`, `src/io/`, `src/cpu/`):**
+  - Implemented `src/runtime/{preflight,vk_context,vram_arena,staging_ring,rebar_mailbox,ert_table}.{h,cpp}` and `selftest_1b_main.cpp`.
+  - Implemented `src/io/{q4k_reader,uring_pool,engram_io}.{h,cpp}` (`O_DIRECT` `.q4k` v1.2, `1 GiB`-sliced `MAP_HUGETLB` w/ non-`mlock` fallback, dual `SQPOLL=off` `io_uring` rings, `140.25 MiB` HL / `35.06 MiB` WL 8-way AVX2 CLOCK row cache).
+  - Implemented `src/cpu/{worker_pool,avx2_nvfp4_q4,avx2_cold3p5_q4,qsa_nvfp4_kv}.{h,cpp}` (Cores 1–5 No-SMT pinned workers, compile-time `M=1..4` specialized AVX2 kernels).
+- **`@algo-hacker` (1B Parity Test Suite — `tests/parity/`):**
+  - Implemented `parity_common.hpp`, `test_quant_avx2_parity.cpp`, `test_q4_pack_roundtrip.cpp`, `test_engram_hash_cpu_parity.cpp`, and `test_qsa_nvfp4_kv_cpu_parity.cpp`.
+
+### 2. Live Silicon Exit Gate & Audit Verification (`marcryzen-llinus`)
+- **Compile Gate:** Clean GCC C++20 build (`cmake --build build -j6`) with **`0` warnings under `-Werror`** and banned FP flags (`-ffast-math`, `-Ofast`, `-mdaz-ftz`) hard-guarded.
+- **Full Live Host CTest `-L 1B` Suite (`ctest --test-dir build --output-on-failure -L 1B`):** **`5/5 Passed (100%)`**
+  1. `selftest_1b` (**86/86 PASS**, `0.27s`):
+     - Sysfs VRAM `7.984 GiB` (`8,176 MiB`) / GTT `7.775 GiB` (`7,961 MiB`); Vulkan 1.4.363 (`RX 7600 RADV NAVI33`), `shaderDenormPreserveFloat16 == VK_TRUE`; `GTT_STAGING = MemType[5]` (`0xe`, `!AMD_UC` `#59`); `M_REBAR = MemType[10]` (`0xce`); Vulkan GTT **`130 MiB` (`1.633% <= 2.0%`)**.
+     - Unconditional Startup ACO Self-Test: **`0.267–0.458 ms <= 5.0 ms`** (`coopmat=(256,256)/256`, `e2m1=4096/4096`, `fp8=256/256`, `nan_inf=0`, negative fault-injection abort verified, live ACO ISA `Spills==0, Scratch==0, HW_REG_SHADER_CYCLES==0`).
+     - `M_REBAR` Wakeup (`1,000` trials): **`p50 = 1.600 µs < 2.0 µs`**, `p99 = 1.640 µs`, `stale_l2_hangs = 0`, watchdog trip verified (`1.000–1.001 ms`), Wave-0 Lane-0 `clockRealtimeEXT()` only (`#56, #58`).
+     - Btrfs COW rejected (`BTRFS_COW_FORBIDDEN`); HQ-1..HQ-3 enforced (`Q3_SYM_E4M3 -> VRAM` returns `INVALID_PROMO_FORMAT`); `io_uring READ_FIXED` (`SQPOLL=off` `#27`) `Cached Δ = 0.00–0.02 MiB < 16 MiB`, `SwapFree` `0 KiB` consumed; 8-way AVX2 CLOCK row cache (`140.25 MiB` HL / `35.06 MiB` WL) hit/evict verified.
+     - 5-Core No-SMT AVX2 Cold-L3 (`M=1..4`, `MXCSR = 0x1fa0`, `DAZ=0/FTZ=0`): `4.5-bpw = 81.16 / 72.83 / 97.89 / 107.27 µs <= 125 µs`; `3.5-bpw = 72.08 / 85.42 / 91.89 / 100.21 µs <= 120 µs`.
+  2. `test_quant_avx2_parity` (**855/855 PASS**, `0.27s`) — 4.5-bpw NVFP4 & 3.5-bpw `Q3_SYM_E4M3` parity + timing across `M=1..4`.
+  3. `test_q4_pack_roundtrip` (**385/385 PASS**, `16.01s`) — 0-bit diff `.q4k` v1.2 pack → `O_DIRECT` `q4k_reader` + `io_uring` + Btrfs COW rejection.
+  4. `test_engram_hash_cpu_parity` (**3,730/3,730 PASS**, `0.03s`) — upstream prime-mod 8-bigram + 8-trigram hash, `eos=248044` reset, 8-way AVX2 CLOCK cache, `Q8_0_BLK32` 0-bit unpack.
+  5. `test_qsa_nvfp4_kv_cpu_parity` (**1,179/1,179 PASS**, `0.00s`) — QSA NVFP4 KV block-16 + `index_qk_proj` mean-pool → `k_layernorm` → group-start `(cos_0, sin_0)` RoPE & partial `64/256` RoPE 0-ULP passthrough.
+- **`objdump -d -C` & Adversarial Read-Only Audit (`@silicon-redteamer`, #21):** Verified `0` inner-loop register spills and `0` `ldmxcsr`/`stmxcsr` tampering in AVX2 hot loops, live ACO ISA & shader contracts, and real non-tautological parity coverage. Formal verdict: **PASS (0 P0 / 0 P1 findings)**.
+
+---
+
+## Milestone 1C Sign-Off Record (2026-12-06 — ready for `m1c-passed`)
+
+### 1. Deliverables by Role (Strict Zero-Overlap Ownership)
+- **`@judge-verifier` (Phase 1 Tech Lead, ABI & Root CMake):**
+  - Implemented `include/qwen4/push_constants_1c.h` defining exact C++20 `alignas(8)`, zero-implicit-padding push-constant structs for all 20 Milestone 1C shaders (`static_assert(sizeof(PC) <= 128)` and `offsetof` verified, preserving exact Gate 0.8D offsets for existing kernels).
+  - Updated root `CMakeLists.txt` wiring `qwen4_shaders_1c` (all 20 `.comp` shaders via `glslangValidator` + `spirv-val`), `single_layer_pipelines.cpp`, `layer_executor.cpp`, and CTest `-L 1C` targets (`test_slice_a_deltanet_engram_parity`, `test_slice_b_qsa_parity`).
+- **`@kernel-architect` + `@shader-helper` (20 Milestone 1C Shaders & 22 Live-Audited Pipelines — `shaders/`, `src/gpu/pipelines/`):**
+  - Implemented & updated all 20 `.comp` shaders: Shared (`hc_pre_mix_rebar_merge`, `hc_post_mixer_pre_moe`, `dense_nvfp4_gemv`, `router_fp16_gemv_q4`, `router_top8_ert_dispatch_q4` w/ `SPEC_IS_MTP {0,1}`, `moe_nvfp4_gate_up_swiglu_q4`, `moe_nvfp4_down_proj_q4`), Slice A (`gdn_inproj_nvfp4`, `gdn_conv1d_silu_l2norm`, `gated_deltanet_decode` w/ plain-weight RMSNorm + `sigmoid(z_t)`, `gated_deltanet_rollback_commit`, `engram_l1_poll_wait`, `engram_l1_gate_conv_fuse` w/ 8,192 ch, `conv_dilation=3`, signed-sqrt gate, 288 KiB ping-pong state), and Slice B + Prefill (`qsa_qkv_idx_nvfp4`, `qsa_rope_kv_nvfp4_append` w/ FMA-free 264k RoPE + `[64..255]` 0-ULP passthrough + mean-pool-4 → `k_layernorm` → group-start RoPE + 11L tail replay, `qsa_indexer_score_hist`, `qsa_indexer_top512_select` w/ `num_blocks % 4 != 0` Level-2 `tail_beg` fix, `qsa_sparse_attn_nvfp4`, `qsa_splitk_lse_reduce` w/ fused `* sigmoid(gate)`, `prefill_fa2_hd256` locked Symmetric Split-D `Br=64 × Bc=32`).
+  - Implemented `src/gpu/pipelines/single_layer_pipelines.{h,cpp}` compiling and live-auditing all 22 pipelines via `VK_KHR_pipeline_executable_properties`.
+- **`@systems-io-eng` (Single-Layer Hybrid Executor — `src/runtime/`):**
+  - Implemented `src/runtime/layer_executor.{h,cpp}` orchestrating Slice A (`L0`/`L1` GDN + Entry-L1 async `ring_engram`/CLOCK row cache + 0-ULP rollback), Slice B (QSA decode up to `q_pos=264,191`, 11L partial-block tail rollback, `Q_sub=256` Prefill FA-2), forced `(8V/0R)`, `(4V/4R)`, `(0V/8R)` ERT splits with Core-0 `M_REBAR` 5c AVX2 server loop, and `VK_QUERY_TYPE_TIMESTAMP` roofline helpers.
+- **`@algo-hacker` (1C End-to-End Parity Test Suite — `tests/parity/`):**
+  - Implemented `test_slice_a_deltanet_engram_parity.cpp` and `test_slice_b_qsa_parity.cpp` against independent FP64/FP32 CPU reference math.
+
+### 2. Live Silicon Exit Gate & Audit Verification (`marcryzen-llinus`)
+- **Compile Gate:** Clean GCC C++20 build (`cmake --build build -j6`) with **`0` warnings under `-Werror`**, banned FP flags hard-guarded, all 20 1C shaders passing `glslangValidator` + `spirv-val`.
+- **Live ACO ISA Audit (22/22 Pipelines):** `100%` forced `Wave32`, `Spills = (0, 0)`, `Scratch = 0 B`, `HW_REG_SHADER_CYCLES = 0`; `moe_nvfp4_down_proj_q4` `global_atomic = 0`; `prefill_fa2_hd256_{fp16,nvfp4}` `VGPR = 128`, `Waves = 8`, `LDS = 23,552 B (23.0 KiB)`, `ds_load_u16 = 0`.
+- **Full Live Host CTest `-L 1C` Suite (`ctest --test-dir build --output-on-failure -V -L 1C`):** **`2/2 Passed (100%, 5,302/5,302 checks, 33.09s)`**
+  1. `test_slice_a_deltanet_engram_parity` (**1,202/1,202 PASS**, `19.70s`):
+     - End-to-end `L0`/`L1` GDN + Entry-L1 PLE (`ring_engram` + `140.25 MiB` CLOCK row cache + `eos=248044` reset, `0`-bit `engram_l1_rows` match) and `L2` forced ERT splits `(8V/0R)`, `(4V/4R)`, `(0V/8R)` across `M ∈ {1, 3, 4}` (`3.5-bpw` & `4.5-bpw` 5c AVX2 + `M_REBAR`): `S_err = 1.39e-5..4.75e-5`, `X_err = 7.82e-4..1.89e-3`, `cos = 1.000000`, `100%` Top-8 exact.
+     - Forced MTP rejections (`M ∈ {3, 4}`, `a = 1..M-1`): `S_commit`, GDN `conv1d`, and `288 KiB` dilated PLE `conv1d` (`conv_dilation=3`) **strict `0`-ULP (`memcmp == 0`)** vs sequential `M = 1` (`125.1–223.3 µs`).
+     - Live Cold-GDDR6 Rooflines (`VK_QUERY_TYPE_TIMESTAMP`): `dense_nvfp4_gemv` (`90 MiB`) = **`214.57 GB/s`** (`>= 200`), `router_fp16_gemv_q4` (`64 MiB`) = **`242.91 GB/s`** (`>= 200`), `gated_deltanet_decode` (`30L = 120 MiB`) = **`232.49 GB/s`** (`>= 220`).
+  2. `test_slice_b_qsa_parity` (**4,100/4,100 PASS**, `13.39s`):
+     - End-to-end `L3` QSA (`2× q_proj` + `sigmoid(gate)`, partial RoPE `64/256`, native NVFP4 KV, forced `(8V/0R)`, `(4V/4R)`, `(0V/8R)` splits, `M ∈ {1, 3, 4}`): `attn_err = 5.15e-5..2.43e-3`, `X_err = 7.03e-5..2.38e-4`, `cos = 1.000000`.
+     - Long-context & edge cases: `q_pos = 264,191` (`[0..63]` `max_err = 9.68e-4`, `[64..255]` `0`-ULP mismatches `= 0`); `66,048`-block zero-ties `0` Top-512 mismatches; `num_blocks % 4 != 0` Level-2 heavy-tie fix (`{513, 515, 1025, 1027, 4099}`) `100%` exact.
+     - Forced MTP rejections at `pos_base % 4 != 0` (`17, 19`, `M ∈ {3, 4}`, `a = 1..M-1`): **11/11 QSA layers** partial-block tails **strict `0`-ULP (`memcmp == 0`)**.
+     - Prefill FA-2 (`Q_sub = 256, kv = 512`, causal): `max_diff = 7.96e-5 <= 1e-4`, `cos = 1.0000000`.
+     - Live Cold-GDDR6 Rooflines (`VK_QUERY_TYPE_TIMESTAMP`): `qsa_qkv_idx_nvfp4` (`86.6 MiB`) = **`221.44 GB/s`** (`>= 200`), `router_fp16_gemv_q4` (`64 MiB`) = **`246.95 GB/s`** (`>= 200`), `qsa_indexer_score_hist` (`10L 264k = 83.9 MiB`) = **`223.05 GB/s`** (`39.68 µs/L`, `>= 220`), `prefill_fa2_hd256` (`Q=256, KV=16k`) = **`11.76 TFLOPS`** (`>= 10.5`).
+- **Adversarial Read-Only Audit (`@silicon-redteamer`, #18):** Verified zero file overlap, C++ ↔ GLSL push-constant parity across all 20 shaders, live ACO ISA & Wave-0 Lane-0 `clockRealtimeEXT()` compliance, non-tautological reference math, and genuine cold-GDDR6 rooflines. Formal verdict: **PASS (0 P0 / 0 P1 findings)**.

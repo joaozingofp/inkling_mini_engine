@@ -1,0 +1,79 @@
+#ifndef QWEN4_RMSNORM_COMMON_GLSLH
+#define QWEN4_RMSNORM_COMMON_GLSLH
+
+// Qwen4-35B-A3B RMSNorm helpers with EXPLICIT weight-mode selection.
+// Anchored to IMPLEMENTATION_PLAN_QWEN4.md v1.2 §1.1 item 3 (modeling_qwen4_moe.py):
+//
+// 1) WEIGHT_PLUS_ONE (Qwen4MoeTextRMSNorm, lines 76-96):
+//      out = rsqrt(mean(x_f32^2) + eps) * x_f32 * (1.0 + weight_f32)
+//    Used for: HC hc_norm (group_size=2048), PLE norm_key/norm_query/norm_conv,
+//    QSA q_norm/k_norm, indexer q_layernorm/k_layernorm, MTP pre_fc_norm_{embedding,hidden}.
+//
+// 2) WEIGHT_PLAIN (Qwen4MoeTextRMSNormGated, lines 104-120 & 496 — Gated DeltaNet ONLY):
+//      y_t = (weight_f32 * (o_t * rsqrt(mean(o_t^2) + eps))) * sigmoid(z_t)
+//    CRITICAL: Plain weight (NO +1.0 offset) and sigmoid(z_t) (NOT SiLU!).
+
+#ifndef WEIGHT_PLUS_ONE
+#define WEIGHT_PLUS_ONE 1
+#endif
+
+#ifndef WEIGHT_PLAIN
+#define WEIGHT_PLAIN 0
+#endif
+
+#define QWEN4_RMSNORM_WEIGHT_PLUS_ONE WEIGHT_PLUS_ONE
+#define QWEN4_RMSNORM_WEIGHT_PLAIN    WEIGHT_PLAIN
+#define QWEN4_RMSNORM_EPS             1e-6
+
+// Compile-time macro selector: callers MUST explicitly pass WEIGHT_PLUS_ONE or WEIGHT_PLAIN.
+#define QWEN4_RMSNORM_APPLY_WEIGHT(x_normed, w, mode) \
+    (((mode) == WEIGHT_PLUS_ONE) ? ((x_normed) * (1.0 + (w))) : ((x_normed) * (w)))
+
+float qwen4_sigmoid_f32(float z) {
+    return 1.0 / (1.0 + exp(-z));
+}
+
+vec4 qwen4_sigmoid_v4(vec4 z) {
+    return vec4(1.0) / (vec4(1.0) + exp(-z));
+}
+
+// Compute inv_rms = rsqrt(sum_sq * inv_dim + eps) in FP32.
+float qwen4_rmsnorm_inv_rms(float sum_sq, float inv_dim, float eps) {
+    return inversesqrt(fma(sum_sq, inv_dim, eps));
+}
+
+// Wave32 subgroup reduction helper for sum-of-squares -> inv_rms.
+// Requires GL_KHR_shader_subgroup_arithmetic in the including shader.
+float qwen4_rmsnorm_wave32_inv_rms(float thread_sum_sq, float inv_dim, float eps) {
+    float total_sq = subgroupAdd(thread_sum_sq);
+    return inversesqrt(fma(total_sq, inv_dim, eps));
+}
+
+// Qwen4MoeTextRMSNorm (+1.0 zero-centered weight)
+float qwen4_rmsnorm_weight_plus_one(float x, float inv_rms, float w) {
+    return (x * inv_rms) * (1.0 + w);
+}
+
+vec4 qwen4_rmsnorm_weight_plus_one_v4(vec4 x, float inv_rms, vec4 w) {
+    return (x * inv_rms) * (vec4(1.0) + w);
+}
+
+// Plain RMSNorm weight (NO +1.0 offset)
+float qwen4_rmsnorm_weight_plain(float x, float inv_rms, float w) {
+    return (x * inv_rms) * w;
+}
+
+vec4 qwen4_rmsnorm_weight_plain_v4(vec4 x, float inv_rms, vec4 w) {
+    return (x * inv_rms) * w;
+}
+
+// Qwen4MoeTextRMSNormGated (Gated DeltaNet ONLY: plain weight + sigmoid(z_t))
+float qwen4_rmsnorm_gated_plain_sigmoid(float o_val, float inv_rms, float w, float z_val) {
+    return ((o_val * inv_rms) * w) * qwen4_sigmoid_f32(z_val);
+}
+
+vec4 qwen4_rmsnorm_gated_plain_sigmoid_v4(vec4 o_val, float inv_rms, vec4 w, vec4 z_val) {
+    return ((o_val * inv_rms) * w) * qwen4_sigmoid_v4(z_val);
+}
+
+#endif

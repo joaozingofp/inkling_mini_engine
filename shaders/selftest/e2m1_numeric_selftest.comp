@@ -1,0 +1,139 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "nvfp4_unpack.glslh"
+
+// Milestone 1B Mandatory Startup ACO Self-Test: Exhaustive E2M1 + E4M3FN Numeric Audit
+// Anchored to IMPLEMENTATION_PLAN_QWEN4.md v1.2 §1.1 & §4.2, DEAD_ENDS.md #18.
+//
+// Exhaustively tests on live gfx1102 under DenormPreserve 16:
+//   1) All 4,096 NVFP4 (e2m1 in 0..15, unsigned e4m3fn scale in 0..255) pairs via
+//      production unpack_2_e2m1_norm() + unpack_2_e4m3_scale_x16() with mandatory
+//      FP32 widening before scale multiply:
+//        product_f32 = float(w_norm) * float(scl_x16)
+//      Must match exact IEEE FP32 reference with 0 NaN/INF, exact 0x7F/0xFF -> 0.0,
+//      exact 0x0200 subnormal preservation, and 0-ULP exactness (all products are
+//      exact dyadic rationals in FP32!).
+//   2) All 256 signed FP8 e4m3fn values [0..255] via production unpack_2_e4m3_signed_norm()
+//      multiplied by 32.0 in FP32: must match exact IEEE FP32 reference with 0 NaN/INF
+//      and exact 0x7F/0xFF -> 0.0.
+//   3) Fault-injection mode (pc.fault_inject != 0): intentionally injects a fault
+//      (e.g., skips 0x7F mask or corrupts one pair) so startup_selftest verifies abort.
+//
+// Dispatch: grid = (128, 1, 1), WG = (32, 1, 1) -> 4,096 threads (1 thread per NVFP4 pair;
+//           threads 0..255 also verify all 256 signed FP8 e4m3fn values).
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf {
+    uint data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t out_stats_addr; // uint32[4]: [0]=nvfp4_pass_cnt (expect 4096), [1]=fp8_pass_cnt (expect 256), [2]=nan_inf_cnt (expect 0), [3]=first_fail_code
+    uint     fault_inject;   // 0 = normal, 1 = inject NVFP4 fault, 2 = inject FP8 fault
+    uint     pad0;
+} pc;
+
+float ref_e2m1_f32(uint nib) {
+    uint mag = nib & 7u;
+    float v = 0.0;
+    if      (mag == 1u) v = 0.5;
+    else if (mag == 2u) v = 1.0;
+    else if (mag == 3u) v = 1.5;
+    else if (mag == 4u) v = 2.0;
+    else if (mag == 5u) v = 3.0;
+    else if (mag == 6u) v = 4.0;
+    else if (mag == 7u) v = 6.0;
+    return ((nib & 8u) != 0u) ? -v : v;
+}
+
+float ref_e4m3fn_f32(uint byte_val, bool is_signed) {
+    uint mag = byte_val & 0x7Fu;
+    if (mag == 0x7Fu) return 0.0;
+    uint e = (mag >> 3u) & 0xFu;
+    uint m = mag & 0x7u;
+    float v = (e == 0u)
+        ? (float(m) * exp2(-9.0))
+        : ((1.0 + float(m) * 0.125) * exp2(float(int(e) - 7)));
+    return (is_signed && ((byte_val & 0x80u) != 0u)) ? -v : v;
+}
+
+void main() {
+    uint gid  = gl_GlobalInvocationID.x; // 0..4095
+    uint lane = gl_LocalInvocationID.x;  // 0..31
+
+    uint nib = gid & 0xFu;          // 0..15
+    uint scl = (gid >> 4u) & 0xFFu; // 0..255
+
+    // Exercise exact production unpack helpers from nvfp4_unpack.glslh
+    // Pack nib in both low & high nibble to test both lanes of f16vec2
+    f16vec2 w_pair   = unpack_2_e2m1_norm(nib | (nib << 4u));
+    f16vec2 scl_pair = unpack_2_e4m3_scale_x16(scl | (scl << 8u));
+
+    // Mandatory FP32 widening before scale multiply (DEAD_ENDS #18)
+    float prod_lo = float(w_pair.x) * float(scl_pair.x);
+    float prod_hi = float(w_pair.y) * float(scl_pair.y);
+
+    if (pc.fault_inject == 1u && gid == 0x7F1u) {
+        prod_lo += 0.125;
+    }
+
+    float ref_prod = ref_e2m1_f32(nib) * ref_e4m3fn_f32(scl, false);
+
+    uint bad_fp = 0u;
+    if (isnan(prod_lo) || isinf(prod_lo) || isnan(prod_hi) || isinf(prod_hi)) {
+        bad_fp = 1u;
+    }
+
+    // Exact match (treat -0.0 == +0.0 as equal via floating-point == after NaN check)
+    bool nvfp4_ok = (bad_fp == 0u) && (prod_lo == ref_prod) && (prod_hi == ref_prod);
+
+    // Also test unpack_1_e4m3_scale_x16_f32 on gid < 256
+    uint fp8_ok_u = 0u;
+    if (gid < 256u) {
+        uint b = gid;
+        f16vec2 fp8_pair = unpack_2_e4m3_signed_norm(b | (b << 8u));
+        float fp8_lo = float(fp8_pair.x) * 32.0;
+        float fp8_hi = float(fp8_pair.y) * 32.0;
+        float scl1   = unpack_1_e4m3_scale_x16_f32(b);
+        float ref_fp8 = ref_e4m3fn_f32(b, true);
+        float ref_scl = ref_e4m3fn_f32(b, false) * 16.0;
+
+        if (pc.fault_inject == 2u && b == 0x7Fu) {
+            fp8_lo = 1.0;
+        }
+
+        if (isnan(fp8_lo) || isinf(fp8_lo) || isnan(fp8_hi) || isinf(fp8_hi) ||
+            isnan(scl1) || isinf(scl1)) {
+            bad_fp += 1u;
+        } else if (fp8_lo == ref_fp8 && fp8_hi == ref_fp8 && scl1 == ref_scl) {
+            fp8_ok_u = 1u;
+        }
+    }
+
+    uint wg_nvfp4_ok = subgroupAdd(nvfp4_ok ? 1u : 0u);
+    uint wg_fp8_ok   = subgroupAdd(fp8_ok_u);
+    uint wg_bad_fp   = subgroupAdd(bad_fp);
+    uint wg_fail_id  = subgroupMin((nvfp4_ok && (gid >= 256u || fp8_ok_u == 1u)) ? 0xFFFFFFFFu : gid);
+
+    if (lane == 0u) {
+        U32Buf out_buf = U32Buf(pc.out_stats_addr);
+        atomicAdd(out_buf.data[0], wg_nvfp4_ok);
+        if (wg_fp8_ok != 0u) {
+            atomicAdd(out_buf.data[1], wg_fp8_ok);
+        }
+        if (wg_bad_fp != 0u) {
+            atomicAdd(out_buf.data[2], wg_bad_fp);
+        }
+        if (wg_fail_id != 0xFFFFFFFFu) {
+            atomicMin(out_buf.data[3], wg_fail_id);
+        }
+    }
+}

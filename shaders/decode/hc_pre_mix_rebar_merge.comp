@@ -1,0 +1,239 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_realtime_clock : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "qwen4_types.glslh"
+#include "rebar_sync.glslh"
+#include "rmsnorm_common.glslh"
+
+// Milestone 1C Shared Shader 1.1: hc_pre_mix_rebar_merge.comp
+// - WG=(256,1,1), grid=(1,1,1) STRICTLY (DEAD_ENDS #56, #58, #59).
+// - Wave-0 Lane-0 ONLY calls rebar_poll_cpu_moe() (clockRealtimeEXT(), 0 HW_REG_SHADER_CYCLES).
+// - Supports composable flags:
+//     HC_PRE_FLAG_POLL_REBAR   (bit 5): Wave-0 Lane-0 poll cpu_done_flag >= target_req_seq
+//     HC_PRE_FLAG_MERGE_MOE    (bit 0): X[m,s,d] += prev_inj[m,s] * (sum GPU down_partials + CPU partial)
+//     HC_PRE_FLAG_NORM_AND_INJ (bit 1): h_norm = hc_norm(X) (+1.0, group=2048) & inj = 2*sigmoid((W_inj@h_norm)/4)
+//     HC_PRE_FLAG_COMBINE_WUP  (bit 2): mixed_out[m,d] = 0.25 * sum_s(w_up_out[m,s,d] * h_norm[m,s,d])
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define HC_PRE_FLAG_MERGE_MOE    (1u << 0)
+#define HC_PRE_FLAG_NORM_AND_INJ (1u << 1)
+#define HC_PRE_FLAG_COMBINE_WUP  (1u << 2)
+#define HC_PRE_FLAG_OUT_FP16     (1u << 3)
+#define HC_PRE_FLAG_NORM_W_FP16  (1u << 4)
+#define HC_PRE_FLAG_POLL_REBAR   (1u << 5)
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32RW {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16RO {
+    float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16WO {
+    float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 64) readonly buffer RoutingPlanRO {
+    Q4RoutingPlan plan;
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;                  // +0x00: [M, 4, 2048] FP32
+    uint64_t h_norm_addr;             // +0x08: [M, 4, 2048] FP32
+    uint64_t norm_w_addr;             // +0x10: [8192] FP32/FP16 (+1.0)
+    uint64_t w_inj_or_wup_addr;       // +0x18: [4, 8192] FP16 W_inj OR [M, 4, 2048] FP32 w_up_out
+    uint64_t inj_or_mixed_out_addr;   // +0x20: [M, 4] FP32 inj_out OR [M, 2048] FP32/FP16 mixed_out
+    uint64_t prev_down_partials_addr; // +0x28: [33, M, 2048] FP32
+    uint64_t prev_routing_plan_addr;  // +0x30: Q4RoutingPlan BDA
+    uint64_t prev_inj_addr;           // +0x38: [M, 4] FP32
+    uint64_t rebar_bda;               // +0x40: 2 MiB M_REBAR BDA
+    uint64_t watchdog_timeout_ticks;  // +0x48: 100 MHz ticks
+    uint     active_m;                // +0x50: 1..4
+    uint     target_req_seq;          // +0x54
+    uint     poll_backoff_ticks;      // +0x58
+    uint     flags;                   // +0x5C
+    float    norm_eps;                // +0x60
+    uint     pad0;                    // +0x64
+} pc;
+
+shared float s_wave[8];
+shared uint  s_plan_meta[2]; // [0]=total_dispatched, [1]=num_cpu_misses
+
+float load_norm_w(uint idx) {
+    if ((pc.flags & HC_PRE_FLAG_NORM_W_FP16) != 0u) {
+        return float(F16RO(pc.norm_w_addr).data[idx]);
+    }
+    return F32RO(pc.norm_w_addr).data[idx];
+}
+
+float wg_reduce_sum(float val, uint wave_id, uint lane) {
+    float ws = subgroupAdd(val);
+    if (lane == 0u) s_wave[wave_id] = ws;
+    barrier();
+    float tot = 0.0;
+    if (wave_id == 0u) {
+        float v = (lane < 8u) ? s_wave[lane] : 0.0;
+        tot = subgroupAdd(v);
+        if (lane == 0u) s_wave[0] = tot;
+    }
+    barrier();
+    return s_wave[0];
+}
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5;
+    uint lane    = tid & 31u;
+
+    // 1. Read prev_routing_plan metadata & optional Wave-0 Lane-0 M_REBAR poll
+    if (tid == 0u) {
+        uint tot_disp = 0u;
+        uint cpu_miss = 0u;
+        if (pc.prev_routing_plan_addr != 0ul) {
+            RoutingPlanRO rp = RoutingPlanRO(pc.prev_routing_plan_addr);
+            tot_disp = rp.plan.total_dispatched;
+            cpu_miss = rp.plan.num_cpu_misses;
+        }
+        s_plan_meta[0] = tot_disp;
+        s_plan_meta[1] = cpu_miss;
+
+        if ((pc.flags & HC_PRE_FLAG_POLL_REBAR) != 0u && pc.rebar_bda != 0ul) {
+            bool need_poll = (pc.prev_routing_plan_addr == 0ul) || (cpu_miss > 0u);
+            if (need_poll) {
+                uint polls = 0u;
+                uint64_t elapsed = 0ul;
+                rebar_poll_cpu_moe(pc.rebar_bda, pc.target_req_seq,
+                                   pc.poll_backoff_ticks, pc.watchdog_timeout_ticks,
+                                   polls, elapsed);
+            }
+        }
+    }
+    barrier();
+
+    uint total_dispatched = s_plan_meta[0];
+    uint num_cpu_misses   = s_plan_meta[1];
+
+    F32RW x_buf = F32RW(pc.x_addr);
+
+    // 2. Optional Merge of previous layer GPU MoE down_partials + M_REBAR CPU summed partial
+    if ((pc.flags & HC_PRE_FLAG_MERGE_MOE) != 0u && pc.prev_inj_addr != 0ul) {
+        F32RO dp_ro  = F32RO(pc.prev_down_partials_addr);
+        F32RO inj_ro = F32RO(pc.prev_inj_addr);
+        F32RO cpu_ro = F32RO(pc.rebar_bda + QWEN4_REBAR_OFF_CPU_SUMMED_PARTIAL);
+        bool has_cpu = (num_cpu_misses > 0u) && (pc.rebar_bda != 0ul);
+
+        for (uint m = 0u; m < pc.active_m; ++m) {
+            float inj0 = inj_ro.data[m * 4u + 0u];
+            float inj1 = inj_ro.data[m * 4u + 1u];
+            float inj2 = inj_ro.data[m * 4u + 2u];
+            float inj3 = inj_ro.data[m * 4u + 3u];
+
+            for (uint k = 0u; k < 8u; ++k) {
+                uint d = tid + k * 256u;
+                float moe_out = has_cpu ? cpu_ro.data[m * QWEN4_HIDDEN_DIM + d] : 0.0;
+                if (pc.prev_down_partials_addr != 0ul) {
+                    for (uint slot = 0u; slot < total_dispatched; ++slot) {
+                        moe_out += dp_ro.data[(slot * pc.active_m + m) * QWEN4_HIDDEN_DIM + d];
+                    }
+                }
+                uint xb = m * 8192u + d;
+                x_buf.data[xb + 0u * 2048u] = fma(inj0, moe_out, x_buf.data[xb + 0u * 2048u]);
+                x_buf.data[xb + 1u * 2048u] = fma(inj1, moe_out, x_buf.data[xb + 1u * 2048u]);
+                x_buf.data[xb + 2u * 2048u] = fma(inj2, moe_out, x_buf.data[xb + 2u * 2048u]);
+                x_buf.data[xb + 3u * 2048u] = fma(inj3, moe_out, x_buf.data[xb + 3u * 2048u]);
+            }
+        }
+        barrier();
+    }
+
+    // 3. Group RMSNorm (+1.0, group_size=2048) + inj = 2*sigmoid((W_inj @ h_norm) / 4.0)
+    if ((pc.flags & HC_PRE_FLAG_NORM_AND_INJ) != 0u) {
+        F32RW hn_buf = F32RW(pc.h_norm_addr);
+        F16RO wi_ro  = F16RO(pc.w_inj_or_wup_addr);
+        F32RW io_rw  = F32RW(pc.inj_or_mixed_out_addr);
+        bool do_inj  = (pc.w_inj_or_wup_addr != 0ul) && (pc.inj_or_mixed_out_addr != 0ul);
+
+        for (uint m = 0u; m < pc.active_m; ++m) {
+            float dot_inj0 = 0.0;
+            float dot_inj1 = 0.0;
+            float dot_inj2 = 0.0;
+            float dot_inj3 = 0.0;
+
+            for (uint s = 0u; s < 4u; ++s) {
+                uint base = (m * 4u + s) * QWEN4_HIDDEN_DIM;
+                float sq = 0.0;
+                float xv[8];
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint d = tid + k * 256u;
+                    float v = x_buf.data[base + d];
+                    xv[k] = v;
+                    sq = fma(v, v, sq);
+                }
+                float tot_sq = wg_reduce_sum(sq, wave_id, lane);
+                float inv_rms = qwen4_rmsnorm_inv_rms(tot_sq, 1.0 / 2048.0, pc.norm_eps);
+
+                for (uint k = 0u; k < 8u; ++k) {
+                    uint d = tid + k * 256u;
+                    uint ch = s * QWEN4_HIDDEN_DIM + d;
+                    float w = load_norm_w(ch);
+                    float hn = qwen4_rmsnorm_weight_plus_one(xv[k], inv_rms, w);
+                    hn_buf.data[base + d] = hn;
+                    if (do_inj) {
+                        dot_inj0 = fma(hn, float(wi_ro.data[0u * 8192u + ch]), dot_inj0);
+                        dot_inj1 = fma(hn, float(wi_ro.data[1u * 8192u + ch]), dot_inj1);
+                        dot_inj2 = fma(hn, float(wi_ro.data[2u * 8192u + ch]), dot_inj2);
+                        dot_inj3 = fma(hn, float(wi_ro.data[3u * 8192u + ch]), dot_inj3);
+                    }
+                }
+            }
+
+            if (do_inj) {
+                float r0 = wg_reduce_sum(dot_inj0, wave_id, lane);
+                float r1 = wg_reduce_sum(dot_inj1, wave_id, lane);
+                float r2 = wg_reduce_sum(dot_inj2, wave_id, lane);
+                float r3 = wg_reduce_sum(dot_inj3, wave_id, lane);
+                if (tid == 0u) {
+                    io_rw.data[m * 4u + 0u] = 2.0 * qwen4_sigmoid_f32(r0 * 0.25);
+                    io_rw.data[m * 4u + 1u] = 2.0 * qwen4_sigmoid_f32(r1 * 0.25);
+                    io_rw.data[m * 4u + 2u] = 2.0 * qwen4_sigmoid_f32(r2 * 0.25);
+                    io_rw.data[m * 4u + 3u] = 2.0 * qwen4_sigmoid_f32(r3 * 0.25);
+                }
+                barrier();
+            }
+        }
+    }
+
+    // 4. Combine W_up output [M, 4, 2048] (already sigmoid-activated by dense_nvfp4_gemv) with h_norm -> mixed_out [M, 2048]
+    if ((pc.flags & HC_PRE_FLAG_COMBINE_WUP) != 0u) {
+        F32RO hn_ro  = F32RO(pc.h_norm_addr);
+        F32RO wup_ro = F32RO(pc.w_inj_or_wup_addr);
+        bool out_f16 = (pc.flags & HC_PRE_FLAG_OUT_FP16) != 0u;
+
+        for (uint m = 0u; m < pc.active_m; ++m) {
+            uint mb = m * 8192u;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint d = tid + k * 256u;
+                float acc = 0.0;
+                acc = fma(wup_ro.data[mb + 0u * 2048u + d], hn_ro.data[mb + 0u * 2048u + d], acc);
+                acc = fma(wup_ro.data[mb + 1u * 2048u + d], hn_ro.data[mb + 1u * 2048u + d], acc);
+                acc = fma(wup_ro.data[mb + 2u * 2048u + d], hn_ro.data[mb + 2u * 2048u + d], acc);
+                acc = fma(wup_ro.data[mb + 3u * 2048u + d], hn_ro.data[mb + 3u * 2048u + d], acc);
+                float mixed = acc * 0.25;
+                uint out_idx = m * QWEN4_HIDDEN_DIM + d;
+                if (out_f16) {
+                    F16WO(pc.inj_or_mixed_out_addr).data[out_idx] = float16_t(mixed);
+                } else {
+                    F32RW(pc.inj_or_mixed_out_addr).data[out_idx] = mixed;
+                }
+            }
+        }
+    }
+}
