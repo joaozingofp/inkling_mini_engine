@@ -64,8 +64,9 @@ enum Q4DenseGemvFlags : uint32_t {
 
 // PcRouterFp16Gemv::flags
 enum Q4RouterGemvFlags : uint32_t {
-    ROUTER_GEMV_FLAG_NONE      = 0u,
-    ROUTER_GEMV_FLAG_X_IS_FP32 = 1u << 0,
+    ROUTER_GEMV_FLAG_NONE            = 0u,
+    ROUTER_GEMV_FLAG_X_IS_FP32       = 1u << 0,
+    ROUTER_GEMV_FLAG_SHARED_GATE_FP32 = 1u << 1, // w_shared_gate_addr stores FP32 (.q4k sub_idx 36/67)
 };
 
 // PcRouterTop8ErtDispatch::flags

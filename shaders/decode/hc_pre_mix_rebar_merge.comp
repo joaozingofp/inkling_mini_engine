@@ -65,7 +65,8 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared float s_wave[8];
-shared uint  s_plan_meta[2]; // [0]=total_dispatched, [1]=num_cpu_misses
+shared uint  s_plan_meta[5]; // [0]=total_dispatched, [1]=num_cpu_misses, [2]=shared_slot_idx, [3]=flags, [4]=tok_cnt_packed
+shared uint  s_tok_ord[8];   // canonical k=0..7 GPU slot order per token m (2 uints/token)
 
 float load_norm_w(uint idx) {
     if ((pc.flags & HC_PRE_FLAG_NORM_W_FP16) != 0u) {
@@ -95,15 +96,27 @@ void main() {
 
     // 1. Read prev_routing_plan metadata & optional Wave-0 Lane-0 M_REBAR poll
     if (tid == 0u) {
-        uint tot_disp = 0u;
-        uint cpu_miss = 0u;
+        uint tot_disp   = 0u;
+        uint cpu_miss   = 0u;
+        uint shared_idx = QWEN4_ROUTING_SHARED_SLOT_IDX;
+        uint plan_flags = 0u;
+        uint cnt_packed = 0u;
         if (pc.prev_routing_plan_addr != 0ul) {
             RoutingPlanRO rp = RoutingPlanRO(pc.prev_routing_plan_addr);
-            tot_disp = rp.plan.total_dispatched;
-            cpu_miss = rp.plan.num_cpu_misses;
+            tot_disp   = rp.plan.total_dispatched;
+            cpu_miss   = rp.plan.num_cpu_misses;
+            shared_idx = rp.plan.shared_slot_idx;
+            plan_flags = rp.plan.flags;
+            cnt_packed = rp.plan.token_slot_count_packed;
+            for (uint i = 0u; i < 8u; ++i) {
+                s_tok_ord[i] = rp.plan.token_slot_order_packed[i];
+            }
         }
         s_plan_meta[0] = tot_disp;
         s_plan_meta[1] = cpu_miss;
+        s_plan_meta[2] = shared_idx;
+        s_plan_meta[3] = plan_flags;
+        s_plan_meta[4] = cnt_packed;
 
         if ((pc.flags & HC_PRE_FLAG_POLL_REBAR) != 0u && pc.rebar_bda != 0ul) {
             bool need_poll = (pc.prev_routing_plan_addr == 0ul) || (cpu_miss > 0u);
@@ -120,6 +133,9 @@ void main() {
 
     uint total_dispatched = s_plan_meta[0];
     uint num_cpu_misses   = s_plan_meta[1];
+    uint shared_slot_idx  = s_plan_meta[2];
+    bool has_canon_order  = (s_plan_meta[3] & QWEN4_ROUTING_PLAN_HAS_CANON) != 0u;
+    uint tok_cnt_packed   = s_plan_meta[4];
 
     F32RW x_buf = F32RW(pc.x_addr);
 
@@ -135,13 +151,25 @@ void main() {
             float inj1 = inj_ro.data[m * 4u + 1u];
             float inj2 = inj_ro.data[m * 4u + 2u];
             float inj3 = inj_ro.data[m * 4u + 3u];
+            uint  tcnt = (tok_cnt_packed >> (m * 8u)) & 0xFFu;
 
             for (uint k = 0u; k < 8u; ++k) {
                 uint d = tid + k * 256u;
                 float moe_out = has_cpu ? cpu_ro.data[m * QWEN4_HIDDEN_DIM + d] : 0.0;
                 if (pc.prev_down_partials_addr != 0ul) {
-                    for (uint slot = 0u; slot < total_dispatched; ++slot) {
-                        moe_out += dp_ro.data[(slot * pc.active_m + m) * QWEN4_HIDDEN_DIM + d];
+                    if (has_canon_order) {
+                        // Canonical k=0..7 GPU VRAM order + folded shared expert last -> 0-ULP M>1 == M=1!
+                        for (uint j = 0u; j < tcnt; ++j) {
+                            uint slot = (s_tok_ord[m * 2u + (j >> 2)] >> ((j & 3u) * 8u)) & 0xFFu;
+                            moe_out += dp_ro.data[(slot * pc.active_m + m) * QWEN4_HIDDEN_DIM + d];
+                        }
+                        if (shared_slot_idx < total_dispatched) {
+                            moe_out += dp_ro.data[(shared_slot_idx * pc.active_m + m) * QWEN4_HIDDEN_DIM + d];
+                        }
+                    } else {
+                        for (uint slot = 0u; slot < total_dispatched; ++slot) {
+                            moe_out += dp_ro.data[(slot * pc.active_m + m) * QWEN4_HIDDEN_DIM + d];
+                        }
                     }
                 }
                 uint xb = m * 8192u + d;

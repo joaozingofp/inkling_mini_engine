@@ -25,6 +25,7 @@ layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 const uint QSA_APPEND_FLAG_ROLLBACK_TAIL_ONLY  = 1u << 0;
 const uint QSA_APPEND_FLAG_REBUILD_PARTIAL_BLK = 1u << 1;
+const uint QSA_APPEND_FLAG_PLANAR_M            = 1u << 2;
 
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64RO {
     uint64_t data[];
@@ -325,6 +326,7 @@ void main() {
 
     F32RO qkv_in = F32RO(pc.qkv_idx_in_addr);
     F32RO norm_w = F32RO(pc.norm_weights_addr);
+    bool planar_m = (pc.flags & QSA_APPEND_FLAG_PLANAR_M) != 0u;
 
     if (wg_id < 16u) {
         // WGs 0..15: Q heads 0..15 (256 dims, 8 dims/lane)
@@ -337,7 +339,7 @@ void main() {
         }
 
         for (uint m = 0u; m < pc.active_m; ++m) {
-            uint src_base = m * pc.qkv_idx_stride + q_head * 256u + lane * 8u;
+            uint src_base = (planar_m ? (m * 8192u) : (m * pc.qkv_idx_stride)) + q_head * 256u + lane * 8u;
             float v[8];
             float sq = 0.0;
             [[unroll]] for (uint i = 0u; i < 8u; ++i) {
@@ -365,7 +367,8 @@ void main() {
         }
 
         for (uint m = 0u; m < pc.active_m; ++m) {
-            uint src_base = m * pc.qkv_idx_stride + 8192u + kv_head * 256u + lane * 8u;
+            uint src_base = (planar_m ? (pc.active_m * 8192u + m * 512u) : (m * pc.qkv_idx_stride + 8192u))
+                          + kv_head * 256u + lane * 8u;
             float v[8];
             float sq = 0.0;
             [[unroll]] for (uint i = 0u; i < 8u; ++i) {
@@ -384,7 +387,8 @@ void main() {
         // WGs 18..19: V heads 0..1 (256 dims) -> native NVFP4 KV page
         uint kv_head = wg_id - 18u;
         for (uint m = 0u; m < pc.active_m; ++m) {
-            uint src_base = m * pc.qkv_idx_stride + 8704u + kv_head * 256u + lane * 8u;
+            uint src_base = (planar_m ? (pc.active_m * 8704u + m * 512u) : (m * pc.qkv_idx_stride + 8704u))
+                          + kv_head * 256u + lane * 8u;
             float v[8];
             [[unroll]] for (uint i = 0u; i < 8u; ++i) {
                 v[i] = qkv_in.data[src_base + i];
@@ -402,7 +406,8 @@ void main() {
             for (uint m = 0u; m < pc.active_m; ++m) {
                 int pos = int(pc.pos_base + m);
                 [[unroll]] for (uint ih = 0u; ih < 4u; ++ih) {
-                    uint src = m * pc.qkv_idx_stride + 9216u + ih * 128u + lane * 4u;
+                    uint src = (planar_m ? (pc.active_m * 9216u + m * 640u) : (m * pc.qkv_idx_stride + 9216u))
+                             + ih * 128u + lane * 4u;
                     vec4 qv = vec4(
                         qkv_in.data[src + 0u],
                         qkv_in.data[src + 1u],
@@ -440,7 +445,8 @@ void main() {
             if (rollback_only) {
                 rk = Vec4RO(pc.idx_tail_replay_addr).data[m * 32u + lane];
             } else {
-                uint src = m * pc.qkv_idx_stride + 9728u + lane * 4u;
+                uint src = (planar_m ? (pc.active_m * 9216u + m * 640u + 512u) : (m * pc.qkv_idx_stride + 9728u))
+                         + lane * 4u;
                 rk = vec4(
                     qkv_in.data[src + 0u],
                     qkv_in.data[src + 1u],

@@ -185,10 +185,11 @@ void main() {
         q2[j] = (2u < SPEC_H_IDX) ? (q_buf.data[(m * SPEC_H_IDX + 2u) * 64u + q_lane_off + j] * Q_SCALE_8) : f16vec2(float16_t(0.0));
         q3[j] = (3u < SPEC_H_IDX) ? (q_buf.data[(m * SPEC_H_IDX + 3u) * 64u + q_lane_off + j] * Q_SCALE_8) : f16vec2(float16_t(0.0));
     }
-    float w0 = (0u < SPEC_H_IDX) ? w_buf.data[m * SPEC_H_IDX + 0u] : 0.0;
-    float w1 = (1u < SPEC_H_IDX) ? w_buf.data[m * SPEC_H_IDX + 1u] : 0.0;
-    float w2 = (2u < SPEC_H_IDX) ? w_buf.data[m * SPEC_H_IDX + 2u] : 0.0;
-    float w3 = (3u < SPEC_H_IDX) ? w_buf.data[m * SPEC_H_IDX + 3u] : 0.0;
+    const float DEFAULT_IDX_W = 0.0883883476; // 1.0 / sqrt(128.0)
+    float w0 = (0u < SPEC_H_IDX) ? ((pc.w_idx_addr != 0ul) ? w_buf.data[m * SPEC_H_IDX + 0u] : DEFAULT_IDX_W) : 0.0;
+    float w1 = (1u < SPEC_H_IDX) ? ((pc.w_idx_addr != 0ul) ? w_buf.data[m * SPEC_H_IDX + 1u] : DEFAULT_IDX_W) : 0.0;
+    float w2 = (2u < SPEC_H_IDX) ? ((pc.w_idx_addr != 0ul) ? w_buf.data[m * SPEC_H_IDX + 2u] : DEFAULT_IDX_W) : 0.0;
+    float w3 = (3u < SPEC_H_IDX) ? ((pc.w_idx_addr != 0ul) ? w_buf.data[m * SPEC_H_IDX + 3u] : DEFAULT_IDX_W) : 0.0;
 
     uint q_pos = pc.pos_base + m;
     uint max_valid_blk = q_pos >> 2;

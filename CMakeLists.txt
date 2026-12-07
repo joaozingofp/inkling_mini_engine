@@ -171,6 +171,31 @@ if(_qwen4_1c_shader_targets)
 endif()
 
 # ============================================================================
+# Milestone 1D: SPIR-V 40-Layer Decode, LM Head, MTP & Rollback Shaders
+# ============================================================================
+set(_qwen4_1d_shader_targets "")
+set(_qwen4_1d_shader_files
+    shaders/decode/decode_indirect_setup_q4.comp
+    shaders/decode/embed_hc_init_q4.comp
+    shaders/decode/final_hc_collapse_q4.comp
+    shaders/decode/lm_head_q8_gemv_q4.comp
+    shaders/decode/lm_head_argmax_topk_q4.comp
+    shaders/decode/mtp_fusion_norm_q4.comp
+    shaders/decode/gdn_conv_rollback_commit.comp
+)
+foreach(_comp IN LISTS _qwen4_1d_shader_files)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/${_comp}")
+        get_filename_component(_sname "${_comp}" NAME_WE)
+        qwen4_add_shader("qwen4_spv_${_sname}" "${CMAKE_SOURCE_DIR}/${_comp}")
+        list(APPEND _qwen4_1d_shader_targets "qwen4_spv_${_sname}")
+    endif()
+endforeach()
+
+if(_qwen4_1d_shader_targets)
+    add_custom_target(qwen4_shaders_1d ALL DEPENDS ${_qwen4_1d_shader_targets})
+endif()
+
+# ============================================================================
 # Milestone 1B: Core Libraries (qwen4_cpu, qwen4_io, qwen4_pipelines, qwen4_runtime)
 # ============================================================================
 set(_qwen4_cpu_sources
@@ -195,6 +220,7 @@ set(_qwen4_io_sources
     src/io/q4k_reader.cpp
     src/io/uring_pool.cpp
     src/io/engram_io.cpp
+    src/io/kvc_io.cpp
 )
 set(_qwen4_io_existing "")
 foreach(_src IN LISTS _qwen4_io_sources)
@@ -215,6 +241,7 @@ set(_qwen4_pipelines_sources
     src/gpu/pipelines/pipeline_compiler.cpp
     src/gpu/pipelines/startup_selftest.cpp
     src/gpu/pipelines/single_layer_pipelines.cpp
+    src/gpu/pipelines/decode_graph_pipelines.cpp
 )
 set(_qwen4_pipelines_existing "")
 foreach(_src IN LISTS _qwen4_pipelines_sources)
@@ -232,6 +259,9 @@ if(_qwen4_pipelines_existing)
     if(TARGET qwen4_shaders_1c)
         add_dependencies(qwen4_pipelines qwen4_shaders_1c)
     endif()
+    if(TARGET qwen4_shaders_1d)
+        add_dependencies(qwen4_pipelines qwen4_shaders_1d)
+    endif()
 endif()
 
 set(_qwen4_runtime_sources
@@ -242,6 +272,9 @@ set(_qwen4_runtime_sources
     src/runtime/rebar_mailbox.cpp
     src/runtime/ert_table.cpp
     src/runtime/layer_executor.cpp
+    src/runtime/decode_scheduler.cpp
+    src/runtime/promo_prefetch.cpp
+    src/runtime/mtp_orchestrator.cpp
 )
 set(_qwen4_runtime_existing "")
 foreach(_src IN LISTS _qwen4_runtime_sources)
@@ -342,6 +375,80 @@ if(BUILD_TESTING)
             )
             add_test(NAME "${_tname}" COMMAND "${_tname}")
             set_tests_properties("${_tname}" PROPERTIES LABELS "1C")
+        endif()
+    endforeach()
+endif()
+
+# ============================================================================
+# Milestone 1D: qwen4_decode CLI Executable (src/cli/qwen4_cli_main.cpp)
+# ============================================================================
+set(_qwen4_cli_src "")
+if(EXISTS "${CMAKE_SOURCE_DIR}/src/cli/qwen4_cli_main.cpp")
+    set(_qwen4_cli_src "${CMAKE_SOURCE_DIR}/src/cli/qwen4_cli_main.cpp")
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/src/runtime/qwen4_cli_main.cpp")
+    set(_qwen4_cli_src "${CMAKE_SOURCE_DIR}/src/runtime/qwen4_cli_main.cpp")
+endif()
+
+if(_qwen4_cli_src AND TARGET qwen4_runtime)
+    add_executable(qwen4_decode "${_qwen4_cli_src}")
+    target_link_libraries(qwen4_decode PRIVATE qwen4_runtime)
+    if(TARGET q4_packer_core)
+        target_link_libraries(qwen4_decode PRIVATE q4_packer_core)
+    endif()
+    if(TARGET qwen4_shaders_1b)
+        add_dependencies(qwen4_decode qwen4_shaders_1b)
+    endif()
+    if(TARGET qwen4_shaders_1c)
+        add_dependencies(qwen4_decode qwen4_shaders_1c)
+    endif()
+    if(TARGET qwen4_shaders_1d)
+        add_dependencies(qwen4_decode qwen4_shaders_1d)
+    endif()
+    target_compile_definitions(qwen4_decode PRIVATE
+        QWEN4_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    )
+endif()
+
+# ============================================================================
+# Milestone 1D: Full 40-Layer Real-Weight Parity, MTP, .kvc v2 & Wayland Tests (-L 1D)
+# ============================================================================
+if(BUILD_TESTING)
+    set(_qwen4_1d_parity_tests
+        test_full_40layer_parity
+        test_mtp4_and_kvc_v2_parity
+        test_wayland_resskip_and_trace
+    )
+    foreach(_tname IN LISTS _qwen4_1d_parity_tests)
+        set(_tsrc "${CMAKE_SOURCE_DIR}/tests/parity/${_tname}.cpp")
+        if(EXISTS "${_tsrc}" AND TARGET qwen4_runtime)
+            add_executable("${_tname}" "${_tsrc}")
+            target_include_directories("${_tname}" PRIVATE
+                "${CMAKE_SOURCE_DIR}/tests/parity"
+                "${CMAKE_SOURCE_DIR}/src"
+            )
+            target_link_libraries("${_tname}" PRIVATE qwen4_runtime)
+            if(TARGET q4_packer_core)
+                target_link_libraries("${_tname}" PRIVATE q4_packer_core)
+            endif()
+            if(TARGET qwen4_shaders_1b)
+                add_dependencies("${_tname}" qwen4_shaders_1b)
+            endif()
+            if(TARGET qwen4_shaders_1c)
+                add_dependencies("${_tname}" qwen4_shaders_1c)
+            endif()
+            if(TARGET qwen4_shaders_1d)
+                add_dependencies("${_tname}" qwen4_shaders_1d)
+            endif()
+            target_compile_definitions("${_tname}" PRIVATE
+                QWEN4_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            )
+            if(TARGET qwen4_decode)
+                target_compile_definitions("${_tname}" PRIVATE
+                    QWEN4_DECODE_BIN="$<TARGET_FILE:qwen4_decode>"
+                )
+            endif()
+            add_test(NAME "${_tname}" COMMAND "${_tname}")
+            set_tests_properties("${_tname}" PROPERTIES LABELS "1D")
         endif()
     endforeach()
 endif()

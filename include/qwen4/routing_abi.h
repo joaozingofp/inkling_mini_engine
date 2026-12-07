@@ -74,15 +74,20 @@ struct alignas(64) Q4RoutingPlan {
     Q4RoutedExpertSlot slots[kRoutingTotalSlots];
 
     // Per-token stats & tail (+0x460..+0x4BF: 96 B)
-    uint32_t vram_hit_count[4]; // +0x460
-    uint32_t cpu_miss_count[4]; // +0x470
-    uint32_t pad1[16];          // +0x480..+0x4BF
+    uint32_t vram_hit_count[4];      // +0x460
+    uint32_t cpu_miss_count[4];      // +0x470
+    uint8_t  token_slot_order[4][8]; // +0x480..+0x49F (32 B): canonical k=0..7 VRAM slot index (0xFF = none/CPU)
+    uint8_t  token_slot_count[4];    // +0x4A0..+0x4A3 (4 B):  valid entries in token_slot_order[m] (0..8)
+    uint32_t pad1[7];                // +0x4A4..+0x4BF (28 B)
 };
 
 static_assert(sizeof(Q4RoutingPlan) == 1216u);
 static_assert(alignof(Q4RoutingPlan) == 64u);
 static_assert(offsetof(Q4RoutingPlan, slots) == 0x040u);
 static_assert(offsetof(Q4RoutingPlan, vram_hit_count) == 0x460u);
+static_assert(offsetof(Q4RoutingPlan, token_slot_order) == 0x480u);
+static_assert(offsetof(Q4RoutingPlan, token_slot_count) == 0x4A0u);
+static_assert(offsetof(Q4RoutingPlan, pad1) == 0x4A4u);
 
 // 16 B VkDispatchIndirectCommand (padded to 16 B for coalesced BDA loads)
 struct alignas(16) Q4IndirectDispatchCmd {

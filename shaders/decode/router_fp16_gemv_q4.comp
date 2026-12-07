@@ -12,7 +12,8 @@
 // - WG 0 Wave 0 also computes optional shared_expert_gate ([1, hidden_dim] FP16) -> shared_gate_out_addr[m].
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-#define ROUTER_GEMV_FLAG_X_IS_FP32 (1u << 0)
+#define ROUTER_GEMV_FLAG_X_IS_FP32        (1u << 0)
+#define ROUTER_GEMV_FLAG_SHARED_GATE_FP32 (1u << 1)
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO {
     uvec4 data[];
@@ -127,16 +128,44 @@ void main() {
 
     // Optional shared_expert_gate projection on WG 0 Wave 0
     if (e == 0u && pc.w_shared_gate_addr != 0ul && pc.shared_gate_out_addr != 0ul) {
-        Uvec4RO ws = Uvec4RO(pc.w_shared_gate_addr);
-        F32WO   so = F32WO(pc.shared_gate_out_addr);
+        F32WO so = F32WO(pc.shared_gate_out_addr);
         float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        for (uint k = lane; k < stride_v4; k += 32u) {
-            uvec4 w = ws.data[k];
-            f16vec2 x0, x1, x2, x3;
-            load_x8(0u, k, x_is_f32, x0, x1, x2, x3); s0 += dot8_f16_uvec4(w, x0, x1, x2, x3);
-            if (pc.active_m > 1u) { load_x8(1u, k, x_is_f32, x0, x1, x2, x3); s1 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
-            if (pc.active_m > 2u) { load_x8(2u, k, x_is_f32, x0, x1, x2, x3); s2 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
-            if (pc.active_m > 3u) { load_x8(3u, k, x_is_f32, x0, x1, x2, x3); s3 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
+        bool sg_f32 = (pc.flags & ROUTER_GEMV_FLAG_SHARED_GATE_FP32) != 0u;
+        if (sg_f32) {
+            Vec4RO ws32 = Vec4RO(pc.w_shared_gate_addr);
+            for (uint k = lane; k < stride_v4; k += 32u) {
+                vec4 wa = ws32.data[k * 2u + 0u];
+                vec4 wb = ws32.data[k * 2u + 1u];
+                f16vec2 x0, x1, x2, x3;
+                load_x8(0u, k, x_is_f32, x0, x1, x2, x3);
+                s0 += dot(wa, vec4(float(x0.x), float(x0.y), float(x1.x), float(x1.y)))
+                    + dot(wb, vec4(float(x2.x), float(x2.y), float(x3.x), float(x3.y)));
+                if (pc.active_m > 1u) {
+                    load_x8(1u, k, x_is_f32, x0, x1, x2, x3);
+                    s1 += dot(wa, vec4(float(x0.x), float(x0.y), float(x1.x), float(x1.y)))
+                        + dot(wb, vec4(float(x2.x), float(x2.y), float(x3.x), float(x3.y)));
+                }
+                if (pc.active_m > 2u) {
+                    load_x8(2u, k, x_is_f32, x0, x1, x2, x3);
+                    s2 += dot(wa, vec4(float(x0.x), float(x0.y), float(x1.x), float(x1.y)))
+                        + dot(wb, vec4(float(x2.x), float(x2.y), float(x3.x), float(x3.y)));
+                }
+                if (pc.active_m > 3u) {
+                    load_x8(3u, k, x_is_f32, x0, x1, x2, x3);
+                    s3 += dot(wa, vec4(float(x0.x), float(x0.y), float(x1.x), float(x1.y)))
+                        + dot(wb, vec4(float(x2.x), float(x2.y), float(x3.x), float(x3.y)));
+                }
+            }
+        } else {
+            Uvec4RO ws = Uvec4RO(pc.w_shared_gate_addr);
+            for (uint k = lane; k < stride_v4; k += 32u) {
+                uvec4 w = ws.data[k];
+                f16vec2 x0, x1, x2, x3;
+                load_x8(0u, k, x_is_f32, x0, x1, x2, x3); s0 += dot8_f16_uvec4(w, x0, x1, x2, x3);
+                if (pc.active_m > 1u) { load_x8(1u, k, x_is_f32, x0, x1, x2, x3); s1 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
+                if (pc.active_m > 2u) { load_x8(2u, k, x_is_f32, x0, x1, x2, x3); s2 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
+                if (pc.active_m > 3u) { load_x8(3u, k, x_is_f32, x0, x1, x2, x3); s3 += dot8_f16_uvec4(w, x0, x1, x2, x3); }
+            }
         }
         s0 = subgroupAdd(s0);
         if (pc.active_m > 1u) s1 = subgroupAdd(s1);

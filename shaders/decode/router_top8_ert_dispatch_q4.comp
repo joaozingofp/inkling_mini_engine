@@ -68,6 +68,7 @@ shared float s_wave_val[8];
 shared uint  s_wave_idx[8];
 shared uint  s_topk_id[4 * 8];
 shared float s_topk_w[4 * 8];
+shared float s_topk_raw_p[4 * 8];
 
 void main() {
     uint tid     = gl_LocalInvocationID.x; // 0..255 (1 thread per expert)
@@ -129,8 +130,9 @@ void main() {
                         best_e = ce;
                     }
                 }
-                s_topk_id[m * 8u + k] = best_e;
-                s_topk_w[m * 8u + k]  = best_v;
+                s_topk_id[m * 8u + k]    = best_e;
+                s_topk_w[m * 8u + k]     = best_v;
+                s_topk_raw_p[m * 8u + k] = best_v;
                 s_prob[best_e] = -2.0;
             }
             barrier();
@@ -157,8 +159,12 @@ void main() {
 
         uint vhit[4]  = uint[4](0u, 0u, 0u, 0u);
         uint cmiss[4] = uint[4](0u, 0u, 0u, 0u);
+        uint tok_ord[8] = uint[8](0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                                  0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        uint tok_cnt_packed = 0u;
 
         for (uint m = 0u; m < pc.active_m; ++m) {
+            uint tcnt = 0u;
             for (uint k = 0u; k < QWEN4_TOP_K; ++k) {
                 uint  eid = s_topk_id[m * 8u + k];
                 float w   = s_topk_w[m * 8u + k];
@@ -212,9 +218,15 @@ void main() {
                         rp.plan.slots[found].active_mask |= (1u << m);
                         rp.plan.slots[found].weight[m]    = w;
                     }
+                    // Record canonical k=0..7 GPU slot order for 0-ULP M>1 summation
+                    uint widx = m * 2u + (tcnt >> 2);
+                    uint sh   = (tcnt & 3u) * 8u;
+                    tok_ord[widx] = (tok_ord[widx] & ~(0xFFu << sh)) | ((found & 0xFFu) << sh);
+                    tcnt += 1u;
                 } else {
-                    // Wayland ResSkip for low-weight DISK_ONLY tails (#32)
-                    if (tier == QWEN4_TIER_DISK_ONLY && pc.resskip_enabled != 0u && w < pc.resskip_thresh) {
+                    // Wayland ResSkip for low-weight DISK_ONLY tails (#32): compare pre-renormalized softmax prob
+                    float raw_p = s_topk_raw_p[m * 8u + k];
+                    if (tier == QWEN4_TIER_DISK_ONLY && pc.resskip_enabled != 0u && raw_p < pc.resskip_thresh) {
                         skipped += 1u;
                     } else {
                         cmiss[m] += 1u;
@@ -233,6 +245,7 @@ void main() {
                     }
                 }
             }
+            tok_cnt_packed |= ((tcnt & 0xFFu) << (m * 8u));
         }
 
         uint total_disp = num_vram;
@@ -261,11 +274,15 @@ void main() {
         rp.plan.num_cpu_misses   = num_cpu;
         rp.plan.total_dispatched = total_disp;
         rp.plan.shared_slot_idx  = shared_idx;
-        rp.plan.flags            = pc.flags;
+        rp.plan.flags            = pc.flags | QWEN4_ROUTING_PLAN_HAS_CANON;
         for (uint m = 0u; m < 4u; ++m) {
             rp.plan.vram_hit_count[m] = vhit[m];
             rp.plan.cpu_miss_count[m] = cmiss[m];
         }
+        for (uint i = 0u; i < 8u; ++i) {
+            rp.plan.token_slot_order_packed[i] = tok_ord[i];
+        }
+        rp.plan.token_slot_count_packed = tok_cnt_packed;
 
         // Indirect dispatch commands: cmds[0] = gate_up_swiglu, cmds[1] = down_proj
         ind.cmds[0] = Q4IndirectDispatchCmd(128u, total_disp, 1u, 0u);

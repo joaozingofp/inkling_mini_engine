@@ -162,6 +162,7 @@ struct Q4HostTokenInput {
 #define QWEN4_ROUTING_TOTAL_SLOTS       33u
 #define QWEN4_ROUTING_SLOT_IS_SHARED    (1u << 0)
 #define QWEN4_ROUTING_SLOT_IS_MTP       (1u << 1)
+#define QWEN4_ROUTING_PLAN_HAS_CANON    (1u << 7)
 
 struct Q4TokenRuntimeState {
     uint  seq_len;              // +0x00
@@ -201,9 +202,11 @@ struct Q4RoutingPlan {
     uint              flags;             // +0x018
     uint              pad0[9];           // +0x01C..+0x03F
     Q4RoutedExpertSlot slots[33];        // +0x040..+0x45F
-    uint              vram_hit_count[4]; // +0x460
-    uint              cpu_miss_count[4]; // +0x470
-    uint              pad1[16];          // +0x480..+0x4BF
+    uint              vram_hit_count[4];          // +0x460
+    uint              cpu_miss_count[4];          // +0x470
+    uint              token_slot_order_packed[8]; // +0x480..+0x49F (2 uints per token m: 8 bytes = canonical k=0..7 GPU slot idx)
+    uint              token_slot_count_packed;    // +0x4A0..+0x4A3 (byte m = valid count 0..8 for token m)
+    uint              pad1[7];                    // +0x4A4..+0x4BF
 };
 
 struct Q4IndirectDispatchCmd {

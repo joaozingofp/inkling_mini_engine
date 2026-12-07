@@ -13,7 +13,7 @@
 | **Milestone 1A** | ABI Headers, CMake/CTest, Python M0 Oracle & KLD Gate, C++20 `.q4k`/`.engram` Packers & Inspector | **PASSED & SIGNED OFF** (2026-12-06) | `@silicon-redteamer` **PASS** (0 P0/P1 remaining) |
 | **Milestone 1B** | Model-Agnostic Vulkan 1.4 / `io_uring` / ReBAR / 5c AVX2 Runtime | **PASSED & SIGNED OFF** (2026-12-06) | `@silicon-redteamer` **PASS** (0 P0/P1) |
 | **Milestone 1C** | Dual Single-Layer End-to-End Parity Slices (Slice A GDN+Engram, Slice B QSA) | **PASSED & SIGNED OFF** (2026-12-06) | `@silicon-redteamer` **PASS** (0 P0/P1) |
-| **Milestone 1D** | Full 40-Layer Headless 32k/264k + Wayland 32k + `.kvc` v2 + MTP Bring-Up | **READY TO START** | — |
+| **Milestone 1D** | Full 40-Layer Headless 32k/264k + Wayland 32k + `.kvc` v2 + MTP Bring-Up | **PASSED & SIGNED OFF** (2026-12-07) | `@silicon-redteamer` **PASS** (0 P0/P1) |
 
 ---
 
@@ -100,3 +100,40 @@
      - Prefill FA-2 (`Q_sub = 256, kv = 512`, causal): `max_diff = 7.96e-5 <= 1e-4`, `cos = 1.0000000`.
      - Live Cold-GDDR6 Rooflines (`VK_QUERY_TYPE_TIMESTAMP`): `qsa_qkv_idx_nvfp4` (`86.6 MiB`) = **`221.44 GB/s`** (`>= 200`), `router_fp16_gemv_q4` (`64 MiB`) = **`246.95 GB/s`** (`>= 200`), `qsa_indexer_score_hist` (`10L 264k = 83.9 MiB`) = **`223.05 GB/s`** (`39.68 µs/L`, `>= 220`), `prefill_fa2_hd256` (`Q=256, KV=16k`) = **`11.76 TFLOPS`** (`>= 10.5`).
 - **Adversarial Read-Only Audit (`@silicon-redteamer`, #18):** Verified zero file overlap, C++ ↔ GLSL push-constant parity across all 20 shaders, live ACO ISA & Wave-0 Lane-0 `clockRealtimeEXT()` compliance, non-tautological reference math, and genuine cold-GDDR6 rooflines. Formal verdict: **PASS (0 P0 / 0 P1 findings)**.
+
+---
+
+## Milestone 1D Sign-Off Record (2026-12-07 — ready for `m1d-passed`)
+
+### 1. Deliverables by Role (Strict Zero-Overlap Ownership)
+- **`@judge-verifier` (Phase 1 Tech Lead, ABI & Root CMake):**
+  - Implemented `include/qwen4/decode_graph_abi.h` (exact `.q4k` sub-index enums `Q4kLayerSubIdx`/`Q4kGlobalSubIdx`/`Q4kMtpSubIdx` matching `tools/q4_packer/q4_packer_main.cpp`, 601-dispatch schedule constants, all 7 Milestone 1D `Pc*` structs `static_assert(sizeof <= 128)`, `Q4DecodeConfig`, and `Q4DecodeTelemetry` w/ process-local `process_vm_swap_kib` & per-bucket latency/hit-rate counters).
+  - Updated `include/qwen4/routing_abi.h` (`Q4RoutingPlan` `1,216 B` canonical `k=0..7` `token_slot_order[4][8]` + `token_slot_count[4]` for 0-ULP `M>1 == M=1` MoE summation) and `include/qwen4/push_constants_1c.h` (`ROUTER_GEMV_FLAG_SHARED_GATE_FP32`).
+  - Updated root `CMakeLists.txt` wiring `qwen4_shaders_1d`, `kvc_io`, `decode_graph_pipelines`, `decode_scheduler`, `promo_prefetch`, `mtp_orchestrator`, `qwen4_decode` CLI, and CTest `-L 1D` targets.
+- **`@kernel-architect` (7 Milestone 1D Shaders & Pre-Recorded CB Pipelines — `shaders/`, `src/gpu/pipelines/`):**
+  - Implemented `decode_indirect_setup_q4.comp`, `embed_hc_init_q4.comp`, `final_hc_collapse_q4.comp` (`grid=(1,1,1)`, Wave-0 Lane-0 `clockRealtimeEXT()` L39 ReBAR poll + direct learned HC readout into `lm_head`, NO extra final RMSNorm), `lm_head_q8_gemv_q4.comp` (`Q8_0_BLK32` planar, `V=248,320`), `lm_head_argmax_topk_q4.comp` (deterministic lowest-`vocab_id` tie-break), `mtp_fusion_norm_q4.comp` (per-stream group-2048 `+1.0` RMSNorm + `fc_embed`/`fc_hidden` chaining), and `gdn_conv_rollback_commit.comp` (`grid=(42,1,1)` 0-ULP rollback).
+  - Hardened canonical `k=0..7` GPU MoE summation (`qwen4_types.glslh`, `router_top8_ert_dispatch_q4.comp`, `hc_pre_mix_rebar_merge.comp`, `final_hc_collapse_q4.comp`) and planar `M=1..4` QSA projections (`qsa_rope_kv_nvfp4_append.comp`, eliminating `4*M` dispatch explosion -> `743` dispatches across all `M=1..4`).
+  - Implemented `src/gpu/pipelines/decode_graph_pipelines.{h,cpp}` (`CB_HEADLESS_M1`, `CB_HEADLESS_M_VERIFY`, `CB_WAYLAND_B0..B3`, `CB_MTP_DRAFT`, `CB_GDN_ROLLBACK`) with live `VK_KHR_pipeline_executable_properties` ACO ISA auditing across all 29 pipelines.
+- **`@systems-io-eng` (40-Layer Runtime, `.kvc` v2, MTP & CLI — `src/runtime/`, `src/io/`, `src/cli/`):**
+  - Implemented `src/io/kvc_io.{h,cpp}` (`.kvc` v2 A/B 4 KiB CRC32C 7-section `O_DIRECT` + `READ_FIXED` save/restore), `src/runtime/promo_prefetch.{h,cpp}` (Wayland `HQ-2`-strict native `slab_4p5` promos, `B0` Engram pause, EWMA `>= 85%` prefetch, opt-in `ResSkip`), `src/runtime/decode_scheduler.{h,cpp}` (real `.q4k` 64 MiB streaming weight load, lossless `q_proj` `[Q_h, gate_h]` row de-interleave, canonical `k=0..7` 5c AVX2 CPU MoE summation, honest parallel 5-worker `LOC_DISK_ONLY` evaluation, ping-pong static CBs, live sysfs DPM query & per-bucket telemetry), `src/runtime/mtp_orchestrator.{h,cpp}` (default depth-2 `M=3`, A/B `M=4`, greedy + `Philox-4x32-10`, 0-ULP rollback), and `src/cli/qwen4_cli_main.cpp` (`qwen4_decode`).
+- **`@algo-hacker` (Milestone 1D Real-Weight Parity, MTP, `.kvc` v2 & Wayland Tests — `tests/parity/`):**
+  - Implemented `test_full_40layer_parity.cpp`, `test_mtp4_and_kvc_v2_parity.cpp`, and `test_wayland_resskip_and_trace.cpp` against real packed `Qwen4-35B-A3B` weights (`/home/marcos/Downloads/qwen4_store/{qwen4_35b_a3b_dual.q4k, qwen4_35b_a3b_q8_0.engram}`).
+
+### 2. Live Silicon Exit Gate & Audit Verification (`marcryzen-llinus`)
+- **Compile Gate:** Clean GCC C++20 build (`cmake --build build -j6`) with **`0` warnings under `-Werror`**, banned FP flags hard-guarded, all 30 shaders (1B+1C+1D) passing `glslangValidator` + `spirv-val`.
+- **Live ACO ISA Audit (29/29 Pipelines):** `100%` forced `Wave32`, `Spills = (0, 0)`, `Scratch = 0 B`, `HW_REG_SHADER_CYCLES = 0`.
+- **Full Live Host CTest `-L 1D` Suite (`ctest --test-dir build --output-on-failure -V -L 1D`):** **`3/3 Passed (100%, 7,338/7,338 checks, 0 failures, 118.57s)`**
+  1. `test_full_40layer_parity` (**320/320 PASS**, `71.97s`):
+     - Cold GDDR6 `lm_head_q8_gemv_q4` (`515.31 MiB` Q8_0): **`256.72 GB/s`** (`>= 200.0 GB/s`).
+     - Real-weight 40-layer coherence (`"The capital of France is"` -> **`" Paris. The capital of Germany is Berlin. The capital of Italy is Rome."`**), `N=10` `0`-ULP repeatability (`10/10`, `memcmp == 0`), `M=3 vs M=1` **`KLD = 0.000000, cos = 1.000000`** across all 4 slices.
+     - Real 4-Slice HQ-3 KLD (Hybrid `4.5/3.5-bpw` vs Uniform `4.5-bpw`, `100%` Top-1 match): `prose = 0.046838 (<= 0.055)`, `code = 0.004760 (<= 0.055)`, `math_symbolic = 0.008874 (<= 0.072)`, `long_context_retrieval = 0.019321 (<= 0.072)` — **4/4 PASS**.
+     - **Headless `32k` Telemetry (`dispatches = 743`, `disk_miss = 0`, `bnd_cpu = 0`, `wd = (0,0)`, `dyn_alloc = 0`, `vm_swap = 0 KiB`, `majflt = 0`):**
+       - `M=1`: **`29.47 tok/s`** | Per-bucket: `gpu = 16.63 ms`, `cpu_moe = 19.53 ms`, `gpu_wait = 16.00 ms`, `engram = 0.44 ms`
+       - MTP `M=2`: **`22.19 tok/s`** (`mean_acc = 1.83`, `83.3%`) | `M=3`: **`21.98 tok/s`** (`2.40`, `70.0%`) | `M=4`: **`18.12 tok/s`** (`2.40`, `46.7%`)
+     - **Headless `264k` `M=1` Telemetry (`disk_miss = 0`, `bnd_cpu = 0`, `wd = (0,0)`, `dyn_alloc = 0`, `steady_vm_swap_delta = 0 KiB`):**
+       - **`26.01 tok/s`** | Per-bucket: `gpu = 15.96 ms`, `cpu_moe = 22.41 ms`, `gpu_wait = 14.70 ms`, `engram = 0.95 ms`
+  2. `test_mtp4_and_kvc_v2_parity` (**165/165 PASS**, `28.26s`):
+     - `Philox-4x32-10` `15/15` 0-bit exact; `prose` & `code` `M=3`/`M=4` **`10/10` (100%) greedy parity** with real positive MTP acceptance (`33.3%–62.5%`, `mean_acc = 2.00–2.25`); forced `M=4 -> a=1,2,3` at `pos_base=5 (%4=1)` **4-state `0`-ULP (`memcmp == 0`)**; stochastic `M=3` repeatable; `.kvc` v2 (`282.06 MiB`) **4-state + logits `0`-ULP (`max_diff = 0.0e+00`)** + A/B CRC32C recovery PASS.
+  3. `test_wayland_resskip_and_trace` (**6,853/6,853 PASS**, `18.30s`):
+     - HQ-2 negative guard & `B0` Engram pause PASS; honest parallel 5-worker `LOC_DISK_ONLY` evaluation (`0` silent skips, `first_tok = 11751` `" Paris"`, `resskip_skipped = 395`, `disk_miss = 840`); **`steady_med_block = 9.09 ms`, `steady_peak_block = 10.11 ms` (`<= 12.0 ms` PASS)**, **`16.82 tok/s`**, `hq2_viol = 0`, `vm_swap = 0 KiB`, `.q4rtr` v1 trace valid (`65,408 B`, `CRC32C = 0xcf114ade`).
+- **Adversarial Read-Only Audit (`@silicon-redteamer`, #58):** Verified clean build, zero file overlap, 29/29 live ACO ISA, C++ ↔ GLSL ABI parity, real 4-slice HQ-3 KLD, 0-ULP `M>1==M=1` / rollback / `.kvc` v2, honest Wayland `LOC_DISK_ONLY` + `<= 12.0 ms/block` cadence, and intact `/home/marcos/Downloads/qwen4_store/`. Formal verdict: **PASS (0 P0 / 0 P1 findings)**.
