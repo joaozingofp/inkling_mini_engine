@@ -270,18 +270,9 @@ void SafeTensorsReader::close() noexcept {
 }
 
 int SafeTensorsReader::get_or_open_fd(const std::string& file_path, std::string* err) const {
+    std::lock_guard<std::mutex> lk(fd_mu_);
     auto it = fd_cache_.find(file_path);
     if (it != fd_cache_.end()) return it->second;
-
-    // Cap open fds to 8 to keep kernel resources minimal.
-    if (fd_cache_.size() >= 8) {
-        auto victim = fd_cache_.begin();
-        if (victim->second >= 0) {
-            (void)::posix_fadvise(victim->second, 0, 0, POSIX_FADV_DONTNEED);
-            ::close(victim->second);
-        }
-        fd_cache_.erase(victim);
-    }
 
     int fd = ::open(file_path.c_str(), O_RDONLY);
     if (fd < 0) {

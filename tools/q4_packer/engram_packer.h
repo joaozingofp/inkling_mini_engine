@@ -16,6 +16,7 @@ struct EngramPackOptions {
     bool           overwrite      = true;
     uint64_t       seed           = 0x20261206ULL;
     uint64_t       synthetic_rows = 4096ULL;  // used only in synthetic mode
+    uint32_t       threads        = 1u;
     std::array<uint8_t, 32> model_sha256{};
 };
 

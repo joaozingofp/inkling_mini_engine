@@ -216,6 +216,44 @@ bool inspect_q4k(const DirectFileReader& reader,
         return false;
     }
 
+    // Hardened real 40-layer completeness checks (reject silently dropped dense/MTP/embed weights).
+    const bool is_real_40l = (hdr.num_layers == 40u) && ((hdr.flags & Q4K_FLAG_SYNTHETIC) == 0u);
+    if (is_real_40l) {
+        constexpr uint64_t kRealMinPinnedStaticBytes = 1400ULL * 1024ULL * 1024ULL;
+        constexpr uint64_t kRealMinMtpHeadBytes      = 450ULL * 1024ULL * 1024ULL;
+        constexpr uint64_t kRealExactEmbedBytes      = 1017118720ULL;
+        constexpr uint32_t kRealMinDenseTensors      = 1300u;
+        constexpr uint32_t kRealMinMtpTensors        = 40u;
+        if (hdr.embed_table_bytes != kRealExactEmbedBytes) {
+            std::fprintf(stderr, "FAIL: real 40L embed_table_bytes=%llu != expected %llu\n",
+                         static_cast<unsigned long long>(hdr.embed_table_bytes),
+                         static_cast<unsigned long long>(kRealExactEmbedBytes));
+            return false;
+        }
+        if (hdr.pinned_static_bytes < kRealMinPinnedStaticBytes) {
+            std::fprintf(stderr, "FAIL: real 40L pinned_static_bytes=%llu < min %llu (1400 MiB)\n",
+                         static_cast<unsigned long long>(hdr.pinned_static_bytes),
+                         static_cast<unsigned long long>(kRealMinPinnedStaticBytes));
+            return false;
+        }
+        if (hdr.mtp_head_bytes < kRealMinMtpHeadBytes) {
+            std::fprintf(stderr, "FAIL: real 40L mtp_head_bytes=%llu < min %llu (450 MiB)\n",
+                         static_cast<unsigned long long>(hdr.mtp_head_bytes),
+                         static_cast<unsigned long long>(kRealMinMtpHeadBytes));
+            return false;
+        }
+        if (hdr.dense_tensor_count < kRealMinDenseTensors) {
+            std::fprintf(stderr, "FAIL: real 40L dense_tensor_count=%u < min %u\n",
+                         hdr.dense_tensor_count, kRealMinDenseTensors);
+            return false;
+        }
+        if (hdr.mtp_tensor_count < kRealMinMtpTensors) {
+            std::fprintf(stderr, "FAIL: real 40L mtp_tensor_count=%u < min %u\n",
+                         hdr.mtp_tensor_count, kRealMinMtpTensors);
+            return false;
+        }
+    }
+
     const uint64_t aligned_fields[] = {
         hdr.slot_index_offset, hdr.slot_index_bytes,
         hdr.dense_manifest_offset, hdr.dense_manifest_bytes,
@@ -298,14 +336,27 @@ bool inspect_q4k(const DirectFileReader& reader,
             std::fprintf(stderr, "FAIL: dense manifest count exceeds section size\n");
             return false;
         }
-        std::vector<uint8_t> tmp_dense;
+        constexpr size_t kDenseChunkBytes = 4ULL * 1024ULL * 1024ULL;
+        std::vector<uint8_t> tmp_dense(kDenseChunkBytes);
+        uint32_t seen_pinned = 0;
+        uint32_t seen_mtp = 0;
+        uint32_t seen_embed = 0;
         for (uint32_t i = 0; i < max_descs; ++i) {
             const Q4kDenseTensorDesc& d = descs[i];
             if (d.byte_size == 0) {
-                // Zero-padded tail after active descriptors
+                // Zero-padded tail after active descriptors — verify all remaining manifest bytes are zero.
                 if (i < min_descs) {
                     std::fprintf(stderr, "FAIL: empty dense descriptor at index %u\n", i);
                     return false;
+                }
+                const uint8_t* tail_ptr = dm_buf.data() + static_cast<size_t>(i) * sizeof(Q4kDenseTensorDesc);
+                const size_t tail_len = static_cast<size_t>(hdr.dense_manifest_bytes) -
+                                        static_cast<size_t>(i) * sizeof(Q4kDenseTensorDesc);
+                for (size_t b = 0; b < tail_len; ++b) {
+                    if (tail_ptr[b] != 0u) {
+                        std::fprintf(stderr, "FAIL: non-zero byte in dense_manifest zero-padded tail\n");
+                        return false;
+                    }
                 }
                 break;
             }
@@ -318,12 +369,15 @@ bool inspect_q4k(const DirectFileReader& reader,
             if (d.residency == static_cast<uint8_t>(Q4kDenseResidency::PINNED_STATIC)) {
                 base_off = hdr.pinned_static_offset;
                 sec_size = hdr.pinned_static_bytes;
+                ++seen_pinned;
             } else if (d.residency == static_cast<uint8_t>(Q4kDenseResidency::MTP_HEAD)) {
                 base_off = hdr.mtp_head_offset;
                 sec_size = hdr.mtp_head_bytes;
+                ++seen_mtp;
             } else if (d.residency == static_cast<uint8_t>(Q4kDenseResidency::HOST_RAM_EMBED)) {
                 base_off = hdr.embed_table_offset;
                 sec_size = hdr.embed_table_bytes;
+                ++seen_embed;
             } else {
                 std::fprintf(stderr, "FAIL: invalid dense residency %u\n", d.residency);
                 return false;
@@ -332,15 +386,29 @@ bool inspect_q4k(const DirectFileReader& reader,
                 std::fprintf(stderr, "FAIL: dense tensor %u out of section bounds\n", i);
                 return false;
             }
-            tmp_dense.resize(static_cast<size_t>(d.byte_size));
-            if (!reader.pread_exact(base_off + d.section_rel_offset, tmp_dense.data(), tmp_dense.size(), &err)) {
-                std::fprintf(stderr, "FAIL: O_DIRECT read of dense tensor %u failed: %s\n", i, err.c_str());
-                return false;
+            // Stream CRC32C verification in 4 MiB chunks to keep inspector RSS tiny.
+            uint32_t crc_state = crc32c_init();
+            uint64_t rem = d.byte_size;
+            uint64_t cur = base_off + d.section_rel_offset;
+            while (rem > 0) {
+                size_t take = static_cast<size_t>(std::min<uint64_t>(kDenseChunkBytes, rem));
+                if (!reader.pread_exact(cur, tmp_dense.data(), take, &err)) {
+                    std::fprintf(stderr, "FAIL: O_DIRECT read of dense tensor %u failed: %s\n", i, err.c_str());
+                    return false;
+                }
+                crc_state = crc32c_update(crc_state, tmp_dense.data(), take);
+                cur += take;
+                rem -= take;
             }
-            if (crc32c_bytes(tmp_dense.data(), tmp_dense.size()) != d.crc32c) {
+            if (crc32c_final(crc_state) != d.crc32c) {
                 std::fprintf(stderr, "FAIL: dense tensor %u CRC32C mismatch\n", i);
                 return false;
             }
+        }
+        if (is_real_40l && (seen_pinned < 1300u || seen_mtp < 40u || seen_embed < 1u)) {
+            std::fprintf(stderr, "FAIL: real 40L descriptor residency counts short (pinned=%u mtp=%u embed=%u)\n",
+                         seen_pinned, seen_mtp, seen_embed);
+            return false;
         }
     }
 
@@ -452,21 +520,54 @@ bool inspect_q4k(const DirectFileReader& reader,
     }
 
     if (!opts.quiet) {
+        constexpr double kMiB = 1024.0 * 1024.0;
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
         std::printf("[q4_inspect] Q4K PASS: %s\n"
                     "  version=%u.%u layers=%u experts/L=%u boundary_sealed=%u slab_3p5=%u\n"
                     "  layer_types_mask=0x%llx ple_layer_mask=0x%llx qsa_rotary_dim=%u hc_lowrank=%u eos=%u\n"
-                    "  pinned_static=%llu B (<= %llu B) O_DIRECT_verified=(4.5:%u, 3.5:%u)\n"
-                    "  model_sha256=%s\n",
+                    "  dense_tensors=%u mtp_tensors=%u O_DIRECT_verified=(4.5:%u, 3.5:%u)\n"
+                    "  sections:\n"
+                    "    [0] header         : %12llu B (offset 0x%010llx)\n"
+                    "    [1] slot_index     : %12llu B (offset 0x%010llx)\n"
+                    "    [2] dense_manifest : %12llu B (offset 0x%010llx)\n"
+                    "    [3] pinned_static  : %12llu B (%7.2f MiB <= %.0f MiB)\n"
+                    "    [4] mtp_head       : %12llu B (%7.2f MiB <= %.0f MiB)\n"
+                    "    [5] embed_table    : %12llu B (%7.2f MiB <= %.0f MiB)\n"
+                    "    [6] slab_4p5       : %12llu B (%7.3f GiB)\n"
+                    "    [7] slab_3p5       : %12llu B (%7.3f GiB)\n"
+                    "    TOTAL file_size    : %12llu B (%7.3f GiB)\n"
+                    "  model_sha256=%s\n"
+                    "  engram_sha256=%s\n",
                     opts.target_path.c_str(),
                     hdr.version_major, hdr.version_minor,
                     hdr.num_layers, hdr.experts_per_layer, boundary_count, hdr.slab_3p5_expert_count,
                     static_cast<unsigned long long>(hdr.layer_types_mask),
                     static_cast<unsigned long long>(hdr.ple_layer_mask),
                     hdr.qsa_rotary_dim, hdr.hc_lowrank, hdr.eos_token_id,
-                    static_cast<unsigned long long>(hdr.pinned_static_bytes),
-                    static_cast<unsigned long long>(kPinnedStaticMaxBytes),
+                    hdr.dense_tensor_count, hdr.mtp_tensor_count,
                     verified_4p5, verified_3p5,
-                    sha256_to_hex(hdr.model_sha256).c_str());
+                    static_cast<unsigned long long>(hdr.header_size), 0ULL,
+                    static_cast<unsigned long long>(hdr.slot_index_bytes),
+                    static_cast<unsigned long long>(hdr.slot_index_offset),
+                    static_cast<unsigned long long>(hdr.dense_manifest_bytes),
+                    static_cast<unsigned long long>(hdr.dense_manifest_offset),
+                    static_cast<unsigned long long>(hdr.pinned_static_bytes),
+                    static_cast<double>(hdr.pinned_static_bytes) / kMiB,
+                    static_cast<double>(kPinnedStaticMaxBytes) / kMiB,
+                    static_cast<unsigned long long>(hdr.mtp_head_bytes),
+                    static_cast<double>(hdr.mtp_head_bytes) / kMiB,
+                    static_cast<double>(kMtpHeadMaxWeightBytes) / kMiB,
+                    static_cast<unsigned long long>(hdr.embed_table_bytes),
+                    static_cast<double>(hdr.embed_table_bytes) / kMiB,
+                    static_cast<double>(kEmbedTableMaxBytes) / kMiB,
+                    static_cast<unsigned long long>(hdr.slab_4p5_bytes),
+                    static_cast<double>(hdr.slab_4p5_bytes) / kGiB,
+                    static_cast<unsigned long long>(hdr.slab_3p5_bytes),
+                    static_cast<double>(hdr.slab_3p5_bytes) / kGiB,
+                    static_cast<unsigned long long>(reader.file_size()),
+                    static_cast<double>(reader.file_size()) / kGiB,
+                    sha256_to_hex(hdr.model_sha256).c_str(),
+                    sha256_to_hex(hdr.engram_sha256).c_str());
     }
     return true;
 }

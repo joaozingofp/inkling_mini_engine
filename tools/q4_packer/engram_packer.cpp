@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace qwen4::packer {
@@ -227,9 +228,11 @@ bool pack_engram_from_safetensors(const SafeTensorsReader& reader,
     uint64_t pages_written = 0;
     uint64_t global_row = 0;
 
-    constexpr uint64_t kChunkRows = 4096ULL;
+    constexpr uint64_t kChunkRows = 16384ULL;
     std::vector<uint8_t> raw_chunk;
     std::vector<float>   f32_chunk;
+    std::vector<uint8_t> enc_chunk;
+    const uint32_t num_threads = std::max(1u, std::min(opts.threads, 16u));
 
     for (size_t si = 0; si < shards.size(); ++si) {
         const SafeTensorMeta& meta = *shards[si];
@@ -246,6 +249,7 @@ bool pack_engram_from_safetensors(const SafeTensorsReader& reader,
             uint64_t take = std::min(kChunkRows, shard_rows - row_off);
             raw_chunk.resize(static_cast<size_t>(take) * raw_row_bytes);
             f32_chunk.resize(static_cast<size_t>(take) * kEngramRowWidth);
+            enc_chunk.resize(static_cast<size_t>(take) * row_stride);
 
             if (!reader.read_raw_slice(meta,
                                        row_off * raw_row_bytes,
@@ -255,26 +259,49 @@ bool pack_engram_from_safetensors(const SafeTensorsReader& reader,
                 return false;
             }
 
-            for (uint64_t r = 0; r < take; ++r) {
-                float wscale = 1.0f;
-                if (weight_scales.size() == 1) {
-                    wscale = weight_scales[0];
-                } else if (weight_scales.size() == shards.size()) {
-                    wscale = weight_scales[si];
-                } else if (global_row < weight_scales.size()) {
-                    wscale = weight_scales[static_cast<size_t>(global_row)];
+            const uint64_t base_global_row = global_row;
+            auto encode_range = [&](uint64_t r_begin, uint64_t r_end) {
+                for (uint64_t r = r_begin; r < r_end; ++r) {
+                    const uint64_t gr = base_global_row + r;
+                    float wscale = 1.0f;
+                    if (weight_scales.size() == 1) {
+                        wscale = weight_scales[0];
+                    } else if (weight_scales.size() == shards.size()) {
+                        wscale = weight_scales[si];
+                    } else if (gr < weight_scales.size()) {
+                        wscale = weight_scales[static_cast<size_t>(gr)];
+                    }
+
+                    decode_raw_rows_to_f32(meta.dtype,
+                                           raw_chunk.data() + static_cast<size_t>(r) * raw_row_bytes,
+                                           kEngramRowWidth,
+                                           wscale,
+                                           f32_chunk.data() + static_cast<size_t>(r) * kEngramRowWidth);
+
+                    encode_engram_row(opts.row_dtype,
+                                      f32_chunk.data() + static_cast<size_t>(r) * kEngramRowWidth,
+                                      enc_chunk.data() + static_cast<size_t>(r) * row_stride);
                 }
+            };
 
-                decode_raw_rows_to_f32(meta.dtype,
-                                       raw_chunk.data() + static_cast<size_t>(r) * raw_row_bytes,
-                                       kEngramRowWidth,
-                                       wscale,
-                                       f32_chunk.data() + static_cast<size_t>(r) * kEngramRowWidth);
+            if (num_threads <= 1u || take < 256ULL) {
+                encode_range(0, take);
+            } else {
+                const uint32_t workers = static_cast<uint32_t>(std::min<uint64_t>(num_threads, take));
+                std::vector<std::thread> pool;
+                pool.reserve(workers);
+                for (uint32_t t = 0; t < workers; ++t) {
+                    const uint64_t r0 = (take * t) / workers;
+                    const uint64_t r1 = (take * (t + 1u)) / workers;
+                    pool.emplace_back(encode_range, r0, r1);
+                }
+                for (auto& th : pool) th.join();
+            }
 
-                encode_engram_row(opts.row_dtype,
-                                  f32_chunk.data() + static_cast<size_t>(r) * kEngramRowWidth,
-                                  page_buf.data() + static_cast<size_t>(rows_in_page) * row_stride);
-
+            for (uint64_t r = 0; r < take; ++r) {
+                std::memcpy(page_buf.data() + static_cast<size_t>(rows_in_page) * row_stride,
+                            enc_chunk.data() + static_cast<size_t>(r) * row_stride,
+                            row_stride);
                 ++rows_in_page;
                 ++global_row;
                 if (rows_in_page == rows_per_page) {

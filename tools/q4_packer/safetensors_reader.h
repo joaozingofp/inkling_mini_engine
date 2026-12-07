@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -81,6 +82,7 @@ private:
     int  get_or_open_fd(const std::string& file_path, std::string* err) const;
 
     std::unordered_map<std::string, SafeTensorMeta> tensors_;
+    mutable std::mutex                              fd_mu_;
     mutable std::unordered_map<std::string, int>    fd_cache_;
 };
 
