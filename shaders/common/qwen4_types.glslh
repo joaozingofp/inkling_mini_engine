@@ -83,6 +83,7 @@ uint ert_get_ram_slot(Q4ErtEntry e)        { return (e.word0 >> QWEN4_ERT_RAM_SL
 #define QWEN4_REBAR_OFF_HOST_IN             0x58F00ul
 #define QWEN4_REBAR_OFF_HOST_EMBED_IN       0x58F40ul
 #define QWEN4_REBAR_OFF_LM_OUT              0x5CF40ul
+#define QWEN4_REBAR_OFF_ROUTE_TRACE         0x5D840ul
 
 // Exact byte offsets inside Q4RebarControl (256 B = 4 x 64 B cachelines)
 #define QWEN4_CTRL_OFF_GPU_REQ_SEQ          0x00ul

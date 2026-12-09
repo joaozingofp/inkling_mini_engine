@@ -45,6 +45,12 @@ layout(buffer_reference, std430, buffer_reference_align = 64) buffer LayerLogRW 
     uint cpu_misses;
     uint resskip_skipped;
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer RouteTraceWO {
+    uint  expert_id_packed[2];
+    uint  weight_fp16_packed[4];
+    float router_entropy;
+    uint  valid_flags;
+};
 
 layout(push_constant) uniform PC {
     uint64_t logits_addr;         // +0x00: [M, 256] FP32
@@ -69,6 +75,7 @@ shared uint  s_wave_idx[8];
 shared uint  s_topk_id[4 * 8];
 shared float s_topk_w[4 * 8];
 shared float s_topk_raw_p[4 * 8];
+shared float s_entropy[4];
 
 void main() {
     uint tid     = gl_LocalInvocationID.x; // 0..255 (1 thread per expert)
@@ -106,6 +113,21 @@ void main() {
         float inv_sum = (s_wave_val[0] > 0.0) ? (1.0 / s_wave_val[0]) : 0.0;
         s_prob[tid] = ex * inv_sum;
         barrier();
+
+        // 2b. Full-256 softmax entropy H = -sum(p * ln(p))
+        {
+            float p = s_prob[tid];
+            float h = (p > 1e-12) ? (-p * log(p)) : 0.0;
+            float wh = subgroupAdd(h);
+            if (lane == 0u) s_wave_val[wave_id] = wh;
+            barrier();
+            if (wave_id == 0u) {
+                float v = (lane < 8u) ? s_wave_val[lane] : 0.0;
+                float gh = subgroupAdd(v);
+                if (lane == 0u) s_entropy[m] = gh;
+            }
+            barrier();
+        }
 
         // 3. Exact deterministic Top-8 selection (lowest expert_id wins ties)
         for (uint k = 0u; k < QWEN4_TOP_K; ++k) {
@@ -296,6 +318,30 @@ void main() {
                 ll.vram_hits       = vhit[0] + vhit[1] + vhit[2] + vhit[3];
                 ll.cpu_misses      = num_cpu;
                 ll.resskip_skipped = skipped;
+            }
+            if (pc.layer_id < 40u) {
+                for (uint m = 0u; m < pc.active_m; ++m) {
+                    uint base = m * 8u;
+                    RouteTraceWO rt = RouteTraceWO(
+                        pc.rebar_bda + QWEN4_REBAR_OFF_ROUTE_TRACE +
+                        uint64_t(pc.layer_id * 4u + m) * 32ul);
+                    rt.expert_id_packed[0] =
+                        (s_topk_id[base + 0u] & 0xFFu) |
+                        ((s_topk_id[base + 1u] & 0xFFu) << 8) |
+                        ((s_topk_id[base + 2u] & 0xFFu) << 16) |
+                        ((s_topk_id[base + 3u] & 0xFFu) << 24);
+                    rt.expert_id_packed[1] =
+                        (s_topk_id[base + 4u] & 0xFFu) |
+                        ((s_topk_id[base + 5u] & 0xFFu) << 8) |
+                        ((s_topk_id[base + 6u] & 0xFFu) << 16) |
+                        ((s_topk_id[base + 7u] & 0xFFu) << 24);
+                    rt.weight_fp16_packed[0] = packHalf2x16(vec2(s_topk_w[base + 0u], s_topk_w[base + 1u]));
+                    rt.weight_fp16_packed[1] = packHalf2x16(vec2(s_topk_w[base + 2u], s_topk_w[base + 3u]));
+                    rt.weight_fp16_packed[2] = packHalf2x16(vec2(s_topk_w[base + 4u], s_topk_w[base + 5u]));
+                    rt.weight_fp16_packed[3] = packHalf2x16(vec2(s_topk_w[base + 6u], s_topk_w[base + 7u]));
+                    rt.router_entropy = s_entropy[m];
+                    rt.valid_flags    = 1u;
+                }
             }
             if (num_cpu > 0u) {
                 rebar_ring_gpu_moe_doorbell(pc.rebar_bda, pc.next_req_seq, pc.layer_id,

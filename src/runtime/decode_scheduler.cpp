@@ -1,0 +1,2233 @@
+#include "runtime/decode_scheduler.h"
+
+#include <immintrin.h>
+#include <sys/resource.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <numeric>
+
+#include "qwen4/routing_abi.h"
+#include "cpu/avx2_cold3p5_q4.h"
+#include "cpu/avx2_nvfp4_q4.h"
+#include "io/q4k_reader.h"
+
+namespace qwen4::runtime {
+
+namespace {
+
+constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+constexpr uint64_t kAlign256 = 256ULL;
+
+uint64_t align_up_u64(uint64_t v, uint64_t a) noexcept {
+    return (v + a - 1ULL) & ~(a - 1ULL);
+}
+
+uint64_t floor_2mib(uint64_t v) noexcept {
+    constexpr uint64_t k2MiB = 2ULL * kMiB;
+    return (v / k2MiB) * k2MiB;
+}
+
+uint64_t query_major_faults() noexcept {
+    struct rusage ru{};
+    if (::getrusage(RUSAGE_SELF, &ru) == 0) {
+        return static_cast<uint64_t>(ru.ru_majflt);
+    }
+    return 0ULL;
+}
+
+} // namespace
+
+DecodeScheduler::~DecodeScheduler() {
+    shutdown();
+}
+
+void DecodeScheduler::destroy_vram_buf(VramBuf& b) noexcept {
+    if (vk_.is_initialized()) {
+        VkDevice dev = vk_.device();
+        if (b.buf != VK_NULL_HANDLE) {
+            vkDestroyBuffer(dev, b.buf, nullptr);
+        }
+        if (b.mem != VK_NULL_HANDLE) {
+            vkFreeMemory(dev, b.mem, nullptr);
+        }
+    }
+    b = {};
+}
+
+void DecodeScheduler::shutdown() noexcept {
+    if (vk_.is_initialized()) {
+        VkDevice dev = vk_.device();
+        vkDeviceWaitIdle(dev);
+
+        if (ts_pool_ != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(dev, ts_pool_, nullptr);
+            ts_pool_ = VK_NULL_HANDLE;
+        }
+        if (fence_ != VK_NULL_HANDLE) {
+            vkDestroyFence(dev, fence_, nullptr);
+            fence_ = VK_NULL_HANDLE;
+        }
+        if (cmd_ != VK_NULL_HANDLE) {
+            vkFreeCommandBuffers(dev, vk_.command_pool(), 1u, &cmd_);
+            cmd_ = VK_NULL_HANDLE;
+        }
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            if (cb_headless_m1_[i] != VK_NULL_HANDLE) {
+                vkFreeCommandBuffers(dev, vk_.command_pool(), 1u, &cb_headless_m1_[i]);
+                cb_headless_m1_[i] = VK_NULL_HANDLE;
+            }
+        }
+
+        destroy_vram_buf(scratch_buf_);
+        if (gdn_s_buf_[1].buf != gdn_s_buf_[0].buf) {
+            destroy_vram_buf(gdn_s_buf_[1]);
+        } else {
+            gdn_s_buf_[1] = {};
+        }
+        destroy_vram_buf(gdn_s_buf_[0]);
+        destroy_vram_buf(mtp_qsa_idx_buf_);
+        destroy_vram_buf(mtp_qsa_kv_buf_);
+        destroy_vram_buf(mtp_head_buf_);
+        destroy_vram_buf(packed_fused_buf_);
+        destroy_vram_buf(shared_experts_buf_);
+        destroy_vram_buf(pinned_static_buf_);
+    }
+
+    if (embed_table_ != nullptr) {
+        std::free(embed_table_);
+        embed_table_       = nullptr;
+        embed_table_bytes_ = 0u;
+    }
+    for (uint32_t i = 0u; i < kDiskBounceWorkers; ++i) {
+        if (disk_bounce_4p5_[i] != nullptr) {
+            std::free(disk_bounce_4p5_[i]);
+            disk_bounce_4p5_[i] = nullptr;
+        }
+        if (disk_bounce_3p5_[i] != nullptr) {
+            std::free(disk_bounce_3p5_[i]);
+            disk_bounce_3p5_[i] = nullptr;
+        }
+    }
+
+    arena_.shutdown();
+    rebar_.shutdown();
+    staging_.shutdown();
+    pipelines_1d_.destroy();
+    pipelines_1c_.destroy();
+    vk_.shutdown();
+    workers_.shutdown();
+    uring_pool_.shutdown();
+    engram_.close();
+    q4k_.close();
+
+    weights_            = {};
+    rt_bdas_            = {};
+    telemetry_          = {};
+    seq_len_            = 0u;
+    gdn_state_buf_idx_  = 0u;
+    token_seq_          = 1u;
+    next_engram_seq_    = 1u;
+    engram_ctx_[0]      = kEosTokenId;
+    engram_ctx_[1]      = kEosTokenId;
+    token_history_.clear();
+    trace_records_.clear();
+    trace_token_meta_.clear();
+    initialized_        = false;
+}
+
+Q4Status DecodeScheduler::create_vram_buf(uint64_t bytes,
+                                          VkBufferUsageFlags extra_usage,
+                                          VramBuf* out,
+                                          std::string* err) {
+    *out = {};
+    const uint64_t alloc_bytes = align_up_u64(std::max<uint64_t>(bytes, 4096ULL), 4096ULL);
+    const VkBufferUsageFlags usage =
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+        extra_usage;
+
+    const Q4Status st = vk_.create_bda_buffer(
+        alloc_bytes, usage, vk_.vram_mem_type(), false,
+        &out->buf, &out->mem, &out->bda, nullptr, err);
+    if (is_ok(st)) {
+        out->bytes = alloc_bytes;
+    }
+    return st;
+}
+
+Q4Status DecodeScheduler::zero_vram_buf(const VramBuf& b, std::string* err) {
+    if (b.buf == VK_NULL_HANDLE || b.bytes == 0ULL) return Q4Status::OK;
+    VkDevice dev = vk_.device();
+    vkResetCommandBuffer(cmd_, 0u);
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) {
+        if (err) *err = "zero_vram_buf: vkBeginCommandBuffer failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+    vkCmdFillBuffer(cmd_, b.buf, 0ULL, b.bytes, 0u);
+    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+    vkResetFences(dev, 1u, &fence_);
+    VkSubmitInfo si{};
+    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers    = &cmd_;
+    if (vkQueueSubmit(vk_.compute_queue(), 1u, &si, fence_) != VK_SUCCESS ||
+        vkWaitForFences(dev, 1u, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        if (err) *err = "zero_vram_buf: submit/wait failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+    return Q4Status::OK;
+}
+
+Q4Status DecodeScheduler::upload_to_vram(const void* src,
+                                         size_t bytes,
+                                         VkBuffer dst,
+                                         uint64_t dst_off,
+                                         std::string* err) const {
+    if (bytes == 0u) return Q4Status::OK;
+    const auto* src_bytes = static_cast<const uint8_t*>(src);
+    const size_t cap = static_cast<size_t>(kGttStagingHalfBytes);
+    size_t done = 0u;
+    while (done < bytes) {
+        const size_t chunk = std::min(bytes - done, cap);
+        const Q4Status st = staging_.upload_to_vram(vk_, src_bytes + done, chunk, dst, dst_off + done, 0u, err);
+        if (!is_ok(st)) return st;
+        done += chunk;
+    }
+    return Q4Status::OK;
+}
+
+Q4Status DecodeScheduler::read_from_vram(VkBuffer src,
+                                         uint64_t src_off,
+                                         void* dst,
+                                         size_t bytes,
+                                         std::string* err) const {
+    if (bytes == 0u) return Q4Status::OK;
+    auto* dst_bytes = static_cast<uint8_t*>(dst);
+    const size_t cap = static_cast<size_t>(kGttStagingHalfBytes);
+    size_t done = 0u;
+    while (done < bytes) {
+        const size_t chunk = std::min(bytes - done, cap);
+        const Q4Status st = vk_.copy_buffer_sync(src, src_off + done, staging_.buffer(), 0ULL, chunk, err);
+        if (!is_ok(st)) return st;
+        std::memcpy(dst_bytes + done, staging_.mapped_ptr(), chunk);
+        done += chunk;
+    }
+    return Q4Status::OK;
+}
+
+Q4Status DecodeScheduler::init(const DecodeSchedulerInitParams& params, std::string* err) {
+    shutdown();
+
+    cfg_                   = params.config;
+    force_uniform_4p5_cpu_ = params.force_uniform_4p5_cpu;
+    init_meminfo_          = sample_meminfo();
+    init_majflt_           = query_major_faults();
+
+    Q4Status st = run_preflight(&preflight_, params.q4k_path, params.allow_cow_dev, err);
+    if (!is_ok(st)) {
+        shutdown();
+        return st;
+    }
+
+    st = q4k_.open(params.q4k_path, params.allow_cow_dev, err);
+    if (!is_ok(st)) {
+        shutdown();
+        return st;
+    }
+
+    const bool is_wayland = (cfg_.profile == Q4RuntimeProfile::WAYLAND_32K);
+    const bool is_264k    = (cfg_.profile == Q4RuntimeProfile::HEADLESS_264K) || (cfg_.max_context_tokens > 32768u);
+    const bool has_mtp    = (cfg_.mtp_depth > 0u) && (q4k_.header().mtp_head_bytes > 0ULL);
+
+    if (params.load_engram && !params.engram_path.empty()) {
+        const uint32_t cache_log2 = is_wayland ? io::EngramRowCache::kWaylandSetsLog2
+                                               : io::EngramRowCache::kHeadlessSetsLog2;
+        st = engram_.open(params.engram_path, cache_log2, params.allow_cow_dev, err);
+        if (!is_ok(st)) {
+            shutdown();
+            return st;
+        }
+    }
+
+    VkContextConfig vk_cfg{};
+    vk_cfg.spv_dir              = params.shader_dir;
+    vk_cfg.run_startup_selftest = true;
+    st = vk_.init(vk_cfg, err);
+    if (!is_ok(st)) {
+        shutdown();
+        return st;
+    }
+
+    const std::string spv_dir = params.shader_dir.empty() ? std::string(QWEN4_SHADER_DIR) : params.shader_dir;
+    st = pipelines_1c_.init(vk_.device(), spv_dir, params.isa_dump_dir);
+    if (!is_ok(st)) {
+        if (err) *err = "SingleLayerPipelines::init failed";
+        shutdown();
+        return st;
+    }
+    st = pipelines_1d_.init(vk_.device(), spv_dir, params.isa_dump_dir);
+    if (!is_ok(st)) {
+        if (err) *err = "DecodeGraphPipelines::init failed";
+        shutdown();
+        return st;
+    }
+
+    st = staging_.init(vk_, err);
+    if (!is_ok(st)) { shutdown(); return st; }
+
+    st = rebar_.init(vk_, err);
+    if (!is_ok(st)) { shutdown(); return st; }
+
+    if (!workers_.init(cpu::WorkerPool::kDefaultWorkers, true)) {
+        if (err) *err = "WorkerPool::init(5 cores No-SMT) failed";
+        shutdown();
+        return Q4Status::OUT_OF_MEMORY;
+    }
+
+    // Allocate command buffers (main + ping-pong Headless M=1 pair), fence, and timestamp query pool
+    {
+        VkDevice dev = vk_.device();
+        VkCommandBuffer cbs[3]{};
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool        = vk_.command_pool();
+        cbai.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 3u;
+        if (vkAllocateCommandBuffers(dev, &cbai, cbs) != VK_SUCCESS) {
+            shutdown();
+            return Q4Status::OUT_OF_MEMORY;
+        }
+        cmd_                = cbs[0];
+        cb_headless_m1_[0]  = cbs[1];
+        cb_headless_m1_[1]  = cbs[2];
+
+        // Pre-allocate 5 per-worker 4 KiB-aligned bounce slots for parallel honest LOC_DISK_ONLY / uniform-4.5 eval
+        for (uint32_t i = 0u; i < kDiskBounceWorkers; ++i) {
+            void* b4 = nullptr;
+            void* b3 = nullptr;
+            if (posix_memalign(&b4, kPageAlignBytes, kSlot4p5Bytes) != 0 || b4 == nullptr ||
+                posix_memalign(&b3, kPageAlignBytes, kSlot3p5Bytes) != 0 || b3 == nullptr) {
+                if (b4) std::free(b4);
+                if (b3) std::free(b3);
+                shutdown();
+                return Q4Status::OUT_OF_MEMORY;
+            }
+            disk_bounce_4p5_[i] = reinterpret_cast<Q4Nvfp4ExpertSlot*>(b4);
+            disk_bounce_3p5_[i] = reinterpret_cast<Q4Cold3p5ExpertSlot*>(b3);
+        }
+
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (vkCreateFence(dev, &fci, nullptr, &fence_) != VK_SUCCESS) {
+            shutdown();
+            return Q4Status::VK_INIT_FAILED;
+        }
+
+        VkQueryPoolCreateInfo qpci{};
+        qpci.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qpci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+        qpci.queryCount = 16u;
+        if (vkCreateQueryPool(dev, &qpci, nullptr, &ts_pool_) != VK_SUCCESS) {
+            shutdown();
+            return Q4Status::VK_INIT_FAILED;
+        }
+    }
+
+    // Compute exact VRAM Arena budget per IMPLEMENTATION_PLAN_QWEN4.md §0.1 & §1.8,
+    // also clamping to live sysfs free VRAM (leaving >= 384 MiB headroom under active Wayland desktop).
+    const uint64_t sysfs_vram     = (preflight_.vram_total_bytes > 0ULL)
+                                        ? preflight_.vram_total_bytes
+                                        : (8176ULL * kMiB);
+    const uint64_t os_reserve     = is_wayland ? (2252ULL * kMiB) : (360ULL * kMiB);
+    const uint64_t fixed_non_arena =
+        1560ULL * kMiB +                      // PINNED_STATIC
+        72ULL * kMiB +                        // Packed shared experts
+        20ULL * kMiB +                        // Packed fused small/PLE weights
+        24ULL * kMiB +                        // RUNTIME_SCRATCH_AND_IB
+        (has_mtp ? 120ULL : 60ULL) * kMiB +   // GDN FP32 state (ping-pong for MTP)
+        (has_mtp ? 650ULL : 0ULL) * kMiB;     // 1-Layer MTP_HEAD + L10 QSA KV/idx
+
+    uint64_t effective_budget = (sysfs_vram > os_reserve) ? (sysfs_vram - os_reserve) : 0ULL;
+    if (preflight_.vram_total_bytes > preflight_.vram_used_bytes) {
+        const uint64_t live_free = preflight_.vram_total_bytes - preflight_.vram_used_bytes;
+        const uint64_t live_cap  = (live_free > 384ULL * kMiB) ? (live_free - 384ULL * kMiB) : 0ULL;
+        effective_budget = std::min(effective_budget, live_cap);
+    }
+
+    uint64_t arena_bytes = (effective_budget > fixed_non_arena)
+                               ? floor_2mib(effective_budget - fixed_non_arena)
+                               : (2048ULL * kMiB);
+    if (params.max_vram_slots_override > 0u) {
+        const uint64_t kv_idx_bytes =
+            (is_264k ? (kQsaIdxSlabsMain264k + kQsaKvSlabsMain264k)
+                     : (kQsaIdxSlabsMain32k + kQsaKvSlabsMain32k)) *
+            static_cast<uint64_t>(kQsaSlabBytes);
+        const uint64_t wanted = align_up_u64(
+            kv_idx_bytes + static_cast<uint64_t>(params.max_vram_slots_override) * kSlot4p5Bytes + 16ULL * kMiB,
+            2ULL * kMiB);
+        arena_bytes = std::min(arena_bytes, wanted);
+    }
+
+    VramArenaConfig acfg{};
+    acfg.arena_bytes         = arena_bytes;
+    acfg.qsa_idx_slabs       = is_264k ? kQsaIdxSlabsMain264k : kQsaIdxSlabsMain32k;
+    acfg.qsa_kv_slabs        = is_264k ? kQsaKvSlabsMain264k  : kQsaKvSlabsMain32k;
+    acfg.promo_staging_slots = is_wayland ? 8u : 0u;
+    st = arena_.init(vk_, acfg, err);
+    if (!is_ok(st)) { shutdown(); return st; }
+
+    // 1. Load PINNED_STATIC, MTP_HEAD, shared experts, host FP16 embed table & resolve BDAs
+    st = load_weights_and_bind_bdas(params, err);
+    if (!is_ok(st)) { shutdown(); return st; }
+
+    // 2. Allocate GDN FP32 ping-pong states + unaliased RUNTIME_SCRATCH_AND_IB + QSA page tables
+    st = allocate_runtime_state_and_scratch(err);
+    if (!is_ok(st)) { shutdown(); return st; }
+
+    // 3. Load Hot 4.5-bpw VRAM experts (HQ-3 boundary + imatrix interior) & Cold 3.5-bpw RAM experts
+    st = load_experts_into_vram_and_ram(params, err);
+    if (!is_ok(st)) { shutdown(); return st; }
+
+    // 4. Initialize Wayland PromoPrefetchController
+    PromoPrefetchConfig pcfg{};
+    pcfg.wayland_mode    = is_wayland;
+    pcfg.resskip_enabled = cfg_.resskip_enabled;
+    pcfg.resskip_thresh  = cfg_.resskip_thresh;
+    pcfg.num_layers      = q4k_.header().num_layers;
+    promo_.init(pcfg, arena_.hot_expert_slot_count());
+
+    rebar_.set_watchdog_timeout_us(cfg_.moe_watchdog_us);
+    initialized_ = true;
+    st = reset_sequence(err);
+    if (!is_ok(st)) {
+        shutdown();
+        return st;
+    }
+
+    // Snapshot steady-state baseline AFTER all weights & cold RAM pools are loaded (#33 #4)
+    init_meminfo_ = sample_meminfo();
+    init_majflt_  = query_major_faults();
+    return Q4Status::OK;
+}
+
+Q4Status DecodeScheduler::load_weights_and_bind_bdas(const DecodeSchedulerInitParams& params, std::string* err) {
+    const auto& hdr = q4k_.header();
+    const bool has_mtp = (cfg_.mtp_depth > 0u) && (hdr.mtp_head_bytes > 0ULL);
+
+    // Helper: upstream modeling_qwen4_moe.py:1439-1441 stores q_proj [8192, K] as per-head
+    // interleaved [Q_h0(256), gate_h0(256), ..., Q_h15(256), gate_h15(256)]. De-interleave
+    // rows in-place into [Q_h0..15(4096), gate_h0..15(4096)] before VRAM upload (0 B extra VRAM).
+    auto deinterleave_q_proj = [](uint8_t* mat, size_t row_bytes) {
+        std::vector<uint8_t> tmp(8192u * row_bytes);
+        for (uint32_t h = 0u; h < kQsaQHeads; ++h) {
+            const uint8_t* src_q = mat + (static_cast<size_t>(h) * 512u) * row_bytes;
+            const uint8_t* src_g = mat + (static_cast<size_t>(h) * 512u + 256u) * row_bytes;
+            uint8_t* dst_q       = tmp.data() + (static_cast<size_t>(h) * 256u) * row_bytes;
+            uint8_t* dst_g       = tmp.data() + (4096u + static_cast<size_t>(h) * 256u) * row_bytes;
+            std::memcpy(dst_q, src_q, 256u * row_bytes);
+            std::memcpy(dst_g, src_g, 256u * row_bytes);
+        }
+        std::memcpy(mat, tmp.data(), tmp.size());
+    };
+
+    // Helper: stream a 4 KiB-aligned .q4k section to VRAM in <= 64 MiB chunks (zero 1.5 GiB RSS spike!).
+    auto stream_section_to_vram = [&](uint64_t file_off, uint64_t section_bytes, VkBuffer dst_buf) -> Q4Status {
+        const size_t chunk_cap = static_cast<size_t>(kGttStagingHalfBytes); // 64 MiB
+        void* chunk_raw = nullptr;
+        if (posix_memalign(&chunk_raw, kPageAlignBytes, chunk_cap) != 0 || chunk_raw == nullptr) {
+            if (err) *err = "posix_memalign(64 MiB) failed for section streaming";
+            return Q4Status::OUT_OF_MEMORY;
+        }
+        uint64_t done = 0ULL;
+        while (done < section_bytes) {
+            const size_t raw_chunk = static_cast<size_t>(std::min<uint64_t>(section_bytes - done, chunk_cap));
+            const size_t aligned_chunk = static_cast<size_t>(align_up_u64(raw_chunk, kPageAlignBytes));
+            Q4Status rst = q4k_.pread_direct_aligned(file_off + done, chunk_raw, aligned_chunk, err);
+            if (!is_ok(rst)) {
+                std::free(chunk_raw);
+                return rst;
+            }
+            rst = upload_to_vram(chunk_raw, raw_chunk, dst_buf, done, err);
+            if (!is_ok(rst)) {
+                std::free(chunk_raw);
+                return rst;
+            }
+            done += raw_chunk;
+        }
+        std::free(chunk_raw);
+        return Q4Status::OK;
+    };
+
+    // Helper: de-interleave one q_proj (nib or scl) directly from .q4k and overwrite its VRAM range (<= 8 MiB temp).
+    auto patch_q_proj_deinterleaved = [&](const Q4kDenseTensorDesc& d, size_t row_bytes, VkBuffer dst_buf) -> Q4Status {
+        std::vector<uint8_t> buf(static_cast<size_t>(d.byte_size));
+        Q4Status rst = q4k_.read_dense_tensor(d, buf.data(), buf.size(), false, err);
+        if (!is_ok(rst)) return rst;
+        deinterleave_q_proj(buf.data(), row_bytes);
+        return upload_to_vram(buf.data(), buf.size(), dst_buf, d.section_rel_offset, err);
+    };
+
+    // Allocate & stream PINNED_STATIC in 64 MiB chunks
+    Q4Status st = create_vram_buf(hdr.pinned_static_bytes, 0u, &pinned_static_buf_, err);
+    if (!is_ok(st)) return st;
+
+    st = stream_section_to_vram(hdr.pinned_static_offset, hdr.pinned_static_bytes, pinned_static_buf_.buf);
+    if (!is_ok(st)) return st;
+
+    for (const auto& d : q4k_.dense_manifest()) {
+        if (d.residency == static_cast<uint8_t>(Q4kDenseResidency::PINNED_STATIC) &&
+            d.layer_id < kNumLayers) {
+            if (d.sub_idx == Q4K_SUB_QSA_Q_PROJ_NIB && d.byte_size == 8192ULL * 1024ULL) {
+                st = patch_q_proj_deinterleaved(d, 1024u, pinned_static_buf_.buf);
+                if (!is_ok(st)) return st;
+            } else if (d.sub_idx == Q4K_SUB_QSA_Q_PROJ_SCL && d.byte_size == 8192ULL * 128ULL) {
+                st = patch_q_proj_deinterleaved(d, 128u, pinned_static_buf_.buf);
+                if (!is_ok(st)) return st;
+            }
+        }
+    }
+
+    // Allocate & stream MTP_HEAD in 64 MiB chunks if enabled
+    if (has_mtp) {
+        st = create_vram_buf(hdr.mtp_head_bytes, 0u, &mtp_head_buf_, err);
+        if (!is_ok(st)) return st;
+
+        st = stream_section_to_vram(hdr.mtp_head_offset, hdr.mtp_head_bytes, mtp_head_buf_.buf);
+        if (!is_ok(st)) return st;
+
+        for (const auto& d : q4k_.dense_manifest()) {
+            if (d.residency == static_cast<uint8_t>(Q4kDenseResidency::MTP_HEAD) &&
+                d.layer_id == kQ4kMtpLayerId) {
+                if (d.sub_idx == Q4K_MTP_QSA_Q_PROJ_NIB && d.byte_size == 8192ULL * 1024ULL) {
+                    st = patch_q_proj_deinterleaved(d, 1024u, mtp_head_buf_.buf);
+                    if (!is_ok(st)) return st;
+                } else if (d.sub_idx == Q4K_MTP_QSA_Q_PROJ_SCL && d.byte_size == 8192ULL * 128ULL) {
+                    st = patch_q_proj_deinterleaved(d, 128u, mtp_head_buf_.buf);
+                    if (!is_ok(st)) return st;
+                }
+            }
+        }
+
+        const bool is_264k = (cfg_.profile == Q4RuntimeProfile::HEADLESS_264K) || (cfg_.max_context_tokens > 32768u);
+        const uint64_t mtp_kv_bytes  = (is_264k ? kQsaKvSlabsMtp264k : 10u) * static_cast<uint64_t>(kQsaSlabBytes);
+        const uint64_t mtp_idx_bytes = (is_264k ? kQsaIdxSlabsMtp264k : 1u) * static_cast<uint64_t>(kQsaSlabBytes);
+        st = create_vram_buf(mtp_kv_bytes, 0u, &mtp_qsa_kv_buf_, err);
+        if (!is_ok(st)) return st;
+        st = create_vram_buf(mtp_idx_bytes, 0u, &mtp_qsa_idx_buf_, err);
+        if (!is_ok(st)) return st;
+    }
+
+    // Load host FP16 token embedding table (970 MiB)
+    if (hdr.embed_table_bytes > 0ULL) {
+        const size_t aligned_sz = static_cast<size_t>(align_up_u64(hdr.embed_table_bytes, kPageAlignBytes));
+        void* raw_emb = nullptr;
+        if (posix_memalign(&raw_emb, kPageAlignBytes, aligned_sz) != 0 || raw_emb == nullptr) {
+            if (err) *err = "posix_memalign failed for HOST_RAM_EMBED";
+            return Q4Status::OUT_OF_MEMORY;
+        }
+        st = q4k_.read_embed_table(raw_emb, aligned_sz, err);
+        if (!is_ok(st)) {
+            std::free(raw_emb);
+            return st;
+        }
+        embed_table_       = static_cast<uint16_t*>(raw_emb);
+        embed_table_bytes_ = hdr.embed_table_bytes;
+    }
+
+    // Bind all Q4kDenseTensorDesc entries 1:1 into Q4ModelWeightBdas
+    weights_ = {};
+    weights_.vram_expert_pool_base_bda = arena_.base_bda();
+
+    const uint64_t p_base = pinned_static_buf_.bda;
+    const uint64_t m_base = mtp_head_buf_.bda;
+
+    // Collect shared expert descriptors so we can pack them into contiguous Q4Nvfp4ExpertSlots
+    struct SharedDescs {
+        const Q4kDenseTensorDesc* gate_nib = nullptr;
+        const Q4kDenseTensorDesc* gate_scl = nullptr;
+        const Q4kDenseTensorDesc* up_nib   = nullptr;
+        const Q4kDenseTensorDesc* up_scl   = nullptr;
+        const Q4kDenseTensorDesc* down_nib = nullptr;
+        const Q4kDenseTensorDesc* down_scl = nullptr;
+    };
+    std::array<SharedDescs, kNumLayers + 1u> shared_descs{};
+
+    for (const auto& d : q4k_.dense_manifest()) {
+        if (d.residency == static_cast<uint8_t>(Q4kDenseResidency::PINNED_STATIC)) {
+            const uint64_t addr = p_base + d.section_rel_offset;
+            if (d.layer_id == kQ4kGlobalLayerId) {
+                switch (d.sub_idx) {
+                    case Q4K_GLOBAL_LM_HEAD_Q8_INT8:    weights_.global.lm_head_q8_int8    = addr; break;
+                    case Q4K_GLOBAL_LM_HEAD_Q8_FP16SCL: weights_.global.lm_head_q8_fp16scl = addr; break;
+                    case Q4K_GLOBAL_FINAL_HC_WDOWN_NIB: weights_.global.final_hc_wdown_nib = addr; break;
+                    case Q4K_GLOBAL_FINAL_HC_WDOWN_SCL: weights_.global.final_hc_wdown_scl = addr; break;
+                    case Q4K_GLOBAL_FINAL_HC_WUP_NIB:   weights_.global.final_hc_wup_nib   = addr; break;
+                    case Q4K_GLOBAL_FINAL_HC_WUP_SCL:   weights_.global.final_hc_wup_scl   = addr; break;
+                    case Q4K_GLOBAL_FINAL_HC_NORM_FP32: weights_.global.final_hc_norm_fp32 = addr; break;
+                    default: break;
+                }
+            } else if (d.layer_id < kNumLayers) {
+                auto& lw = weights_.layers[d.layer_id];
+                auto& sd = shared_descs[d.layer_id];
+                switch (d.sub_idx) {
+                    case Q4K_SUB_ROUTER_GATE_FP16:        lw.router_gate_fp16     = addr; break;
+                    case Q4K_SUB_ATTN_HC_WDOWN_NIB:       lw.attn_hc_wdown_nib    = addr; break;
+                    case Q4K_SUB_ATTN_HC_WDOWN_SCL:       lw.attn_hc_wdown_scl    = addr; break;
+                    case Q4K_SUB_ATTN_HC_WUP_NIB:         lw.attn_hc_wup_nib      = addr; break;
+                    case Q4K_SUB_ATTN_HC_WUP_SCL:         lw.attn_hc_wup_scl      = addr; break;
+                    case Q4K_SUB_ATTN_HC_NORM_FP32:       lw.attn_hc_norm_fp32    = addr; break;
+                    case Q4K_SUB_ATTN_HC_INJECT_FP16:     lw.attn_hc_inject_fp16  = addr; break;
+                    case Q4K_SUB_MLP_HC_WDOWN_NIB:        lw.mlp_hc_wdown_nib     = addr; break;
+                    case Q4K_SUB_MLP_HC_WDOWN_SCL:        lw.mlp_hc_wdown_scl     = addr; break;
+                    case Q4K_SUB_MLP_HC_WUP_NIB:          lw.mlp_hc_wup_nib       = addr; break;
+                    case Q4K_SUB_MLP_HC_WUP_SCL:          lw.mlp_hc_wup_scl       = addr; break;
+                    case Q4K_SUB_MLP_HC_NORM_FP32:        lw.mlp_hc_norm_fp32     = addr; break;
+                    case Q4K_SUB_MLP_HC_INJECT_FP16:      lw.mlp_hc_inject_fp16   = addr; break;
+                    case Q4K_SUB_SHARED_GATE_NIB:         lw.shared_gate_nib = addr; sd.gate_nib = &d; break;
+                    case Q4K_SUB_SHARED_GATE_SCL:         lw.shared_gate_scl = addr; sd.gate_scl = &d; break;
+                    case Q4K_SUB_SHARED_UP_NIB:           lw.shared_up_nib   = addr; sd.up_nib   = &d; break;
+                    case Q4K_SUB_SHARED_UP_SCL:           lw.shared_up_scl   = addr; sd.up_scl   = &d; break;
+                    case Q4K_SUB_SHARED_DOWN_NIB:         lw.shared_down_nib = addr; sd.down_nib = &d; break;
+                    case Q4K_SUB_SHARED_DOWN_SCL:         lw.shared_down_scl = addr; sd.down_scl = &d; break;
+                    case Q4K_SUB_SHARED_EXPERT_GATE_FP32: lw.shared_expert_gate   = addr; break;
+                    case Q4K_SUB_GDN_INPROJ_QKV_NIB:      lw.gdn_inproj_qkv_nib   = addr; break;
+                    case Q4K_SUB_GDN_INPROJ_QKV_SCL:      lw.gdn_inproj_qkv_scl   = addr; break;
+                    case Q4K_SUB_GDN_INPROJ_Z_NIB:        lw.gdn_inproj_z_nib     = addr; break;
+                    case Q4K_SUB_GDN_INPROJ_Z_SCL:        lw.gdn_inproj_z_scl     = addr; break;
+                    case Q4K_SUB_GDN_OUT_PROJ_NIB:        lw.gdn_out_proj_nib     = addr; break;
+                    case Q4K_SUB_GDN_OUT_PROJ_SCL:        lw.gdn_out_proj_scl     = addr; break;
+                    case Q4K_SUB_GDN_INPROJ_A_FP16:       lw.gdn_inproj_a_fp16    = addr; break;
+                    case Q4K_SUB_GDN_INPROJ_B_FP16:       lw.gdn_inproj_b_fp16    = addr; break;
+                    case Q4K_SUB_GDN_CONV1D_FP32:         lw.gdn_conv1d_fp32      = addr; break;
+                    case Q4K_SUB_GDN_A_LOG_FP32:          lw.gdn_a_log_fp32       = addr; break;
+                    case Q4K_SUB_GDN_DT_BIAS_FP32:        lw.gdn_dt_bias_fp32     = addr; break;
+                    case Q4K_SUB_GDN_NORM_FP32:           lw.gdn_norm_fp32        = addr; break;
+                    case Q4K_SUB_QSA_Q_PROJ_NIB:          lw.qsa_q_proj_nib       = addr; break;
+                    case Q4K_SUB_QSA_Q_PROJ_SCL:          lw.qsa_q_proj_scl       = addr; break;
+                    case Q4K_SUB_QSA_K_PROJ_NIB:          lw.qsa_k_proj_nib       = addr; break;
+                    case Q4K_SUB_QSA_K_PROJ_SCL:          lw.qsa_k_proj_scl       = addr; break;
+                    case Q4K_SUB_QSA_V_PROJ_NIB:          lw.qsa_v_proj_nib       = addr; break;
+                    case Q4K_SUB_QSA_V_PROJ_SCL:          lw.qsa_v_proj_scl       = addr; break;
+                    case Q4K_SUB_QSA_O_PROJ_NIB:          lw.qsa_o_proj_nib       = addr; break;
+                    case Q4K_SUB_QSA_O_PROJ_SCL:          lw.qsa_o_proj_scl       = addr; break;
+                    case Q4K_SUB_QSA_IDX_QK_NIB:          lw.qsa_idx_qk_nib       = addr; break;
+                    case Q4K_SUB_QSA_IDX_QK_SCL:          lw.qsa_idx_qk_scl       = addr; break;
+                    case Q4K_SUB_QSA_Q_NORM_FP32:         lw.qsa_q_norm_fp32      = addr; break;
+                    case Q4K_SUB_QSA_K_NORM_FP32:         lw.qsa_k_norm_fp32      = addr; break;
+                    case Q4K_SUB_QSA_IDX_QNORM_FP32:      lw.qsa_idx_qnorm_fp32   = addr; break;
+                    case Q4K_SUB_QSA_IDX_KNORM_FP32:      lw.qsa_idx_knorm_fp32   = addr; break;
+                    case Q4K_SUB_PLE_KEY_PROJ_NIB:        lw.ple_key_proj_nib     = addr; break;
+                    case Q4K_SUB_PLE_KEY_PROJ_SCL:        lw.ple_key_proj_scl     = addr; break;
+                    case Q4K_SUB_PLE_VAL_PROJ_NIB:        lw.ple_val_proj_nib     = addr; break;
+                    case Q4K_SUB_PLE_VAL_PROJ_SCL:        lw.ple_val_proj_scl     = addr; break;
+                    case Q4K_SUB_PLE_CONV1D_FP32:         lw.ple_conv1d_fp32      = addr; break;
+                    case Q4K_SUB_PLE_NORM_KEY_FP32:       lw.ple_norm_key_fp32    = addr; break;
+                    case Q4K_SUB_PLE_NORM_QUERY_FP32:     lw.ple_norm_query_fp32  = addr; break;
+                    case Q4K_SUB_PLE_NORM_CONV_FP32:      lw.ple_norm_conv_fp32   = addr; break;
+                    default: break;
+                }
+            }
+        } else if (has_mtp && d.residency == static_cast<uint8_t>(Q4kDenseResidency::MTP_HEAD) &&
+                   d.layer_id == kQ4kMtpLayerId) {
+            const uint64_t addr = m_base + d.section_rel_offset;
+            auto& mw = weights_.mtp;
+            auto& sd = shared_descs[kNumLayers];
+            switch (d.sub_idx) {
+                case Q4K_MTP_PRE_FC_NORM_EMBED_FP32:  mw.pre_fc_norm_embed_fp32  = addr; break;
+                case Q4K_MTP_PRE_FC_NORM_HIDDEN_FP32: mw.pre_fc_norm_hidden_fp32 = addr; break;
+                case Q4K_MTP_FC_EMBED_NIB:            mw.fc_embed_nib            = addr; break;
+                case Q4K_MTP_FC_EMBED_SCL:            mw.fc_embed_scl            = addr; break;
+                case Q4K_MTP_FC_HIDDEN_NIB:           mw.fc_hidden_nib           = addr; break;
+                case Q4K_MTP_FC_HIDDEN_SCL:           mw.fc_hidden_scl           = addr; break;
+                case Q4K_MTP_FINAL_HC_WDOWN_NIB:      mw.final_hc_wdown_nib      = addr; break;
+                case Q4K_MTP_FINAL_HC_WDOWN_SCL:      mw.final_hc_wdown_scl      = addr; break;
+                case Q4K_MTP_FINAL_HC_WUP_NIB:        mw.final_hc_wup_nib        = addr; break;
+                case Q4K_MTP_FINAL_HC_WUP_SCL:        mw.final_hc_wup_scl        = addr; break;
+                case Q4K_MTP_FINAL_HC_NORM_FP32:      mw.final_hc_norm_fp32      = addr; break;
+                case Q4K_MTP_ATTN_HC_WDOWN_NIB:       mw.attn_hc_wdown_nib       = addr; break;
+                case Q4K_MTP_ATTN_HC_WDOWN_SCL:       mw.attn_hc_wdown_scl       = addr; break;
+                case Q4K_MTP_ATTN_HC_WUP_NIB:         mw.attn_hc_wup_nib         = addr; break;
+                case Q4K_MTP_ATTN_HC_WUP_SCL:         mw.attn_hc_wup_scl         = addr; break;
+                case Q4K_MTP_ATTN_HC_NORM_FP32:       mw.attn_hc_norm_fp32       = addr; break;
+                case Q4K_MTP_ATTN_HC_INJECT_FP16:     mw.attn_hc_inject_fp16     = addr; break;
+                case Q4K_MTP_MLP_HC_WDOWN_NIB:        mw.mlp_hc_wdown_nib        = addr; break;
+                case Q4K_MTP_MLP_HC_WDOWN_SCL:        mw.mlp_hc_wdown_scl        = addr; break;
+                case Q4K_MTP_MLP_HC_WUP_NIB:          mw.mlp_hc_wup_nib          = addr; break;
+                case Q4K_MTP_MLP_HC_WUP_SCL:          mw.mlp_hc_wup_scl          = addr; break;
+                case Q4K_MTP_MLP_HC_NORM_FP32:        mw.mlp_hc_norm_fp32        = addr; break;
+                case Q4K_MTP_MLP_HC_INJECT_FP16:      mw.mlp_hc_inject_fp16      = addr; break;
+                case Q4K_MTP_QSA_Q_PROJ_NIB:          mw.qsa_q_proj_nib          = addr; break;
+                case Q4K_MTP_QSA_Q_PROJ_SCL:          mw.qsa_q_proj_scl          = addr; break;
+                case Q4K_MTP_QSA_K_PROJ_NIB:          mw.qsa_k_proj_nib          = addr; break;
+                case Q4K_MTP_QSA_K_PROJ_SCL:          mw.qsa_k_proj_scl          = addr; break;
+                case Q4K_MTP_QSA_V_PROJ_NIB:          mw.qsa_v_proj_nib          = addr; break;
+                case Q4K_MTP_QSA_V_PROJ_SCL:          mw.qsa_v_proj_scl          = addr; break;
+                case Q4K_MTP_QSA_O_PROJ_NIB:          mw.qsa_o_proj_nib          = addr; break;
+                case Q4K_MTP_QSA_O_PROJ_SCL:          mw.qsa_o_proj_scl          = addr; break;
+                case Q4K_MTP_QSA_IDX_QK_NIB:          mw.qsa_idx_qk_nib          = addr; break;
+                case Q4K_MTP_QSA_IDX_QK_SCL:          mw.qsa_idx_qk_scl          = addr; break;
+                case Q4K_MTP_QSA_Q_NORM_FP32:         mw.qsa_q_norm_fp32         = addr; break;
+                case Q4K_MTP_QSA_K_NORM_FP32:         mw.qsa_k_norm_fp32         = addr; break;
+                case Q4K_MTP_QSA_IDX_QNORM_FP32:      mw.qsa_idx_qnorm_fp32      = addr; break;
+                case Q4K_MTP_QSA_IDX_KNORM_FP32:      mw.qsa_idx_knorm_fp32      = addr; break;
+                case Q4K_MTP_ROUTER_GATE_FP16:        mw.router_gate_fp16        = addr; break;
+                case Q4K_MTP_SHARED_GATE_NIB:         mw.shared_gate_nib = addr; sd.gate_nib = &d; break;
+                case Q4K_MTP_SHARED_GATE_SCL:         mw.shared_gate_scl = addr; sd.gate_scl = &d; break;
+                case Q4K_MTP_SHARED_UP_NIB:           mw.shared_up_nib   = addr; sd.up_nib   = &d; break;
+                case Q4K_MTP_SHARED_UP_SCL:           mw.shared_up_scl   = addr; sd.up_scl   = &d; break;
+                case Q4K_MTP_SHARED_DOWN_NIB:         mw.shared_down_nib = addr; sd.down_nib = &d; break;
+                case Q4K_MTP_SHARED_DOWN_SCL:         mw.shared_down_scl = addr; sd.down_scl = &d; break;
+                case Q4K_MTP_SHARED_EXPERT_GATE_FP32: mw.shared_expert_gate      = addr; break;
+                case Q4K_MTP_ROUTED_EXPERTS_SLOTS:    mw.routed_experts_base_bda = addr; break;
+                default: break;
+            }
+        }
+    }
+
+    // Pack the 40 (+1 MTP) shared experts into contiguous Q4Nvfp4ExpertSlots (tensor_scale={1,1,1})
+    const uint32_t total_shared = hdr.num_layers + (has_mtp ? 1u : 0u);
+    st = create_vram_buf(static_cast<uint64_t>(total_shared) * kSlot4p5Bytes, 0u, &shared_experts_buf_, err);
+    if (!is_ok(st)) return st;
+
+    auto* packed_slot = new Q4Nvfp4ExpertSlot();
+    for (uint32_t idx = 0u; idx < total_shared; ++idx) {
+        const bool is_mtp_slot = (idx == hdr.num_layers);
+        const auto& sd = shared_descs[is_mtp_slot ? kNumLayers : idx];
+        std::memset(packed_slot, 0, sizeof(Q4Nvfp4ExpertSlot));
+        packed_slot->meta_tail.tensor_scale[0] = 1.0f;
+        packed_slot->meta_tail.tensor_scale[1] = 1.0f;
+        packed_slot->meta_tail.tensor_scale[2] = 1.0f;
+        packed_slot->meta_tail.fmt_id          = static_cast<uint32_t>(Q4ExpertFormatId::NVFP4_4_5BPW);
+
+        if (sd.gate_nib && sd.gate_scl && sd.up_nib && sd.up_scl && sd.down_nib && sd.down_scl) {
+            (void)q4k_.read_dense_tensor(*sd.gate_nib, packed_slot->gate_nib, sizeof(packed_slot->gate_nib), false);
+            (void)q4k_.read_dense_tensor(*sd.up_nib,   packed_slot->up_nib,   sizeof(packed_slot->up_nib),   false);
+            (void)q4k_.read_dense_tensor(*sd.down_nib, packed_slot->down_nib, sizeof(packed_slot->down_nib), false);
+            (void)q4k_.read_dense_tensor(*sd.gate_scl, packed_slot->gate_scl, sizeof(packed_slot->gate_scl), false);
+            (void)q4k_.read_dense_tensor(*sd.up_scl,   packed_slot->up_scl,   sizeof(packed_slot->up_scl),   false);
+            (void)q4k_.read_dense_tensor(*sd.down_scl, packed_slot->down_scl, sizeof(packed_slot->down_scl), false);
+        }
+
+        const uint64_t dst_off = static_cast<uint64_t>(idx) * kSlot4p5Bytes;
+        st = upload_to_vram(packed_slot, sizeof(Q4Nvfp4ExpertSlot), shared_experts_buf_.buf, dst_off, err);
+        if (!is_ok(st)) {
+            delete packed_slot;
+            return st;
+        }
+        if (is_mtp_slot) {
+            weights_.mtp.shared_expert_slot_bda = shared_experts_buf_.bda + dst_off;
+        } else {
+            weights_.layers[idx].shared_expert_slot_bda = shared_experts_buf_.bda + dst_off;
+        }
+    }
+    delete packed_slot;
+
+    // Pack small/fused contiguous tensors expected by 1C/1D shaders (< 19 MiB total):
+    // - 30 GDN layers: in_proj_{a,b} [64, 2048] FP16 + {A_log, dt_bias} [64] FP32
+    // - 11 QSA layers (0..9 + MTP): {q_norm[256], k_norm[256], q_idx_norm[128], k_idx_norm[128]} [768] FP32
+    // - Entry-L1 PLE: {norm_key, norm_query, norm_conv} [3, 8192] FP32 + {key_proj, val_proj} nib/scl
+    {
+        auto find_desc = [&](uint8_t res, uint16_t lid, uint16_t sub) -> const Q4kDenseTensorDesc* {
+            for (const auto& d : q4k_.dense_manifest()) {
+                if (d.residency == res && d.layer_id == lid && d.sub_idx == sub) return &d;
+            }
+            return nullptr;
+        };
+
+        std::vector<uint8_t> host_fused;
+        host_fused.reserve(20u * 1024u * 1024u);
+        auto append_aligned = [&](size_t align) -> uint64_t {
+            size_t aligned = (host_fused.size() + align - 1u) & ~(align - 1u);
+            if (aligned > host_fused.size()) host_fused.resize(aligned, 0u);
+            return static_cast<uint64_t>(host_fused.size());
+        };
+        auto append_desc = [&](const Q4kDenseTensorDesc* d, size_t expected_bytes) {
+            const size_t pos = host_fused.size();
+            host_fused.resize(pos + expected_bytes, 0u);
+            if (d != nullptr && d->byte_size >= expected_bytes) {
+                (void)q4k_.read_dense_tensor(*d, host_fused.data() + pos, expected_bytes, false);
+            }
+        };
+
+        const uint8_t kPin = static_cast<uint8_t>(Q4kDenseResidency::PINNED_STATIC);
+        const uint8_t kMtp = static_cast<uint8_t>(Q4kDenseResidency::MTP_HEAD);
+
+        struct PatchRef { uint64_t* field; uint64_t off; };
+        std::vector<PatchRef> patches;
+
+        for (uint32_t l = 0u; l < hdr.num_layers; ++l) {
+            const bool is_qsa = ((hdr.layer_types_mask >> l) & 1ULL) != 0ULL;
+            if (!is_qsa) {
+                const uint64_t ba_off = append_aligned(64u);
+                append_desc(find_desc(kPin, static_cast<uint16_t>(l), Q4K_SUB_GDN_INPROJ_A_FP16), 32u * kHiddenDim * 2u);
+                append_desc(find_desc(kPin, static_cast<uint16_t>(l), Q4K_SUB_GDN_INPROJ_B_FP16), 32u * kHiddenDim * 2u);
+                patches.push_back({&weights_.layers[l].gdn_inproj_a_fp16, ba_off});
+
+                const uint64_t alog_off = append_aligned(64u);
+                append_desc(find_desc(kPin, static_cast<uint16_t>(l), Q4K_SUB_GDN_A_LOG_FP32), 32u * 4u);
+                append_desc(find_desc(kPin, static_cast<uint16_t>(l), Q4K_SUB_GDN_DT_BIAS_FP32), 32u * 4u);
+                patches.push_back({&weights_.layers[l].gdn_a_log_fp32, alog_off});
+            } else {
+                const uint64_t qn_off = append_aligned(64u);
+                append_desc(find_desc(kPin, static_cast<uint16_t>(l), Q4K_SUB_QSA_Q_NORM_FP32), 256u * 4u);
+                append_desc(find_desc(kPin, static_cast<uint16_t>(l), Q4K_SUB_QSA_K_NORM_FP32), 256u * 4u);
+                append_desc(find_desc(kPin, static_cast<uint16_t>(l), Q4K_SUB_QSA_IDX_QNORM_FP32), 128u * 4u);
+                append_desc(find_desc(kPin, static_cast<uint16_t>(l), Q4K_SUB_QSA_IDX_KNORM_FP32), 128u * 4u);
+                patches.push_back({&weights_.layers[l].qsa_q_norm_fp32, qn_off});
+            }
+        }
+
+        // Entry-L1 PLE packed norms [3, 8192] + fused W_KV_eng nib [10240, 1024] & scl [10240, 128]
+        if (hdr.num_layers > 1u && ((hdr.ple_layer_mask >> 1u) & 1ULL) != 0ULL) {
+            const uint64_t ple_n_off = append_aligned(64u);
+            append_desc(find_desc(kPin, 1u, Q4K_SUB_PLE_NORM_KEY_FP32),   8192u * 4u);
+            append_desc(find_desc(kPin, 1u, Q4K_SUB_PLE_NORM_QUERY_FP32), 8192u * 4u);
+            append_desc(find_desc(kPin, 1u, Q4K_SUB_PLE_NORM_CONV_FP32),  8192u * 4u);
+            patches.push_back({&weights_.layers[1].ple_norm_key_fp32, ple_n_off});
+
+            const uint64_t ple_nib_off = append_aligned(256u);
+            append_desc(find_desc(kPin, 1u, Q4K_SUB_PLE_KEY_PROJ_NIB), 8192u * 1024u);
+            append_desc(find_desc(kPin, 1u, Q4K_SUB_PLE_VAL_PROJ_NIB), 2048u * 1024u);
+            patches.push_back({&weights_.layers[1].ple_key_proj_nib, ple_nib_off});
+
+            const uint64_t ple_scl_off = append_aligned(256u);
+            append_desc(find_desc(kPin, 1u, Q4K_SUB_PLE_KEY_PROJ_SCL), 8192u * 128u);
+            append_desc(find_desc(kPin, 1u, Q4K_SUB_PLE_VAL_PROJ_SCL), 2048u * 128u);
+            patches.push_back({&weights_.layers[1].ple_key_proj_scl, ple_scl_off});
+        }
+
+        if (has_mtp) {
+            const uint64_t mqn_off = append_aligned(64u);
+            append_desc(find_desc(kMtp, kQ4kMtpLayerId, Q4K_MTP_QSA_Q_NORM_FP32), 256u * 4u);
+            append_desc(find_desc(kMtp, kQ4kMtpLayerId, Q4K_MTP_QSA_K_NORM_FP32), 256u * 4u);
+            append_desc(find_desc(kMtp, kQ4kMtpLayerId, Q4K_MTP_QSA_IDX_QNORM_FP32), 128u * 4u);
+            append_desc(find_desc(kMtp, kQ4kMtpLayerId, Q4K_MTP_QSA_IDX_KNORM_FP32), 128u * 4u);
+            patches.push_back({&weights_.mtp.qsa_q_norm_fp32, mqn_off});
+        }
+
+        if (!host_fused.empty()) {
+            st = create_vram_buf(host_fused.size(), 0u, &packed_fused_buf_, err);
+            if (!is_ok(st)) return st;
+            st = upload_to_vram(host_fused.data(), host_fused.size(), packed_fused_buf_.buf, 0ULL, err);
+            if (!is_ok(st)) return st;
+            for (const auto& pr : patches) {
+                *pr.field = packed_fused_buf_.bda + pr.off;
+            }
+        }
+    }
+
+    (void)params;
+    return Q4Status::OK;
+}
+
+Q4Status DecodeScheduler::allocate_runtime_state_and_scratch(std::string* err) {
+    const bool has_mtp = (cfg_.mtp_depth > 0u);
+
+    // 1. GDN FP32 State (60.000 MiB; ping-pong 2x60 MiB for MTP)
+    Q4Status st = create_vram_buf(kKvcGdnFp32StateBytes, 0u, &gdn_s_buf_[0], err);
+    if (!is_ok(st)) return st;
+    if (has_mtp) {
+        st = create_vram_buf(kKvcGdnFp32StateBytes, 0u, &gdn_s_buf_[1], err);
+        if (!is_ok(st)) return st;
+    } else {
+        gdn_s_buf_[1] = gdn_s_buf_[0];
+    }
+
+    // 2. Unaliased RUNTIME_SCRATCH_AND_IB (<= 24 MiB, with INDIRECT_BUFFER_BIT)
+    uint64_t cur = 0ULL;
+    auto alloc = [&](uint64_t sz) -> uint64_t {
+        cur = align_up_u64(cur, kAlign256);
+        uint64_t off = cur;
+        cur += align_up_u64(sz, kAlign256);
+        return off;
+    };
+
+    const uint64_t off_rt_state        = alloc(sizeof(Q4TokenRuntimeState));
+    off_indirect_block_                = alloc(sizeof(Q4IndirectDispatchBlock));
+    off_ert_mirror_                    = alloc(kErtTableBytes);
+
+    // Persistent conv/PLE/QSA-tail ping-pong + replay buffers
+    off_gdn_conv_[0]                   = alloc(kKvcGdnConv1dBytes);
+    off_gdn_conv_[1]                   = alloc(kKvcGdnConv1dBytes);
+    off_gdn_conv_rep_                  = alloc(kKvcGdnConv1dBytes);
+    const uint64_t off_gdn_q_rep       = alloc(30ULL * 4ULL * kGdnVHeads * kGdnHeadDim * sizeof(float));
+    const uint64_t off_gdn_k_rep       = alloc(30ULL * 4ULL * kGdnVHeads * kGdnHeadDim * sizeof(float));
+    const uint64_t off_gdn_v_rep       = alloc(30ULL * 4ULL * kGdnVHeads * kGdnHeadDim * sizeof(float));
+    const uint64_t off_gdn_dec_rep     = alloc(30ULL * 4ULL * kGdnVHeads * sizeof(float));
+    const uint64_t off_gdn_bet_rep     = alloc(30ULL * 4ULL * kGdnVHeads * sizeof(float));
+
+    off_ple_conv_[0]                   = alloc(kKvcEngramConv1dBytes);
+    off_ple_conv_[1]                   = alloc(kKvcEngramConv1dBytes);
+    off_ple_conv_rep_                  = alloc(3ULL * 8192ULL * sizeof(float));
+
+    off_kv_page_table_                 = alloc(sizeof(Q4QsaKvPageBdaTable));
+    off_idx_page_table_                = alloc(sizeof(Q4QsaIdxPageBdaTable));
+    off_qsa_tail_[0]                   = alloc(kKvcQsaIdxTailBytes);
+    off_qsa_tail_[1]                   = alloc(kKvcQsaIdxTailBytes);
+    off_qsa_tail_rep_                  = alloc(kNumTotalQsaLayers * 3ULL * kIndexerHeadDim * sizeof(float));
+
+    // Per-step activations & scratch
+    const uint64_t off_x_stream        = alloc(4ULL * 4ULL * kHiddenDim * sizeof(float));
+    const uint64_t off_h_norm          = alloc(4ULL * 4ULL * kHiddenDim * sizeof(float));
+    const uint64_t off_hc_z256         = alloc(4ULL * kHcLowRank * sizeof(float));
+    const uint64_t off_hc_wup_out      = alloc(4ULL * 4ULL * kHiddenDim * sizeof(float));
+    const uint64_t off_hc_inj_attn     = alloc(4ULL * 4ULL * sizeof(float));
+    const uint64_t off_hc_inj_mlp0     = alloc(4ULL * 4ULL * sizeof(float));
+    const uint64_t off_hc_inj_mlp1     = alloc(4ULL * 4ULL * sizeof(float));
+    const uint64_t off_hc_mixed        = alloc(4ULL * kHiddenDim * sizeof(float));
+    const uint64_t off_mixer_out       = alloc(4ULL * kHiddenDim * sizeof(float));
+
+    const uint64_t off_gdn_qkv         = alloc(4ULL * 12288ULL * sizeof(float));
+    const uint64_t off_gdn_z           = alloc(4ULL * 4096ULL * sizeof(float));
+    const uint64_t off_gdn_a           = alloc(4ULL * 64ULL * sizeof(float));
+    const uint64_t off_gdn_b           = alloc(4ULL * 32ULL * sizeof(float));
+    const uint64_t off_gdn_conv_out    = alloc(4ULL * 8192ULL * sizeof(float));
+    const uint64_t off_gdn_o           = alloc(4ULL * 4096ULL * sizeof(float));
+
+    const uint64_t off_qsa_q_gate      = alloc(4ULL * 9856ULL * sizeof(float));
+    const uint64_t off_qsa_k           = alloc(4ULL * 512ULL * sizeof(float));
+    const uint64_t off_qsa_v           = alloc(4ULL * 512ULL * sizeof(float));
+    const uint64_t off_qsa_idx_qk      = alloc(4ULL * 640ULL * sizeof(float));
+    const uint64_t off_qsa_q_rot       = alloc(4ULL * 16ULL * 256ULL * sizeof(float));
+    const uint64_t off_qsa_idx_q_rot   = alloc(4ULL * 4ULL * 128ULL * sizeof(float));
+    const uint64_t off_qsa_idx_scores  = alloc(4ULL * 66048ULL * sizeof(uint32_t));
+    const uint64_t off_qsa_idx_hist    = alloc(4ULL * 2048ULL * sizeof(uint32_t));
+    const uint64_t off_qsa_top512      = alloc(4ULL * 512ULL * sizeof(uint32_t));
+    const uint64_t off_qsa_splitk_out  = alloc(4ULL * 16ULL * 64ULL * 256ULL * sizeof(float));
+    const uint64_t off_qsa_splitk_lse  = alloc(4ULL * 16ULL * 64ULL * 2ULL * sizeof(float));
+    const uint64_t off_qsa_attn_out    = alloc(4ULL * 4096ULL * sizeof(float));
+
+    const uint64_t off_ple_key         = alloc(4ULL * 10240ULL * sizeof(float));
+    const uint64_t off_ple_val         = alloc(4ULL * 2048ULL * sizeof(float));
+
+    const uint64_t off_rtr_logits      = alloc(4ULL * kExpertsPerLayer * sizeof(float));
+    const uint64_t off_shared_gate     = alloc(4ULL * sizeof(float));
+    const uint64_t off_rplan0          = alloc(sizeof(Q4RoutingPlan));
+    const uint64_t off_rplan1          = alloc(sizeof(Q4RoutingPlan));
+    const uint64_t off_moe_gu          = alloc(kRoutingTotalSlots * 4ULL * kMoeInterDim * sizeof(float));
+    const uint64_t off_moe_down        = alloc(kRoutingTotalSlots * 4ULL * kHiddenDim * sizeof(float));
+
+    const uint64_t off_h_final         = alloc(4ULL * kHiddenDim * sizeof(float));
+    off_lm_logits_                     = alloc(4ULL * kVocabSize * sizeof(float));
+    const uint64_t off_lm_pvals        = alloc(4ULL * kLmHeadStage1Wgs * sizeof(float));
+    const uint64_t off_lm_pids         = alloc(4ULL * kLmHeadStage1Wgs * sizeof(uint32_t));
+
+    const uint64_t off_mtp_n_emb       = alloc(4ULL * kHiddenDim * sizeof(float));
+    const uint64_t off_mtp_n_hid       = alloc(4ULL * 4ULL * kHiddenDim * sizeof(float));
+    const uint64_t off_mtp_fc_emb      = alloc(4ULL * kHiddenDim * sizeof(float));
+    const uint64_t off_mtp_fc_hid      = alloc(4ULL * kHiddenDim * sizeof(float));
+    const uint64_t off_mtp_x           = alloc(4ULL * 4ULL * kHiddenDim * sizeof(float));
+
+    st = create_vram_buf(cur, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &scratch_buf_, err);
+    if (!is_ok(st)) return st;
+
+    const uint64_t sb = scratch_buf_.bda;
+    rt_bdas_ = {};
+    rt_bdas_.rebar_bda              = rebar_.bda();
+    rt_bdas_.ert_bda                = sb + off_ert_mirror_;
+    rt_bdas_.runtime_state_bda      = sb + off_rt_state;
+    rt_bdas_.indirect_block_bda     = sb + off_indirect_block_;
+    rt_bdas_.indirect_block_buffer  = scratch_buf_.buf;
+    rt_bdas_.indirect_block_offset  = off_indirect_block_;
+
+    rt_bdas_.gdn_s_state_bda[0]     = gdn_s_buf_[0].bda;
+    rt_bdas_.gdn_s_state_bda[1]     = gdn_s_buf_[1].bda;
+    rt_bdas_.gdn_conv_state_bda[0]  = sb + off_gdn_conv_[0];
+    rt_bdas_.gdn_conv_state_bda[1]  = sb + off_gdn_conv_[1];
+    rt_bdas_.gdn_conv_replay_bda    = sb + off_gdn_conv_rep_;
+    rt_bdas_.gdn_q_replay_bda       = sb + off_gdn_q_rep;
+    rt_bdas_.gdn_k_replay_bda       = sb + off_gdn_k_rep;
+    rt_bdas_.gdn_v_replay_bda       = sb + off_gdn_v_rep;
+    rt_bdas_.gdn_decay_replay_bda   = sb + off_gdn_dec_rep;
+    rt_bdas_.gdn_beta_replay_bda    = sb + off_gdn_bet_rep;
+
+    rt_bdas_.ple_conv_state_bda[0]  = sb + off_ple_conv_[0];
+    rt_bdas_.ple_conv_state_bda[1]  = sb + off_ple_conv_[1];
+    rt_bdas_.ple_conv_replay_bda    = sb + off_ple_conv_rep_;
+
+    rt_bdas_.qsa_kv_pool_bda        = arena_.kv_slab_bda(0u);
+    rt_bdas_.qsa_idx_pool_bda       = arena_.idx_slab_bda(0u);
+    rt_bdas_.qsa_kv_page_table_bda  = sb + off_kv_page_table_;
+    rt_bdas_.qsa_idx_page_table_bda = sb + off_idx_page_table_;
+    rt_bdas_.qsa_kv_page_table_stride  = kQsaKvMaxPagesPerLayer;
+    rt_bdas_.qsa_idx_page_table_stride = kQsaIdxMaxPagesPerLayer;
+    rt_bdas_.qsa_tail_state_bda[0]  = sb + off_qsa_tail_[0];
+    rt_bdas_.qsa_tail_state_bda[1]  = sb + off_qsa_tail_[1];
+    rt_bdas_.qsa_tail_replay_bda    = sb + off_qsa_tail_rep_;
+
+    rt_bdas_.x_stream_bda           = sb + off_x_stream;
+    rt_bdas_.h_norm_bda             = sb + off_h_norm;
+    rt_bdas_.hc_z256_bda            = sb + off_hc_z256;
+    rt_bdas_.hc_wup_out_bda         = sb + off_hc_wup_out;
+    rt_bdas_.hc_inj_attn_bda        = sb + off_hc_inj_attn;
+    rt_bdas_.hc_inj_mlp_bda[0]      = sb + off_hc_inj_mlp0;
+    rt_bdas_.hc_inj_mlp_bda[1]      = sb + off_hc_inj_mlp1;
+    rt_bdas_.hc_mixed_bda           = sb + off_hc_mixed;
+    rt_bdas_.mixer_out_bda          = sb + off_mixer_out;
+
+    rt_bdas_.gdn_qkv_bda            = sb + off_gdn_qkv;
+    rt_bdas_.gdn_z_bda              = sb + off_gdn_z;
+    rt_bdas_.gdn_a_bda              = sb + off_gdn_a;
+    rt_bdas_.gdn_b_bda              = sb + off_gdn_b;
+    rt_bdas_.gdn_conv_out_bda       = sb + off_gdn_conv_out;
+    rt_bdas_.gdn_o_bda              = sb + off_gdn_o;
+
+    rt_bdas_.qsa_q_gate_bda         = sb + off_qsa_q_gate;
+    rt_bdas_.qsa_k_bda              = sb + off_qsa_k;
+    rt_bdas_.qsa_v_bda              = sb + off_qsa_v;
+    rt_bdas_.qsa_idx_qk_bda         = sb + off_qsa_idx_qk;
+    rt_bdas_.qsa_q_rot_bda          = sb + off_qsa_q_rot;
+    rt_bdas_.qsa_idx_q_rot_bda      = sb + off_qsa_idx_q_rot;
+    rt_bdas_.qsa_idx_scores_bda     = sb + off_qsa_idx_scores;
+    rt_bdas_.qsa_idx_hist_bda       = sb + off_qsa_idx_hist;
+    rt_bdas_.qsa_top512_bda         = sb + off_qsa_top512;
+    rt_bdas_.qsa_splitk_out_bda     = sb + off_qsa_splitk_out;
+    rt_bdas_.qsa_splitk_lse_bda     = sb + off_qsa_splitk_lse;
+    rt_bdas_.qsa_attn_out_bda       = sb + off_qsa_attn_out;
+
+    rt_bdas_.ple_key_bda            = sb + off_ple_key;
+    rt_bdas_.ple_val_bda            = sb + off_ple_val;
+
+    rt_bdas_.router_logits_bda      = sb + off_rtr_logits;
+    rt_bdas_.shared_gate_bda        = sb + off_shared_gate;
+    rt_bdas_.routing_plan_bda[0]    = sb + off_rplan0;
+    rt_bdas_.routing_plan_bda[1]    = sb + off_rplan1;
+    rt_bdas_.moe_gate_up_bda        = sb + off_moe_gu;
+    rt_bdas_.moe_down_partials_bda  = sb + off_moe_down;
+
+    rt_bdas_.h_final_bda            = sb + off_h_final;
+    rt_bdas_.lm_logits_bda          = sb + off_lm_logits_;
+    rt_bdas_.lm_partial_vals_bda    = sb + off_lm_pvals;
+    rt_bdas_.lm_partial_ids_bda     = sb + off_lm_pids;
+
+    rt_bdas_.mtp_norm_embed_bda     = sb + off_mtp_n_emb;
+    rt_bdas_.mtp_norm_hidden_bda    = sb + off_mtp_n_hid;
+    rt_bdas_.mtp_fc_embed_bda       = sb + off_mtp_fc_emb;
+    rt_bdas_.mtp_fc_hidden_bda      = sb + off_mtp_fc_hid;
+    rt_bdas_.mtp_x_stream_bda       = sb + off_mtp_x;
+
+    // Populate 11-layer QSA KV & FP8 indexer BDA page tables
+    auto* kv_tbl  = new Q4QsaKvPageBdaTable();
+    auto* idx_tbl = new Q4QsaIdxPageBdaTable();
+    std::memset(kv_tbl, 0, sizeof(*kv_tbl));
+    std::memset(idx_tbl, 0, sizeof(*idx_tbl));
+
+    const uint32_t kv_pages_per_main  = (arena_.qsa_kv_slab_count() * kQsaKvPagesPerSlab) / kNumMainQsaLayers;
+    const uint32_t idx_pages_per_main = (arena_.qsa_idx_slab_count() * kQsaIdxPagesPerSlab) / kNumMainQsaLayers;
+
+    uint32_t global_kv_page = 0u;
+    uint32_t global_idx_page = 0u;
+    for (uint32_t ql = 0u; ql < kNumMainQsaLayers; ++ql) {
+        const uint32_t kv_cnt = std::min(kv_pages_per_main, kQsaKvMaxPagesPerLayer);
+        for (uint32_t p = 0u; p < kv_cnt; ++p) {
+            const uint32_t slab = global_kv_page / kQsaKvPagesPerSlab;
+            const uint32_t in_s = global_kv_page % kQsaKvPagesPerSlab;
+            kv_tbl->bda[ql][p]  = arena_.kv_slab_bda(slab) + static_cast<uint64_t>(in_s) * kQsaKvPageBytes;
+            ++global_kv_page;
+        }
+        const uint32_t idx_cnt = std::min(idx_pages_per_main, kQsaIdxMaxPagesPerLayer);
+        for (uint32_t p = 0u; p < idx_cnt; ++p) {
+            const uint32_t slab = global_idx_page / kQsaIdxPagesPerSlab;
+            const uint32_t in_s = global_idx_page % kQsaIdxPagesPerSlab;
+            idx_tbl->bda[ql][p] = arena_.idx_slab_bda(slab) + static_cast<uint64_t>(in_s) * kQsaIdxPageBytes;
+            ++global_idx_page;
+        }
+    }
+
+    if (has_mtp && mtp_qsa_kv_buf_.bda != 0ULL) {
+        const uint32_t mtp_kv_slabs  = static_cast<uint32_t>(mtp_qsa_kv_buf_.bytes / kQsaSlabBytes);
+        const uint32_t mtp_idx_slabs = static_cast<uint32_t>(mtp_qsa_idx_buf_.bytes / kQsaSlabBytes);
+        const uint32_t kv_cnt  = std::min(mtp_kv_slabs * kQsaKvPagesPerSlab, kQsaKvMaxPagesPerLayer);
+        const uint32_t idx_cnt = std::min(mtp_idx_slabs * kQsaIdxPagesPerSlab, kQsaIdxMaxPagesPerLayer);
+        for (uint32_t p = 0u; p < kv_cnt; ++p) {
+            const uint32_t slab = p / kQsaKvPagesPerSlab;
+            const uint32_t in_s = p % kQsaKvPagesPerSlab;
+            kv_tbl->bda[10u][p] = mtp_qsa_kv_buf_.bda +
+                                  static_cast<uint64_t>(slab) * kQsaSlabBytes +
+                                  static_cast<uint64_t>(in_s) * kQsaKvPageBytes;
+        }
+        for (uint32_t p = 0u; p < idx_cnt; ++p) {
+            const uint32_t slab = p / kQsaIdxPagesPerSlab;
+            const uint32_t in_s = p % kQsaIdxPagesPerSlab;
+            idx_tbl->bda[10u][p] = mtp_qsa_idx_buf_.bda +
+                                   static_cast<uint64_t>(slab) * kQsaSlabBytes +
+                                   static_cast<uint64_t>(in_s) * kQsaIdxPageBytes;
+        }
+    }
+
+    st = zero_vram_buf(scratch_buf_, err);
+    if (is_ok(st)) {
+        st = upload_to_vram(kv_tbl, sizeof(*kv_tbl), scratch_buf_.buf, off_kv_page_table_, err);
+    }
+    if (is_ok(st)) {
+        st = upload_to_vram(idx_tbl, sizeof(*idx_tbl), scratch_buf_.buf, off_idx_page_table_, err);
+    }
+    delete kv_tbl;
+    delete idx_tbl;
+    return st;
+}
+
+Q4Status DecodeScheduler::load_experts_into_vram_and_ram(const DecodeSchedulerInitParams& params, std::string* err) {
+    const auto& hdr      = q4k_.header();
+    const auto& sindex   = q4k_.slot_index();
+    const uint32_t num_l = hdr.num_layers;
+    const uint32_t hot_cap = arena_.hot_expert_slot_count();
+
+    const Q4Error einit = ert_.init_from_q4k_index(sindex, num_l);
+    if (einit != Q4Error::OK) {
+        if (err) *err = "ErtTable::init_from_q4k_index failed";
+        return to_q4_status(einit);
+    }
+
+    // Partition experts: boundary (L0,L1,L38,L39) MUST be VRAM PINNED (HQ-3);
+    // interior experts sorted by imatrix_priority fill remaining VRAM hot slots,
+    // then remaining interior experts go to 3.5-bpw Cold RAM (0 disk experts in Headless!).
+    std::vector<uint32_t> boundary_flats;
+    std::vector<uint32_t> interior_flats;
+    boundary_flats.reserve(kBoundaryExpertCount);
+    interior_flats.reserve(kInteriorExpertCount);
+
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(sindex.size()); ++i) {
+        if (is_boundary_layer(sindex[i].layer_id, num_l)) {
+            boundary_flats.push_back(i);
+        } else {
+            interior_flats.push_back(i);
+        }
+    }
+
+    std::stable_sort(interior_flats.begin(), interior_flats.end(),
+                     [&](uint32_t a, uint32_t b) {
+                         return sindex[a].imatrix_priority > sindex[b].imatrix_priority;
+                     });
+
+    if (boundary_flats.size() > hot_cap) {
+        if (err) *err = "HQ-3 violation: VramArena hot slots < boundary expert count";
+        return Q4Status::BOUNDARY_RESIDENCY_VIOLATION;
+    }
+
+    const uint32_t interior_vram_count =
+        std::min<uint32_t>(static_cast<uint32_t>(interior_flats.size()),
+                           hot_cap - static_cast<uint32_t>(boundary_flats.size()));
+    const uint32_t interior_rem_count =
+        static_cast<uint32_t>(interior_flats.size()) - interior_vram_count;
+
+    // Determine Cold 3.5-bpw RAM pool size (zero VRAM/RAM duplication: only non-VRAM interior experts):
+    // - Headless holds ALL remaining interior experts (0 disk experts).
+    // - Wayland dynamically sizes from live MemAvailable minus 2.5 GiB desktop headroom (capped at 7,200
+    //   non-VRAM slots so vm_swap == 0 KiB while still genuinely exercising LOC_DISK_ONLY!).
+    const bool is_wayland = (cfg_.profile == Q4RuntimeProfile::WAYLAND_32K);
+    uint32_t max_ram_slots = interior_rem_count;
+    if (params.force_uniform_4p5_cpu) {
+        max_ram_slots = 0u;
+    } else if (is_wayland) {
+        const MeminfoSnapshot live_mi = sample_meminfo();
+        const uint64_t avail_bytes    = live_mi.mem_available_kib * 1024ULL;
+        const uint64_t reserve_bytes  = 2560ULL * kMiB; // >= 2.5 GiB desktop headroom
+        uint32_t dyn_wl_slots = 4189u;
+        if (avail_bytes > reserve_bytes) {
+            dyn_wl_slots = static_cast<uint32_t>((avail_bytes - reserve_bytes) / kSlot3p5Bytes);
+        }
+        max_ram_slots = std::min(dyn_wl_slots, 7200u);
+    }
+    const uint32_t ram_slot_count = std::min(interior_rem_count, max_ram_slots);
+
+    const uint32_t num_slices = (ram_slot_count > 0u)
+                                    ? ((ram_slot_count + io::kSlots3p5Per1GiBSlice - 1u) / io::kSlots3p5Per1GiBSlice)
+                                    : 1u;
+    io::UringPoolConfig ucfg{};
+    ucfg.num_slices     = num_slices;
+    ucfg.slice_bytes    = (ram_slot_count > 0u) ? io::kUringSliceMaxBytes : (16ULL * kMiB);
+    ucfg.slot_format    = Q4ExpertFormatId::Q3_SYM_E4M3;
+    ucfg.prefer_hugetlb = true;
+    ucfg.init_rings     = true;
+    Q4Status st = uring_pool_.init(ucfg, err);
+    if (!is_ok(st)) return st;
+
+    // Upload Hot 4.5-bpw VRAM experts (boundary + top imatrix interior)
+    void* raw_4p5 = nullptr;
+    if (posix_memalign(&raw_4p5, kPageAlignBytes, kSlot4p5Bytes) != 0 || raw_4p5 == nullptr) {
+        return Q4Status::OUT_OF_MEMORY;
+    }
+    auto* slot_4p5 = reinterpret_cast<Q4Nvfp4ExpertSlot*>(raw_4p5);
+
+    uint32_t next_vram_slot = 0u;
+    auto load_vram_expert = [&](uint32_t flat_idx, bool is_bnd) -> Q4Status {
+        const auto& se = sindex[flat_idx];
+        const Q4Status rst = q4k_.read_slot_4p5(flat_idx, slot_4p5, false, err);
+        if (!is_ok(rst)) return rst;
+        const uint64_t dst_off = arena_.expert_slot_offset(next_vram_slot);
+        const Q4Status ust = upload_to_vram(slot_4p5, kSlot4p5Bytes, arena_.buffer(), dst_off, err);
+        if (!is_ok(ust)) return ust;
+
+        const Q4Error ee = ert_.set_entry(
+            se.layer_id, se.expert_id,
+            Q4ExpertTier::LOC_VRAM_SLOT,
+            is_bnd ? Q4ErtLockState::PINNED : Q4ErtLockState::UNLOCKED,
+            static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW),
+            is_bnd,
+            next_vram_slot,
+            kErtInvalidRamSlot,
+            nullptr,
+            num_l);
+        if (ee != Q4Error::OK) return to_q4_status(ee);
+        ++next_vram_slot;
+        return Q4Status::OK;
+    };
+
+    for (uint32_t flat : boundary_flats) {
+        st = load_vram_expert(flat, true);
+        if (!is_ok(st)) { std::free(raw_4p5); return st; }
+    }
+    for (uint32_t i = 0u; i < interior_vram_count; ++i) {
+        st = load_vram_expert(interior_flats[i], false);
+        if (!is_ok(st)) { std::free(raw_4p5); return st; }
+    }
+    std::free(raw_4p5);
+
+    // Load Cold 3.5-bpw interior experts directly into UringPool slices
+    uint32_t next_ram_slot = 0u;
+    for (uint32_t i = interior_vram_count; i < interior_vram_count + ram_slot_count; ++i) {
+        const uint32_t flat = interior_flats[i];
+        const auto& se = sindex[flat];
+        void* ram_ptr = uring_pool_.slot_ptr(next_ram_slot);
+        if (ram_ptr == nullptr) break;
+
+        st = q4k_.read_slot_3p5(flat, reinterpret_cast<Q4Cold3p5ExpertSlot*>(ram_ptr), false, err);
+        if (!is_ok(st)) return st;
+
+        const Q4Error ee = ert_.set_entry(
+            se.layer_id, se.expert_id,
+            Q4ExpertTier::LOC_RAM_SLOT,
+            Q4ErtLockState::UNLOCKED,
+            static_cast<uint8_t>(Q4ExpertFormatId::Q3_SYM_E4M3),
+            false,
+            kErtInvalidVramSlot,
+            next_ram_slot,
+            ram_ptr,
+            num_l);
+        if (ee != Q4Error::OK) return to_q4_status(ee);
+        ++next_ram_slot;
+    }
+
+    (void)params;
+    return sync_ert_to_gpu(err);
+}
+
+Q4Status DecodeScheduler::sync_ert_to_gpu(std::string* err) {
+    return upload_to_vram(&ert_.raw_table(), kErtTableBytes, scratch_buf_.buf, off_ert_mirror_, err);
+}
+
+Q4Status DecodeScheduler::reset_sequence(std::string* err) {
+    if (!initialized_) return Q4Status::INVALID_ARGUMENT;
+
+    Q4Status st = zero_vram_buf(gdn_s_buf_[0], err);
+    if (!is_ok(st)) return st;
+    if (gdn_s_buf_[1].buf != gdn_s_buf_[0].buf) {
+        st = zero_vram_buf(gdn_s_buf_[1], err);
+        if (!is_ok(st)) return st;
+    }
+
+    // Zero persistent conv/PLE/QSA-tail ping-pong + replay regions inside scratch_buf_
+    VkDevice dev = vk_.device();
+    vkResetCommandBuffer(cmd_, 0u);
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+
+    vkCmdFillBuffer(cmd_, scratch_buf_.buf, off_gdn_conv_[0], kKvcGdnConv1dBytes, 0u);
+    vkCmdFillBuffer(cmd_, scratch_buf_.buf, off_gdn_conv_[1], kKvcGdnConv1dBytes, 0u);
+    vkCmdFillBuffer(cmd_, scratch_buf_.buf, off_gdn_conv_rep_, kKvcGdnConv1dBytes, 0u);
+    vkCmdFillBuffer(cmd_, scratch_buf_.buf, off_ple_conv_[0], kKvcEngramConv1dBytes, 0u);
+    vkCmdFillBuffer(cmd_, scratch_buf_.buf, off_ple_conv_[1], kKvcEngramConv1dBytes, 0u);
+    vkCmdFillBuffer(cmd_, scratch_buf_.buf, off_ple_conv_rep_, 3ULL * 8192ULL * sizeof(float), 0u);
+    vkCmdFillBuffer(cmd_, scratch_buf_.buf, off_qsa_tail_[0], kKvcQsaIdxTailBytes, 0u);
+    vkCmdFillBuffer(cmd_, scratch_buf_.buf, off_qsa_tail_[1], kKvcQsaIdxTailBytes, 0u);
+    vkCmdFillBuffer(cmd_, scratch_buf_.buf, off_qsa_tail_rep_,
+                    kNumTotalQsaLayers * 3ULL * kIndexerHeadDim * sizeof(float), 0u);
+
+    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+    vkResetFences(dev, 1u, &fence_);
+    VkSubmitInfo si{};
+    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers    = &cmd_;
+    if (vkQueueSubmit(vk_.compute_queue(), 1u, &si, fence_) != VK_SUCCESS ||
+        vkWaitForFences(dev, 1u, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    seq_len_              = 0u;
+    gdn_state_buf_idx_    = 0u;
+    mtp_used_since_reset_ = false;
+    engram_ctx_[0]        = kEosTokenId;
+    engram_ctx_[1]        = kEosTokenId;
+    token_history_.clear();
+    promo_.reset_all();
+    return Q4Status::OK;
+}
+
+void DecodeScheduler::commit_tokens(const uint32_t* token_ids, uint32_t count) noexcept {
+    if (token_ids == nullptr || count == 0u) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t tid = token_ids[i];
+        token_history_.push_back(tid);
+        if (tid == kEosTokenId) {
+            engram_ctx_[0] = kEosTokenId;
+            engram_ctx_[1] = kEosTokenId;
+        } else {
+            engram_ctx_[0] = engram_ctx_[1];
+            engram_ctx_[1] = tid;
+        }
+    }
+    seq_len_ += count;
+    for (uint32_t i = 0u; i < count; ++i) {
+        promo_.on_token_complete();
+    }
+}
+
+uint64_t DecodeScheduler::query_process_vm_swap_kib() noexcept {
+    std::ifstream ifs("/proc/self/status");
+    if (!ifs) return 0ULL;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.rfind("VmSwap:", 0u) == 0u) {
+            const char* p = line.c_str() + 7u;
+            while (*p == ' ' || *p == '\t') ++p;
+            return static_cast<uint64_t>(std::strtoull(p, nullptr, 10));
+        }
+    }
+    return 0ULL;
+}
+
+GpuDpmStatus DecodeScheduler::query_gpu_dpm_status(const std::string& drm_card_path) {
+    GpuDpmStatus out{};
+    out.drm_device_path = drm_card_path;
+    auto read_trimmed = [](const std::string& p) -> std::string {
+        std::ifstream f(p);
+        if (!f) return "unavailable";
+        std::string s;
+        std::getline(f, s);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+        return s;
+    };
+    auto read_active_dpm = [](const std::string& p) -> std::string {
+        std::ifstream f(p);
+        if (!f) return "unavailable";
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.find('*') != std::string::npos) {
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) {
+                    line.pop_back();
+                }
+                return line;
+            }
+        }
+        return "unknown";
+    };
+    out.perf_level  = read_trimmed(drm_card_path + "/power_dpm_force_performance_level");
+    out.sclk_active = read_active_dpm(drm_card_path + "/pp_dpm_sclk");
+    out.mclk_active = read_active_dpm(drm_card_path + "/pp_dpm_mclk");
+    return out;
+}
+
+void DecodeScheduler::service_cpu_moe_request(uint32_t req_seq) noexcept {
+    _mm_lfence();
+    Q4RebarMailbox* mb = rebar_.mailbox();
+    const uint32_t raw_misses = static_cast<const volatile uint32_t&>(mb->ctrl.num_misses);
+    const uint32_t raw_m      = static_cast<const volatile uint32_t&>(mb->ctrl.active_m);
+    const uint32_t num_misses = std::min(raw_misses, kRebarMaxMisses);
+    const uint32_t active_m   = std::clamp(raw_m, 1u, kRebarMaxM);
+    const uint32_t num_layers = q4k_.header().num_layers;
+
+    for (uint32_t m = 0u; m < active_m; ++m) {
+        std::memcpy(cpu_x_cache_[m], mb->gpu_to_cpu_x[m], kHiddenDim * sizeof(float));
+        std::memset(cpu_accum_[m], 0, kHiddenDim * sizeof(float));
+    }
+
+    struct GroupedMiss {
+        uint32_t layer_id  = 0u;
+        uint32_t expert_id = 0u;
+        uint8_t  format_id = 0u;
+        uint32_t m_count   = 0u;
+        uint32_t m_idx[kRebarMaxM]{};
+        uint32_t miss_idx[kRebarMaxM]{};
+    };
+
+    // Per-(token_m, topk_slot) lookup for canonical k=0..7 FP32 summation order (0-ULP vs M=1!)
+    uint32_t canonical_miss_idx[kRebarMaxM][kTopK];
+    float    canonical_weight[kRebarMaxM][kTopK]{};
+    for (uint32_t m = 0u; m < kRebarMaxM; ++m) {
+        for (uint32_t k = 0u; k < kTopK; ++k) {
+            canonical_miss_idx[m][k] = UINT32_MAX;
+        }
+    }
+
+    GroupedMiss groups[kRebarMaxMisses]{};
+    uint32_t num_groups = 0u;
+
+    for (uint32_t i = 0u; i < num_misses; ++i) {
+        const Q4RebarMissDesc desc = mb->misses[i];
+        const uint32_t expert_id   = desc.packed_meta & 0xFFu;
+        const uint32_t layer_id    = (desc.packed_meta >> 8u) & 0xFFu;
+        const uint32_t token_m     = (desc.packed_meta >> 16u) & 0xFu;
+        const uint32_t topk_slot   = (desc.packed_meta >> 20u) & 0xFu;
+        const uint8_t  fmt_id      = rebar_miss_format_id(desc.ram_slot_and_fmt);
+        if (token_m >= active_m) continue;
+
+        if (is_boundary_layer(layer_id, num_layers)) {
+            ++telemetry_.boundary_cpu_misses;
+        } else {
+            ++telemetry_.interior_cpu_misses;
+        }
+        ++telemetry_.total_cpu_misses;
+
+        if (topk_slot < kTopK) {
+            canonical_miss_idx[token_m][topk_slot] = i;
+            canonical_weight[token_m][topk_slot]   = desc.router_weight;
+        }
+
+        uint32_t g_idx = num_groups;
+        for (uint32_t g = 0u; g < num_groups; ++g) {
+            if (groups[g].layer_id == layer_id && groups[g].expert_id == expert_id) {
+                g_idx = g;
+                break;
+            }
+        }
+        if (g_idx == num_groups) {
+            groups[g_idx].layer_id  = layer_id;
+            groups[g_idx].expert_id = expert_id;
+            groups[g_idx].format_id = fmt_id;
+            groups[g_idx].m_count   = 0u;
+            ++num_groups;
+        }
+        if (groups[g_idx].m_count < kRebarMaxM) {
+            const uint32_t s = groups[g_idx].m_count++;
+            groups[g_idx].m_idx[s]    = token_m;
+            groups[g_idx].miss_idx[s] = i;
+        }
+    }
+
+    uint32_t status = 0u;
+    uint32_t eval_count = 0u;
+
+    // Partition misses into RAM-resident (5-core cooperative AVX2) vs LOC_DISK_ONLY (5-worker parallel pread+AVX2)
+    uint32_t disk_group_indices[kRebarMaxMisses]{};
+    uint32_t num_disk_groups = 0u;
+
+    for (uint32_t g = 0u; g < num_groups; ++g) {
+        const auto& grp = groups[g];
+        void* slot_ptr = ert_.ram_slot_ptr(grp.layer_id, grp.expert_id);
+        if (slot_ptr == nullptr) {
+            disk_group_indices[num_disk_groups++] = g;
+            continue;
+        }
+
+        const int m_eff = static_cast<int>(grp.m_count);
+        for (uint32_t k = 0u; k < grp.m_count; ++k) {
+            std::memcpy(cpu_x_sub_[k], cpu_x_cache_[grp.m_idx[k]], kHiddenDim * sizeof(float));
+        }
+
+        if (grp.format_id == static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW)) {
+            cpu::avx2_nvfp4_expert_swiglu(
+                workers_, *reinterpret_cast<const Q4Nvfp4ExpertSlot*>(slot_ptr),
+                &cpu_x_sub_[0][0], m_eff, &cpu_mid_scratch_[0][0], &cpu_y_sub_[0][0]);
+        } else {
+            cpu::avx2_cold3p5_expert_swiglu(
+                workers_, *reinterpret_cast<const Q4Cold3p5ExpertSlot*>(slot_ptr),
+                &cpu_x_sub_[0][0], m_eff, &cpu_mid_scratch_[0][0], &cpu_y_sub_[0][0]);
+        }
+
+        for (uint32_t k = 0u; k < grp.m_count; ++k) {
+            std::memcpy(cpu_miss_out_[grp.miss_idx[k]], cpu_y_sub_[k], kHiddenDim * sizeof(float));
+        }
+        ++eval_count;
+    }
+
+    // Honest parallel LOC_DISK_ONLY / uniform-4.5 evaluation across all 5 pinned workers (ZERO silent skips!)
+    if (num_disk_groups > 0u) {
+        telemetry_.total_disk_misses += num_disk_groups;
+
+        struct DiskEvalCtx {
+            DecodeScheduler* self;
+            const GroupedMiss* groups;
+            const uint32_t* disk_indices;
+            uint32_t num_disk;
+            uint32_t num_layers;
+            std::atomic<uint32_t> err_flag{0u};
+        };
+
+        DiskEvalCtx dctx{this, groups, disk_group_indices, num_disk_groups, num_layers, {0u}};
+        auto disk_worker = [](int tid, int num_workers, void* raw) {
+            auto* ctx = static_cast<DiskEvalCtx*>(raw);
+            auto* self = ctx->self;
+            const uint32_t widx = static_cast<uint32_t>(tid) % kDiskBounceWorkers;
+            alignas(64) float local_x[kRebarMaxM][kHiddenDim];
+            alignas(64) float local_y[kRebarMaxM][kHiddenDim];
+
+            for (uint32_t idx = static_cast<uint32_t>(tid); idx < ctx->num_disk; idx += static_cast<uint32_t>(num_workers)) {
+                const auto& grp = ctx->groups[ctx->disk_indices[idx]];
+                const int m_eff = static_cast<int>(grp.m_count);
+                for (uint32_t k = 0u; k < grp.m_count; ++k) {
+                    std::memcpy(local_x[k], self->cpu_x_cache_[grp.m_idx[k]], kHiddenDim * sizeof(float));
+                }
+
+                const uint32_t flat_idx = ert_flat_index(grp.layer_id, grp.expert_id);
+                const bool use_4p5 = self->force_uniform_4p5_cpu_ ||
+                                     is_boundary_layer(grp.layer_id, ctx->num_layers) ||
+                                     (grp.format_id == static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW));
+                bool ok = false;
+                if (use_4p5 && self->disk_bounce_4p5_[widx] != nullptr &&
+                    is_ok(self->q4k_.read_slot_4p5(flat_idx, self->disk_bounce_4p5_[widx], false))) {
+                    cpu::avx2_nvfp4_expert_swiglu_st(*self->disk_bounce_4p5_[widx], &local_x[0][0], m_eff, &local_y[0][0]);
+                    ok = true;
+                } else if (!use_4p5 && self->disk_bounce_3p5_[widx] != nullptr &&
+                           is_ok(self->q4k_.read_slot_3p5(flat_idx, self->disk_bounce_3p5_[widx], false))) {
+                    cpu::avx2_cold3p5_expert_swiglu_st(*self->disk_bounce_3p5_[widx], &local_x[0][0], m_eff, &local_y[0][0]);
+                    ok = true;
+                }
+
+                if (ok) {
+                    for (uint32_t k = 0u; k < grp.m_count; ++k) {
+                        std::memcpy(self->cpu_miss_out_[grp.miss_idx[k]], local_y[k], kHiddenDim * sizeof(float));
+                    }
+                } else {
+                    ctx->err_flag.store(1u, std::memory_order_relaxed);
+                    for (uint32_t k = 0u; k < grp.m_count; ++k) {
+                        std::memset(self->cpu_miss_out_[grp.miss_idx[k]], 0, kHiddenDim * sizeof(float));
+                    }
+                }
+            }
+        };
+
+        workers_.run_parallel(disk_worker, &dctx);
+        if (dctx.err_flag.load(std::memory_order_relaxed) != 0u) {
+            status = 1u;
+        }
+        eval_count += num_disk_groups;
+    }
+
+    // Canonical k=0..7 FP32 accumulation per token m -> 0-ULP identical to sequential M=1!
+    for (uint32_t m = 0u; m < active_m; ++m) {
+        float* dst = cpu_accum_[m];
+        for (uint32_t k = 0u; k < kTopK; ++k) {
+            const uint32_t mi = canonical_miss_idx[m][k];
+            if (mi == UINT32_MAX) continue;
+            const float w = canonical_weight[m][k];
+            const float* src = cpu_miss_out_[mi];
+            for (uint32_t d = 0u; d < kHiddenDim; ++d) {
+                dst[d] += w * src[d];
+            }
+        }
+        std::memcpy(mb->cpu_summed_partial[m], dst, kHiddenDim * sizeof(float));
+    }
+    _mm_sfence();
+    rebar_.signal_cpu_done(req_seq, eval_count, status);
+}
+
+Q4Status DecodeScheduler::submit_cb_and_serve_rebar(VkCommandBuffer cmd,
+                                                    bool run_engram_async,
+                                                    const uint32_t* engram_tokens,
+                                                    uint32_t active_m,
+                                                    uint32_t engram_target_seq,
+                                                    io::EngramFetchStats* out_engram_stats,
+                                                    bool* out_engram_done,
+                                                    std::string* err,
+                                                    double* out_engram_ms,
+                                                    double* out_cpu_ms,
+                                                    double* out_gpu_wait_ms) {
+    const auto sub_t0 = std::chrono::steady_clock::now();
+    VkDevice dev = vk_.device();
+    vkResetFences(dev, 1u, &fence_);
+    rebar_.mailbox()->ctrl.watchdog_tripped = REBAR_WD_OK;
+    _mm_sfence();
+
+    uint32_t last_req_seq = rebar_.read_gpu_req_seq();
+
+    VkSubmitInfo si{};
+    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers    = &cmd;
+    if (vkQueueSubmit(vk_.compute_queue(), 1u, &si, fence_) != VK_SUCCESS) {
+        if (err) *err = "DecodeScheduler: vkQueueSubmit failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    double engram_ms = 0.0;
+    double cpu_ms    = 0.0;
+
+    // Core-0 concurrent Engram fetch (hides behind Layer 0 on GPU!)
+    if (run_engram_async) {
+        const auto et0 = std::chrono::steady_clock::now();
+        io::EngramFetchStats stats{};
+        if (engram_.is_open() && uring_pool_.rings_initialized() && engram_tokens != nullptr) {
+            const Q4Status est = engram_.fetch_batch(
+                uring_pool_, engram_tokens, active_m, engram_ctx_,
+                rebar_.mailbox()->engram_l1_rows, nullptr, &stats, err);
+            rebar_.signal_engram_done(engram_target_seq, stats.unique_pages_read, stats.cache_hits,
+                                      is_ok(est) ? 0u : 1u);
+            telemetry_.engram_cache_hits   += stats.cache_hits;
+            telemetry_.engram_cache_misses += stats.cache_misses;
+            if (out_engram_stats != nullptr) *out_engram_stats = stats;
+            if (out_engram_done != nullptr)  *out_engram_done  = true;
+            if (!is_ok(est)) {
+                vkWaitForFences(dev, 1u, &fence_, VK_TRUE, UINT64_MAX);
+                return est;
+            }
+        } else {
+            std::memset(rebar_.mailbox()->engram_l1_rows, 0, sizeof(rebar_.mailbox()->engram_l1_rows));
+            rebar_.signal_engram_done(engram_target_seq, 0u, 0u, 0u);
+            if (out_engram_done != nullptr) *out_engram_done = true;
+        }
+        const auto et1 = std::chrono::steady_clock::now();
+        engram_ms = std::chrono::duration<double, std::milli>(et1 - et0).count();
+    }
+
+    // Core-0 non-blocking M_REBAR server loop interleaved with vkGetFenceStatus
+    while (vkGetFenceStatus(dev, fence_) == VK_NOT_READY) {
+        const uint32_t req = rebar_.read_gpu_req_seq();
+        if (req > last_req_seq) {
+            const auto ct0 = std::chrono::steady_clock::now();
+            service_cpu_moe_request(req);
+            const auto ct1 = std::chrono::steady_clock::now();
+            cpu_ms += std::chrono::duration<double, std::milli>(ct1 - ct0).count();
+            last_req_seq = req;
+        } else {
+            _mm_pause();
+        }
+    }
+
+    // Trailing drain check
+    const uint32_t trailing = rebar_.read_gpu_req_seq();
+    if (trailing > last_req_seq) {
+        const auto ct0 = std::chrono::steady_clock::now();
+        service_cpu_moe_request(trailing);
+        const auto ct1 = std::chrono::steady_clock::now();
+        cpu_ms += std::chrono::duration<double, std::milli>(ct1 - ct0).count();
+    }
+
+    const auto sub_t1 = std::chrono::steady_clock::now();
+    const double total_sub_ms = std::chrono::duration<double, std::milli>(sub_t1 - sub_t0).count();
+    const double gpu_wait_ms  = std::max(0.0, total_sub_ms - cpu_ms - engram_ms);
+    if (out_engram_ms != nullptr)   *out_engram_ms   += engram_ms;
+    if (out_cpu_ms != nullptr)      *out_cpu_ms      += cpu_ms;
+    if (out_gpu_wait_ms != nullptr) *out_gpu_wait_ms += gpu_wait_ms;
+
+    const uint32_t wd = rebar_.read_watchdog_tripped();
+    if (wd != REBAR_WD_OK) {
+        if (wd == REBAR_WD_ENGRAM_TIMEOUT) {
+            ++telemetry_.engram_watchdog_trips;
+            if (err) *err = "DecodeScheduler: REBAR_WD_ENGRAM_TIMEOUT";
+        } else {
+            ++telemetry_.moe_watchdog_trips;
+            if (err) *err = "DecodeScheduler: REBAR_WD_MOE_TIMEOUT";
+        }
+        return Q4Status::REBAR_WATCHDOG_TIMEOUT;
+    }
+    return Q4Status::OK;
+}
+
+void DecodeScheduler::update_telemetry_after_step(double step_ms,
+                                                  double max_block_ms,
+                                                  double engram_ms,
+                                                  double cpu_ms,
+                                                  double gpu_wait_ms,
+                                                  uint32_t active_m) noexcept {
+    ++telemetry_.steps_executed;
+    telemetry_.tokens_generated += active_m;
+    const double n = static_cast<double>(telemetry_.steps_executed);
+    telemetry_.avg_step_ms    = telemetry_.avg_step_ms    + (step_ms - telemetry_.avg_step_ms) / n;
+    telemetry_.engram_wait_ms = telemetry_.engram_wait_ms + (engram_ms - telemetry_.engram_wait_ms) / n;
+    telemetry_.cpu_compute_ms = telemetry_.cpu_compute_ms + (cpu_ms - telemetry_.cpu_compute_ms) / n;
+    telemetry_.gpu_wait_ms    = telemetry_.gpu_wait_ms    + (gpu_wait_ms - telemetry_.gpu_wait_ms) / n;
+    const double pure_gpu     = std::max(0.0, step_ms - cpu_ms);
+    telemetry_.pure_gpu_ms    = telemetry_.pure_gpu_ms    + (pure_gpu - telemetry_.pure_gpu_ms) / n;
+    if (telemetry_.avg_step_ms > 0.0) {
+        telemetry_.decode_tok_s = (static_cast<double>(telemetry_.tokens_generated) /
+                                   (telemetry_.avg_step_ms * n)) * 1000.0;
+    }
+    if (max_block_ms > telemetry_.max_wayland_block_ms) {
+        telemetry_.max_wayland_block_ms = max_block_ms;
+    }
+
+    // Pull per-layer VRAM hit / ResSkip counts from M_REBAR layer_log
+    const Q4RebarMailbox* mb = rebar_.mailbox();
+    const uint32_t nl = q4k_.header().num_layers;
+    for (uint32_t l = 0u; l < nl; ++l) {
+        telemetry_.total_vram_hits += mb->layer_log[l].vram_hits;
+        if (!is_boundary_layer(l, nl)) {
+            telemetry_.interior_vram_hits += mb->layer_log[l].vram_hits;
+        }
+        if (mb->layer_log[l].resskip_skipped > 0u) {
+            promo_.record_resskip_skipped(mb->layer_log[l].resskip_skipped);
+        }
+    }
+    telemetry_.skipped_disk_count   = promo_.stats().skipped_disk_count;
+    telemetry_.hq2_promo_violations = promo_.stats().hq2_violations_blocked;
+
+    const MeminfoSnapshot cur_mem = sample_meminfo();
+    telemetry_.cached_delta_mib =
+        static_cast<double>(static_cast<int64_t>(cur_mem.cached_kib) - static_cast<int64_t>(init_meminfo_.cached_kib)) /
+        1024.0;
+    telemetry_.swap_delta_kib =
+        static_cast<int64_t>(init_meminfo_.swap_free_kib) - static_cast<int64_t>(cur_mem.swap_free_kib);
+    telemetry_.process_vm_swap_kib = query_process_vm_swap_kib();
+    telemetry_.major_faults = query_major_faults() - init_majflt_;
+}
+
+Q4Status DecodeScheduler::step_decode(const uint32_t* token_ids,
+                                      uint32_t active_m,
+                                      DecodeStepOutput* out,
+                                      bool auto_commit_state,
+                                      std::string* err) {
+    if (!initialized_ || token_ids == nullptr || active_m < 1u || active_m > kRebarMaxM || out == nullptr) {
+        if (err) *err = "DecodeScheduler::step_decode: invalid arguments";
+        return Q4Status::INVALID_ARGUMENT;
+    }
+
+    const auto step_t0 = std::chrono::steady_clock::now();
+    *out = {};
+    out->active_m = active_m;
+    out->pos_base = seq_len_;
+
+    // 1. Copy FP16 embeddings for active_m tokens into M_REBAR host_embed_in
+    Q4RebarMailbox* mb = rebar_.mailbox();
+    for (uint32_t m = 0u; m < active_m; ++m) {
+        const uint32_t tid = std::min(token_ids[m], kVocabSize - 1u);
+        if (embed_table_ != nullptr) {
+            std::memcpy(mb->host_embed_in[m],
+                        embed_table_ + static_cast<size_t>(tid) * kHiddenDim,
+                        kHiddenDim * sizeof(uint16_t));
+        } else {
+            std::memset(mb->host_embed_in[m], 0, kHiddenDim * sizeof(uint16_t));
+        }
+    }
+
+    const uint32_t cur_tok_seq       = token_seq_++;
+    const uint32_t cur_engram_seq    = next_engram_seq_++;
+    const uint32_t base_moe_req_seq  = rebar_.read_gpu_req_seq() + 1u;
+
+    // 2. Populate M_REBAR host_in
+    mb->host_in.seq_len           = seq_len_ + active_m;
+    mb->host_in.pos_base          = seq_len_;
+    mb->host_in.initial_m         = active_m;
+    mb->host_in.token_seq         = cur_tok_seq;
+    mb->host_in.engram_target_seq = cur_engram_seq;
+    mb->host_in.gdn_state_buf_idx = gdn_state_buf_idx_;
+    mb->host_in.mtp_commit_count  = active_m;
+    mb->host_in.resskip_enabled   = promo_.resskip_active() ? 1u : 0u;
+    mb->host_in.resskip_thresh    = promo_.active_resskip_thresh();
+    mb->host_in.vocab_size        = kVocabSize;
+    mb->host_in.debug_flags       = 0u;
+    mb->host_in.qsa_sink_blocks   = cfg_.qsa_sink_blocks;
+    mb->host_in.qsa_local_blocks  = cfg_.qsa_local_blocks;
+    _mm_sfence();
+
+    Q4CbRecordParams rp{};
+    rp.active_m              = active_m;
+    rp.pos_base              = seq_len_;
+    rp.seq_len               = seq_len_ + active_m;
+    rp.token_seq             = cur_tok_seq;
+    rp.engram_target_seq     = cur_engram_seq;
+    rp.gdn_state_buf_idx     = gdn_state_buf_idx_;
+    rp.mtp_commit_count      = active_m;
+    rp.qsa_sink_blocks       = cfg_.qsa_sink_blocks;
+    rp.qsa_local_blocks      = cfg_.qsa_local_blocks;
+    rp.qsa_num_splits        = cfg_.qsa_num_splits;
+    rp.vocab_size            = kVocabSize;
+    rp.moe_watchdog_ticks    = cfg_.moe_watchdog_us * kRebarTicksPerUs;
+    rp.engram_watchdog_ticks = cfg_.engram_watchdog_us * kRebarTicksPerUs;
+    rp.base_moe_req_seq      = base_moe_req_seq;
+    rp.use_indirect_m        = true;
+    rp.shared_gate_is_fp32   = true;
+    rp.ple_enabled           = true;
+    rp.resskip_enabled       = promo_.resskip_active();
+    rp.resskip_thresh        = promo_.active_resskip_thresh();
+
+    const bool is_wayland = (cfg_.profile == Q4RuntimeProfile::WAYLAND_32K);
+    uint32_t total_dispatches = 0u;
+    double max_block_ms = 0.0;
+    double step_engram_ms = 0.0;
+    double step_cpu_ms = 0.0;
+    double step_gpu_wait_ms = 0.0;
+
+    if (!is_wayland) {
+        // Headless 32k/264k: Single 40-layer submit (ping-pong CB_HEADLESS_M1[0/1])
+        rp.template_id = (active_m == 1u) ? CB_TMPL_HEADLESS_M1 : CB_TMPL_HEADLESS_M_VERIFY;
+        VkCommandBuffer active_cb = (active_m == 1u) ? cb_headless_m1_[gdn_state_buf_idx_] : cmd_;
+        vkResetCommandBuffer(active_cb, 0u);
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vkBeginCommandBuffer(active_cb, &cbbi) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+
+        Q4Status st = pipelines_1d_.record_cb_template(
+            active_cb, pipelines_1c_, weights_, rt_bdas_, rp, &total_dispatches);
+        if (!is_ok(st)) return st;
+        if (vkEndCommandBuffer(active_cb) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+
+        bool engram_done = false;
+        st = submit_cb_and_serve_rebar(
+            active_cb, true, token_ids, active_m, cur_engram_seq, &out->engram_stats, &engram_done, err,
+            &step_engram_ms, &step_cpu_ms, &step_gpu_wait_ms);
+        if (!is_ok(st)) return st;
+    } else {
+        // Wayland 32k: 4 x 10-layer block submits (<= 12.0 ms/block) with submit-boundary HQ-2 promos
+        const Q4CbTemplateId blocks[kWaylandNumBlocks] = {
+            CB_TMPL_WAYLAND_B0, CB_TMPL_WAYLAND_B1, CB_TMPL_WAYLAND_B2, CB_TMPL_WAYLAND_B3
+        };
+        bool engram_done = false;
+        for (uint32_t b = 0u; b < kWaylandNumBlocks; ++b) {
+            const auto bt0 = std::chrono::steady_clock::now();
+            rp.template_id = blocks[b];
+
+            vkResetCommandBuffer(cmd_, 0u);
+            VkCommandBufferBeginInfo cbbi{};
+            cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+
+            uint32_t b_disp = 0u;
+            Q4Status st = pipelines_1d_.record_cb_template(
+                cmd_, pipelines_1c_, weights_, rt_bdas_, rp, &b_disp);
+            if (!is_ok(st)) return st;
+            total_dispatches += b_disp;
+            if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+
+            st = submit_cb_and_serve_rebar(
+                cmd_, (b == 0u), token_ids, active_m, cur_engram_seq,
+                (b == 0u) ? &out->engram_stats : nullptr, &engram_done, err,
+                &step_engram_ms, &step_cpu_ms, &step_gpu_wait_ms);
+            if (!is_ok(st)) return st;
+
+            const auto bt1 = std::chrono::steady_clock::now();
+            const double b_ms = std::chrono::duration<double, std::milli>(bt1 - bt0).count();
+            if (b_ms > max_block_ms) max_block_ms = b_ms;
+
+            // Submit-boundary HQ-2 native 4.5-bpw promotions (paused during B0 until engram_done)
+            uint32_t promoted = 0u;
+            st = promo_.execute_submit_boundary_promos(
+                b, engram_done, vk_, staging_, arena_, q4k_, ert_, &promoted, err);
+            if (!is_ok(st)) return st;
+            if (promoted > 0u) {
+                st = sync_ert_to_gpu(err);
+                if (!is_ok(st)) return st;
+            }
+        }
+    }
+
+    _mm_lfence();
+    for (uint32_t m = 0u; m < active_m; ++m) {
+        out->lm_out[m] = mb->lm_out[m];
+    }
+
+    if (auto_commit_state) {
+        gdn_state_buf_idx_ ^= 1u;
+        commit_tokens(token_ids, active_m);
+    }
+
+    // Optional .q4rtr routing trace capture
+    if (cfg_.record_routing_trace) {
+        const Q4RebarMailbox* rmb = rebar_.mailbox();
+        for (uint32_t m = 0u; m < active_m; ++m) {
+            Q4rtrTokenMeta tm{};
+            tm.token_id         = token_ids[m];
+            tm.seq_pos          = out->pos_base + m;
+            tm.domain_id        = 0u;
+            tm.phase            = 1u;
+            tm.mtp_accepted_len = static_cast<uint8_t>(active_m);
+            trace_token_meta_.push_back(tm);
+
+            for (uint32_t l = 0u; l < kNumLayers; ++l) {
+                Q4rtrLayerRecord rec{};
+                const Q4RebarRouteTrace& rt = rmb->route_trace[l][m];
+                std::memcpy(rec.expert_id, rt.expert_id, sizeof(rec.expert_id));
+                std::memcpy(rec.weight_fp16, rt.weight_fp16, sizeof(rec.weight_fp16));
+                rec.layer_id       = static_cast<uint8_t>(l);
+                rec.layer_type     = ((q4k_.header().layer_types_mask >> l) & 1ULL) ? 1u : 0u;
+                rec.flags          = static_cast<uint16_t>(rt.valid_flags & 0xFFFFu);
+                rec.router_entropy = rt.router_entropy;
+                trace_records_.push_back(rec);
+            }
+        }
+    }
+
+    const auto step_t1 = std::chrono::steady_clock::now();
+    const double step_ms = std::chrono::duration<double, std::milli>(step_t1 - step_t0).count();
+
+    out->dispatches_recorded       = total_dispatches;
+    out->step_ms                   = step_ms;
+    out->max_block_ms              = max_block_ms;
+    telemetry_.dispatches_per_step = total_dispatches;
+    update_telemetry_after_step(step_ms, max_block_ms, step_engram_ms, step_cpu_ms, step_gpu_wait_ms, active_m);
+    return Q4Status::OK;
+}
+
+Q4Status DecodeScheduler::run_mtp_draft_step(uint32_t draft_token_id,
+                                             uint32_t draft_pos,
+                                             Q4LmHeadOut* out_lm,
+                                             std::string* err,
+                                             uint32_t draft_step_idx,
+                                             uint32_t anchor_slot) {
+    if (!initialized_ || out_lm == nullptr || mtp_head_buf_.bda == 0ULL) {
+        if (err) *err = "run_mtp_draft_step: MTP_HEAD not initialized";
+        return Q4Status::INVALID_ARGUMENT;
+    }
+
+    Q4RebarMailbox* mb = rebar_.mailbox();
+    const uint32_t tid = std::min(draft_token_id, kVocabSize - 1u);
+    if (embed_table_ != nullptr) {
+        std::memcpy(mb->host_embed_in[0],
+                    embed_table_ + static_cast<size_t>(tid) * kHiddenDim,
+                    kHiddenDim * sizeof(uint16_t));
+    }
+    mb->host_in.seq_len   = draft_pos + 1u;
+    mb->host_in.pos_base  = draft_pos;
+    mb->host_in.initial_m = 1u;
+    _mm_sfence();
+
+    Q4CbRecordParams rp{};
+    rp.template_id           = CB_TMPL_MTP_DRAFT;
+    rp.active_m              = 1u;
+    rp.pos_base              = draft_pos;
+    rp.seq_len               = draft_pos + 1u;
+    rp.gdn_state_buf_idx     = gdn_state_buf_idx_ ^ (draft_step_idx & 1u);
+    rp.qsa_sink_blocks       = cfg_.qsa_sink_blocks;
+    rp.qsa_local_blocks      = cfg_.qsa_local_blocks;
+    rp.qsa_num_splits        = cfg_.qsa_num_splits;
+    rp.vocab_size            = kVocabSize;
+    rp.shared_gate_is_fp32   = true;
+    rp.mtp_hidden_is_4stream = true;
+    rp.mtp_chain_from_draft  = (draft_step_idx > 0u);
+    rp.mtp_src_token_idx     = (draft_step_idx == 0u) ? anchor_slot : 0u;
+
+    vkResetCommandBuffer(cmd_, 0u);
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+
+    Q4Status st = pipelines_1d_.record_mtp_draft(cmd_, pipelines_1c_, weights_, rt_bdas_, rp);
+    if (!is_ok(st)) return st;
+    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+
+    st = submit_cb_and_serve_rebar(cmd_, false, nullptr, 1u, 0u, nullptr, nullptr, err);
+    if (!is_ok(st)) return st;
+
+    _mm_lfence();
+    *out_lm = mb->lm_out[0];
+    mtp_used_since_reset_ = true;
+    ++telemetry_.mtp_draft_tokens;
+    return Q4Status::OK;
+}
+
+Q4Status DecodeScheduler::run_gdn_rollback(uint32_t commit_count,
+                                           uint32_t pos_base,
+                                           std::string* err) {
+    if (!initialized_ || commit_count < 1u || commit_count > 3u) {
+        if (err) *err = "run_gdn_rollback: commit_count must be in 1..3";
+        return Q4Status::INVALID_ARGUMENT;
+    }
+
+    Q4CbRecordParams rp{};
+    rp.template_id             = CB_TMPL_GDN_ROLLBACK;
+    rp.mtp_commit_count        = commit_count;
+    rp.pos_base                = pos_base;
+    rp.gdn_state_buf_idx       = gdn_state_buf_idx_;
+    rp.rollback_num_qsa_layers = mtp_used_since_reset_ ? kNumTotalQsaLayers : kNumMainQsaLayers;
+
+    vkResetCommandBuffer(cmd_, 0u);
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+
+    Q4Status st = pipelines_1d_.record_gdn_rollback(cmd_, pipelines_1c_, rt_bdas_, rp);
+    if (!is_ok(st)) return st;
+    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+
+    st = submit_cb_and_serve_rebar(cmd_, false, nullptr, 1u, 0u, nullptr, nullptr, err);
+    if (!is_ok(st)) return st;
+
+    gdn_state_buf_idx_ ^= 1u;
+    ++telemetry_.mtp_rollbacks;
+    return Q4Status::OK;
+}
+
+Q4Status DecodeScheduler::read_last_logits(uint32_t m_idx,
+                                           std::vector<float>* out_logits,
+                                           std::string* err) const {
+    if (!initialized_ || m_idx >= kRebarMaxM || out_logits == nullptr) return Q4Status::INVALID_ARGUMENT;
+    out_logits->resize(kVocabSize);
+    const uint64_t off = off_lm_logits_ + static_cast<uint64_t>(m_idx) * kVocabSize * sizeof(float);
+    return read_from_vram(scratch_buf_.buf, off, out_logits->data(), kVocabSize * sizeof(float), err);
+}
+
+Q4Status DecodeScheduler::read_committed_gdn_state(std::vector<uint8_t>* out_bytes, std::string* err) const {
+    if (!initialized_ || out_bytes == nullptr) return Q4Status::INVALID_ARGUMENT;
+    out_bytes->resize(kKvcGdnFp32StateBytes);
+    return read_from_vram(gdn_s_buf_[gdn_state_buf_idx_].buf, 0ULL, out_bytes->data(), kKvcGdnFp32StateBytes, err);
+}
+
+Q4Status DecodeScheduler::read_committed_gdn_conv(std::vector<uint8_t>* out_bytes, std::string* err) const {
+    if (!initialized_ || out_bytes == nullptr) return Q4Status::INVALID_ARGUMENT;
+    out_bytes->resize(kKvcGdnConv1dBytes);
+    return read_from_vram(scratch_buf_.buf, off_gdn_conv_[gdn_state_buf_idx_],
+                          out_bytes->data(), kKvcGdnConv1dBytes, err);
+}
+
+Q4Status DecodeScheduler::read_committed_ple_conv(std::vector<uint8_t>* out_bytes, std::string* err) const {
+    if (!initialized_ || out_bytes == nullptr) return Q4Status::INVALID_ARGUMENT;
+    out_bytes->resize(kKvcEngramConv1dBytes);
+    return read_from_vram(scratch_buf_.buf, off_ple_conv_[gdn_state_buf_idx_],
+                          out_bytes->data(), kKvcEngramConv1dBytes, err);
+}
+
+Q4Status DecodeScheduler::read_committed_qsa_tail(std::vector<uint8_t>* out_bytes, std::string* err) const {
+    if (!initialized_ || out_bytes == nullptr) return Q4Status::INVALID_ARGUMENT;
+    out_bytes->resize(kKvcQsaIdxTailBytes);
+    return read_from_vram(scratch_buf_.buf, off_qsa_tail_[gdn_state_buf_idx_],
+                          out_bytes->data(), kKvcQsaIdxTailBytes, err);
+}
+
+Q4Status DecodeScheduler::benchmark_lm_head_gbps(uint32_t warmup_iters,
+                                                 uint32_t timed_iters,
+                                                 double* out_gb_s,
+                                                 double* out_avg_us,
+                                                 std::string* err) {
+    if (!initialized_ || timed_iters == 0u || out_gb_s == nullptr) return Q4Status::INVALID_ARGUMENT;
+
+    const auto& p = pipelines_1d_.lm_head_q8_gemv_q4();
+    PcLmHeadQ8Gemv pc{};
+    pc.x_addr          = rt_bdas_.h_final_bda;
+    pc.w_q8_addr       = weights_.global.lm_head_q8_int8;
+    pc.w_scl_fp16_addr = weights_.global.lm_head_q8_fp16scl;
+    pc.logits_out_addr = rt_bdas_.lm_logits_bda;
+    pc.active_m        = 1u;
+    pc.vocab_size      = kVocabSize;
+    pc.hidden_dim      = kHiddenDim;
+    pc.flags           = LM_HEAD_FLAG_NONE;
+
+    const uint32_t gx = (kVocabSize + 3u) / 4u;
+
+    vkResetCommandBuffer(cmd_, 0u);
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+
+    vkCmdResetQueryPool(cmd_, ts_pool_, 0u, 2u);
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+    vkCmdPushConstants(cmd_, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+
+    VkMemoryBarrier2 mb{};
+    mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    mb.srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+    mb.dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    VkDependencyInfo dep{};
+    dep.sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.memoryBarrierCount = 1u;
+    dep.pMemoryBarriers    = &mb;
+
+    for (uint32_t i = 0u; i < warmup_iters; ++i) {
+        vkCmdDispatch(cmd_, gx, 1u, 1u);
+        vkCmdPipelineBarrier2(cmd_, &dep);
+    }
+    vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ts_pool_, 0u);
+    for (uint32_t i = 0u; i < timed_iters; ++i) {
+        vkCmdDispatch(cmd_, gx, 1u, 1u);
+        vkCmdPipelineBarrier2(cmd_, &dep);
+    }
+    vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ts_pool_, 1u);
+    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
+
+    const Q4Status st = submit_cb_and_serve_rebar(cmd_, false, nullptr, 1u, 0u, nullptr, nullptr, err);
+    if (!is_ok(st)) return st;
+
+    uint64_t ts[2]{};
+    if (vkGetQueryPoolResults(vk_.device(), ts_pool_, 0u, 2u, sizeof(ts), ts, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    const double period_ns = static_cast<double>(vk_.device_properties().limits.timestampPeriod);
+    const double avg_us    = static_cast<double>(ts[1] - ts[0]) * period_ns * 1e-3 / static_cast<double>(timed_iters);
+    // Exact bytes read+written: V*2048 int8 + V*64*2 fp16 scales + V*4 fp32 logits
+    const double bytes     = static_cast<double>(kVocabSize) * (2048.0 + 128.0 + 4.0);
+    const double gb_s      = (avg_us > 0.0) ? (bytes / (avg_us * 1e3)) : 0.0;
+
+    *out_gb_s = gb_s;
+    if (out_avg_us != nullptr) *out_avg_us = avg_us;
+    telemetry_.lm_head_gb_s = gb_s;
+    return Q4Status::OK;
+}
+
+Q4Status DecodeScheduler::save_kvc_v2(const std::string& path,
+                                      io::KvcIoStats* out_stats,
+                                      std::string* err) {
+    if (!initialized_) return Q4Status::INVALID_ARGUMENT;
+
+    const bool has_mtp = (mtp_qsa_kv_buf_.buf != VK_NULL_HANDLE);
+    io::KvcSaveParams sp{};
+    sp.path           = path;
+    std::memcpy(sp.model_sha256, q4k_.header().model_sha256, 32u);
+    if (engram_.is_open()) {
+        std::memcpy(sp.engram_sha256, engram_.header().engram_sha256, 32u);
+    } else {
+        std::memcpy(sp.engram_sha256, q4k_.header().engram_sha256, 32u);
+    }
+    sp.seq_len        = seq_len_;
+    sp.num_gdn_layers = kNumGdnLayers;
+    sp.num_qsa_layers = has_mtp ? kNumTotalQsaLayers : kNumMainQsaLayers;
+    sp.allow_cow_dev  = false;
+
+    const uint32_t cur = gdn_state_buf_idx_;
+    sp.gdn_fp32_state  = {gdn_s_buf_[cur].buf, 0ULL, kKvcGdnFp32StateBytes};
+    sp.gdn_conv1d      = {scratch_buf_.buf, off_gdn_conv_[cur], kKvcGdnConv1dBytes};
+    sp.engram_conv1d   = {scratch_buf_.buf, off_ple_conv_[cur], kKvcEngramConv1dBytes};
+    sp.token_ids       = token_history_.empty() ? nullptr : token_history_.data();
+    sp.qsa_idx_tail    = {scratch_buf_.buf, off_qsa_tail_[cur], kKvcQsaIdxTailBytes};
+
+    // Main 10 QSA layers (top-down slabs in VramArena) + optional MTP layer 10
+    for (uint32_t s = 0u; s < arena_.qsa_idx_slab_count(); ++s) {
+        sp.qsa_indexer_spans.push_back({arena_.buffer(), arena_.idx_slab_offset(s), kQsaSlabBytes});
+    }
+    if (has_mtp) {
+        sp.qsa_indexer_spans.push_back({mtp_qsa_idx_buf_.buf, 0ULL, mtp_qsa_idx_buf_.bytes});
+    }
+
+    for (uint32_t s = 0u; s < arena_.qsa_kv_slab_count(); ++s) {
+        sp.qsa_kv_spans.push_back({arena_.buffer(), arena_.kv_slab_offset(s), kQsaSlabBytes});
+    }
+    if (has_mtp) {
+        sp.qsa_kv_spans.push_back({mtp_qsa_kv_buf_.buf, 0ULL, mtp_qsa_kv_buf_.bytes});
+    }
+
+    return io::kvc_save_v2(vk_, staging_, uring_pool_, sp, out_stats, err);
+}
+
+Q4Status DecodeScheduler::load_kvc_v2(const std::string& path,
+                                      io::KvcIoStats* out_stats,
+                                      std::string* err) {
+    if (!initialized_) return Q4Status::INVALID_ARGUMENT;
+
+    const bool has_mtp = (mtp_qsa_kv_buf_.buf != VK_NULL_HANDLE);
+    io::KvcLoadParams lp{};
+    lp.path = path;
+    std::memcpy(lp.expected_model_sha256, q4k_.header().model_sha256, 32u);
+    if (engram_.is_open()) {
+        std::memcpy(lp.expected_engram_sha256, engram_.header().engram_sha256, 32u);
+    } else {
+        std::memcpy(lp.expected_engram_sha256, q4k_.header().engram_sha256, 32u);
+    }
+    lp.verify_hashes = true;
+    lp.verify_crcs   = true;
+
+    const uint32_t cur = gdn_state_buf_idx_;
+    lp.gdn_fp32_state  = {gdn_s_buf_[cur].buf, 0ULL, kKvcGdnFp32StateBytes};
+    lp.gdn_conv1d      = {scratch_buf_.buf, off_gdn_conv_[cur], kKvcGdnConv1dBytes};
+    lp.engram_conv1d   = {scratch_buf_.buf, off_ple_conv_[cur], kKvcEngramConv1dBytes};
+    lp.out_token_ids   = &token_history_;
+    lp.qsa_idx_tail    = {scratch_buf_.buf, off_qsa_tail_[cur], kKvcQsaIdxTailBytes};
+
+    for (uint32_t s = 0u; s < arena_.qsa_idx_slab_count(); ++s) {
+        lp.qsa_indexer_spans.push_back({arena_.buffer(), arena_.idx_slab_offset(s), kQsaSlabBytes});
+    }
+    if (has_mtp) {
+        lp.qsa_indexer_spans.push_back({mtp_qsa_idx_buf_.buf, 0ULL, mtp_qsa_idx_buf_.bytes});
+    }
+    for (uint32_t s = 0u; s < arena_.qsa_kv_slab_count(); ++s) {
+        lp.qsa_kv_spans.push_back({arena_.buffer(), arena_.kv_slab_offset(s), kQsaSlabBytes});
+    }
+    if (has_mtp) {
+        lp.qsa_kv_spans.push_back({mtp_qsa_kv_buf_.buf, 0ULL, mtp_qsa_kv_buf_.bytes});
+    }
+
+    io::KvcIoStats local_stats{};
+    const Q4Status st = io::kvc_load_v2(vk_, staging_, uring_pool_, lp, &local_stats, err);
+    if (!is_ok(st)) return st;
+
+    seq_len_ = local_stats.seq_len;
+    // Rebuild 2-token Engram context from restored token_history_
+    engram_ctx_[0] = kEosTokenId;
+    engram_ctx_[1] = kEosTokenId;
+    for (uint32_t tid : token_history_) {
+        if (tid == kEosTokenId) {
+            engram_ctx_[0] = kEosTokenId;
+            engram_ctx_[1] = kEosTokenId;
+        } else {
+            engram_ctx_[0] = engram_ctx_[1];
+            engram_ctx_[1] = tid;
+        }
+    }
+
+    telemetry_.kvc_restore_gb_s = local_stats.throughput_gbps;
+    if (out_stats != nullptr) *out_stats = local_stats;
+    return Q4Status::OK;
+}
+
+Q4Status DecodeScheduler::export_q4rtr_trace(const std::string& path, std::string* err) const {
+    if (path.empty()) return Q4Status::INVALID_ARGUMENT;
+
+    const uint32_t num_tokens = static_cast<uint32_t>(trace_token_meta_.size());
+    const uint64_t rec_off    = sizeof(Q4rtrHeader);
+    const uint64_t rec_bytes  = static_cast<uint64_t>(trace_records_.size()) * sizeof(Q4rtrLayerRecord);
+    const uint64_t meta_off   = align_up_u64(rec_off + rec_bytes, 64ULL);
+
+    Q4rtrHeader hdr{};
+    std::memcpy(hdr.magic, kQ4rtrMagic, sizeof(kQ4rtrMagic));
+    hdr.version           = kQ4rtrVersion;
+    hdr.flags             = 0u;
+    std::memcpy(hdr.model_sha256, q4k_.header().model_sha256, 32u);
+    hdr.num_tokens        = num_tokens;
+    hdr.num_layers        = kNumLayers;
+    hdr.top_k             = kTopK;
+    hdr.experts_per_layer = kExpertsPerLayer;
+    hdr.record_bytes      = sizeof(Q4rtrLayerRecord);
+    hdr.token_meta_bytes  = sizeof(Q4rtrTokenMeta);
+    hdr.records_offset    = rec_off;
+    hdr.token_meta_offset = meta_off;
+    hdr.engram_num_rows   = engram_.is_open() ? engram_.header().num_rows : kEngramDefaultNumRows;
+    hdr.header_crc32c     = io::crc32c_hw(&hdr, offsetof(Q4rtrHeader, header_crc32c));
+
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (err) *err = "export_q4rtr_trace: failed to open " + path;
+        return Q4Status::IO_OPEN_FAILED;
+    }
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    if (!trace_records_.empty()) {
+        ofs.write(reinterpret_cast<const char*>(trace_records_.data()),
+                  static_cast<std::streamsize>(rec_bytes));
+    }
+    const uint64_t pad = meta_off - (rec_off + rec_bytes);
+    if (pad > 0ULL) {
+        std::vector<char> zeros(pad, 0);
+        ofs.write(zeros.data(), static_cast<std::streamsize>(pad));
+    }
+    if (!trace_token_meta_.empty()) {
+        ofs.write(reinterpret_cast<const char*>(trace_token_meta_.data()),
+                  static_cast<std::streamsize>(trace_token_meta_.size() * sizeof(Q4rtrTokenMeta)));
+    }
+    if (!ofs.good()) {
+        if (err) *err = "export_q4rtr_trace: write failed";
+        return Q4Status::IO_WRITE_FAILED;
+    }
+    return Q4Status::OK;
+}
+
+} // namespace qwen4::runtime

@@ -1,0 +1,151 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Milestone 1D Shader 3.4: lm_head_q8_gemv_q4.comp
+// - Planar Q8_0_BLK32 LM Head GEMV for V=248,320, H=2,048 (515.3 MiB).
+// - WG=(128,1,1) = 4 Wave32s/WG (1 Wave32 per vocab row -> 4 rows/WG, grid=(62080, M, 1)).
+// - 0 B LDS, <= 48 VGPRs, 16 waves/SIMD32, >= 200 GB/s cold GDDR6 roofline!
+// - For H=2048 (64 blocks of 32 int8s), each of the 32 lanes handles exactly 2 Q8_0 blocks
+//   (4x global_load_b128 + 2x FP16 scales) completely unrolled with zero loop overhead.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#define LM_HEAD_FLAG_X_IS_FP16 (1u << 0)
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO {
+    uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16RO {
+    float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;          // +0x00: [M, 2048] FP32 (or FP16 if X_IS_FP16) h_final
+    uint64_t w_q8_addr;       // +0x08: [V, 2048] int8_t planar Q8_0 weights
+    uint64_t w_scl_fp16_addr; // +0x10: [V, 64] uint16_t FP16 block-32 scales
+    uint64_t logits_out_addr; // +0x18: [M, V] FP32 logits
+    uint     active_m;        // +0x20: 1..4
+    uint     vocab_size;      // +0x24: 248320
+    uint     hidden_dim;      // +0x28: 2048
+    uint     flags;           // +0x2C: Q4LmHeadFlags
+} pc;
+
+float dot4_i8_vec4(uint packed_i8, vec4 x) {
+    float w0 = float(bitfieldExtract(int(packed_i8),  0, 8));
+    float w1 = float(bitfieldExtract(int(packed_i8),  8, 8));
+    float w2 = float(bitfieldExtract(int(packed_i8), 16, 8));
+    float w3 = float(bitfieldExtract(int(packed_i8), 24, 8));
+    return fma(w3, x.w, fma(w2, x.z, fma(w1, x.y, w0 * x.x)));
+}
+
+float dot16_i8_x_f32(uvec4 wq, Vec4RO x32, uint x_v4_base) {
+    float s = dot4_i8_vec4(wq.x, x32.data[x_v4_base + 0u]);
+    s += dot4_i8_vec4(wq.y, x32.data[x_v4_base + 1u]);
+    s += dot4_i8_vec4(wq.z, x32.data[x_v4_base + 2u]);
+    s += dot4_i8_vec4(wq.w, x32.data[x_v4_base + 3u]);
+    return s;
+}
+
+float dot16_i8_x_f16(uvec4 wq, Uvec4RO x16, uint x_u4_base) {
+    uvec4 xa = x16.data[x_u4_base + 0u];
+    uvec4 xb = x16.data[x_u4_base + 1u];
+    f16vec2 a0 = unpackFloat2x16(xa.x);
+    f16vec2 a1 = unpackFloat2x16(xa.y);
+    f16vec2 a2 = unpackFloat2x16(xa.z);
+    f16vec2 a3 = unpackFloat2x16(xa.w);
+    f16vec2 b0 = unpackFloat2x16(xb.x);
+    f16vec2 b1 = unpackFloat2x16(xb.y);
+    f16vec2 b2 = unpackFloat2x16(xb.z);
+    f16vec2 b3 = unpackFloat2x16(xb.w);
+    float s = dot4_i8_vec4(wq.x, vec4(float(a0.x), float(a0.y), float(a1.x), float(a1.y)));
+    s += dot4_i8_vec4(wq.y, vec4(float(a2.x), float(a2.y), float(a3.x), float(a3.y)));
+    s += dot4_i8_vec4(wq.z, vec4(float(b0.x), float(b0.y), float(b1.x), float(b1.y)));
+    s += dot4_i8_vec4(wq.w, vec4(float(b2.x), float(b2.y), float(b3.x), float(b3.y)));
+    return s;
+}
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5;   // 0..3
+    uint lane    = tid & 31u;  // 0..31
+    uint row     = gl_WorkGroupID.x * 4u + wave_id;
+    uint m       = gl_WorkGroupID.y;
+
+    if (row >= pc.vocab_size || m >= pc.active_m) return;
+
+    uint num_blocks   = pc.hidden_dim >> 5; // 64 for H=2048
+    uint w_row_u4     = row * (pc.hidden_dim >> 4); // row * 128 uvec4
+    uint scl_row_base = row * num_blocks;           // row * 64 fp16 scales
+
+    Uvec4RO w_q8  = Uvec4RO(pc.w_q8_addr);
+    F16RO   w_scl = F16RO(pc.w_scl_fp16_addr);
+    bool    x_f16 = (pc.flags & LM_HEAD_FLAG_X_IS_FP16) != 0u;
+
+    float acc = 0.0;
+
+    if (num_blocks == 64u) {
+        // Fast unrolled hot path for H=2048: 2 Q8_0 blocks per lane, issue all 4 b128 loads first
+        uint b0 = lane;
+        uint b1 = lane + 32u;
+
+        uvec4 w0_lo = w_q8.data[w_row_u4 + b0 * 2u + 0u];
+        uvec4 w0_hi = w_q8.data[w_row_u4 + b0 * 2u + 1u];
+        uvec4 w1_lo = w_q8.data[w_row_u4 + b1 * 2u + 0u];
+        uvec4 w1_hi = w_q8.data[w_row_u4 + b1 * 2u + 1u];
+
+        float s0 = float(w_scl.data[scl_row_base + b0]);
+        float s1 = float(w_scl.data[scl_row_base + b1]);
+
+        if (!x_f16) {
+            Vec4RO x32 = Vec4RO(pc.x_addr);
+            uint x_row_v4 = m * (pc.hidden_dim >> 2);
+            float d0 = dot16_i8_x_f32(w0_lo, x32, x_row_v4 + b0 * 8u + 0u)
+                     + dot16_i8_x_f32(w0_hi, x32, x_row_v4 + b0 * 8u + 4u);
+            float d1 = dot16_i8_x_f32(w1_lo, x32, x_row_v4 + b1 * 8u + 0u)
+                     + dot16_i8_x_f32(w1_hi, x32, x_row_v4 + b1 * 8u + 4u);
+            acc = fma(d1, s1, d0 * s0);
+        } else {
+            Uvec4RO x16 = Uvec4RO(pc.x_addr);
+            uint x_row_u4 = m * (pc.hidden_dim >> 3);
+            float d0 = dot16_i8_x_f16(w0_lo, x16, x_row_u4 + b0 * 4u + 0u)
+                     + dot16_i8_x_f16(w0_hi, x16, x_row_u4 + b0 * 4u + 2u);
+            float d1 = dot16_i8_x_f16(w1_lo, x16, x_row_u4 + b1 * 4u + 0u)
+                     + dot16_i8_x_f16(w1_hi, x16, x_row_u4 + b1 * 4u + 2u);
+            acc = fma(d1, s1, d0 * s0);
+        }
+    } else {
+        for (uint b = lane; b < num_blocks; b += 32u) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            float d;
+            if (!x_f16) {
+                Vec4RO x32 = Vec4RO(pc.x_addr);
+                uint x_row_v4 = m * (pc.hidden_dim >> 2);
+                d = dot16_i8_x_f32(w_lo, x32, x_row_v4 + b * 8u + 0u)
+                  + dot16_i8_x_f32(w_hi, x32, x_row_v4 + b * 8u + 4u);
+            } else {
+                Uvec4RO x16 = Uvec4RO(pc.x_addr);
+                uint x_row_u4 = m * (pc.hidden_dim >> 3);
+                d = dot16_i8_x_f16(w_lo, x16, x_row_u4 + b * 4u + 0u)
+                  + dot16_i8_x_f16(w_hi, x16, x_row_u4 + b * 4u + 2u);
+            }
+            acc = fma(d, sc, acc);
+        }
+    }
+
+    float logit = subgroupAdd(acc);
+    if (lane == 0u) {
+        F32WO(pc.logits_out_addr).data[m * pc.vocab_size + row] = logit;
+    }
+}

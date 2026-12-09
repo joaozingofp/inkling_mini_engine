@@ -1,0 +1,166 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "qwen4_types.glslh"
+#include "rmsnorm_common.glslh"
+
+// Milestone 1D Shader 3.6: mtp_fusion_norm_q4.comp
+// - WG=(256,1,1), grid=(1,1,1), <= 48 VGPRs, <= 1,024 B LDS (32 B used).
+// - Stage 0 (MTP_FUSION_STAGE_NORM_PAIR):
+//     1) pre_fc_norm_embedding(embed_in) (+1.0, dim=2048) -> norm_embed_out [M, 2048] FP32
+//     2) pre_fc_norm_hidden(hidden_in) (+1.0, dim=hidden_norm_dim) -> norm_hidden_out [M, hidden_norm_dim] FP32
+// - Stage 1 (MTP_FUSION_STAGE_SUM_AND_REPEAT):
+//     x_mtp_out[m, s, d] = fc_embed_out[m, d] + fc_hidden_out[m, d] for s in 0..3 (.repeat(1,1,4)).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define MTP_FUSION_STAGE_NORM_PAIR      0u
+#define MTP_FUSION_STAGE_SUM_AND_REPEAT 1u
+#define MTP_FUSION_FLAG_EMBED_IN_FP32   (1u << 0)
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16RO {
+    float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t embed_in_addr;        // +0x00: [M, 2048] FP16 (or FP32 if bit0)
+    uint64_t hidden_in_addr;       // +0x08: [M, hidden_norm_dim] FP32
+    uint64_t norm_embed_w_addr;    // +0x10: [2048] FP32 (+1.0)
+    uint64_t norm_hidden_w_addr;   // +0x18: [hidden_norm_dim] FP32 (+1.0)
+    uint64_t norm_embed_out_addr;  // +0x20: [M, 2048] FP32
+    uint64_t norm_hidden_out_addr; // +0x28: [M, hidden_norm_dim] FP32
+    uint64_t fc_embed_out_addr;    // +0x30: [M, 2048] FP32
+    uint64_t fc_hidden_out_addr;   // +0x38: [M, 2048] FP32
+    uint64_t x_mtp_out_addr;       // +0x40: [M, 4, 2048] FP32
+    uint     active_m;             // +0x48: 1..4
+    uint     hidden_norm_dim;      // +0x4C: 8192 or 2048
+    uint     stage;                // +0x50: Q4MtpFusionStage
+    float    norm_eps;             // +0x54: 1e-6f
+    uint     flags;                // +0x58: bit0=EMBED_IN_FP32
+    uint     pad0;                 // +0x5C: 0
+} pc;
+
+shared float s_wave[8];
+
+float wg_reduce_sum(float val, uint wave_id, uint lane) {
+    float ws = subgroupAdd(val);
+    if (lane == 0u) s_wave[wave_id] = ws;
+    barrier();
+    float tot = 0.0;
+    if (wave_id == 0u) {
+        float v = (lane < 8u) ? s_wave[lane] : 0.0;
+        tot = subgroupAdd(v);
+        if (lane == 0u) s_wave[0] = tot;
+    }
+    barrier();
+    return s_wave[0];
+}
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5;
+    uint lane    = tid & 31u;
+
+    if (pc.stage == MTP_FUSION_STAGE_NORM_PAIR) {
+        bool emb_f32 = (pc.flags & MTP_FUSION_FLAG_EMBED_IN_FP32) != 0u;
+        F32RO emb_nw = F32RO(pc.norm_embed_w_addr);
+        F32RO hid_in = F32RO(pc.hidden_in_addr);
+        F32RO hid_nw = F32RO(pc.norm_hidden_w_addr);
+        F32WO emb_out = F32WO(pc.norm_embed_out_addr);
+        F32WO hid_out = F32WO(pc.norm_hidden_out_addr);
+
+        uint hdim = (pc.hidden_norm_dim > 0u) ? pc.hidden_norm_dim : QWEN4_HIDDEN_DIM;
+        float inv_hdim = 1.0 / float(hdim);
+
+        for (uint m = 0u; m < pc.active_m; ++m) {
+            // 1. pre_fc_norm_embedding (+1.0, dim=2048)
+            uint ebase = m * QWEN4_HIDDEN_DIM;
+            float esq = 0.0;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint d = tid + k * 256u;
+                float v = emb_f32 ? F32RO(pc.embed_in_addr).data[ebase + d]
+                                  : float(F16RO(pc.embed_in_addr).data[ebase + d]);
+                esq = fma(v, v, esq);
+            }
+            float etot = wg_reduce_sum(esq, wave_id, lane);
+            float einv = qwen4_rmsnorm_inv_rms(etot, 1.0 / 2048.0, pc.norm_eps);
+            for (uint k = 0u; k < 8u; ++k) {
+                uint d = tid + k * 256u;
+                float v = emb_f32 ? F32RO(pc.embed_in_addr).data[ebase + d]
+                                  : float(F16RO(pc.embed_in_addr).data[ebase + d]);
+                emb_out.data[ebase + d] = qwen4_rmsnorm_weight_plus_one(v, einv, emb_nw.data[d]);
+            }
+
+            // 2. pre_fc_norm_hidden (+1.0): group-2048 per-stream RMSNorm when hidden_norm_dim == 8192
+            uint hbase = m * hdim;
+            if (hdim == 8192u) {
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint s_off = s * QWEN4_HIDDEN_DIM;
+                    float hsq = 0.0;
+                    for (uint k = 0u; k < 8u; ++k) {
+                        uint d = tid + k * 256u;
+                        float v = hid_in.data[hbase + s_off + d];
+                        hsq = fma(v, v, hsq);
+                    }
+                    float htot = wg_reduce_sum(hsq, wave_id, lane);
+                    float hinv = qwen4_rmsnorm_inv_rms(htot, 1.0 / 2048.0, pc.norm_eps);
+                    for (uint k = 0u; k < 8u; ++k) {
+                        uint d = tid + k * 256u;
+                        float v = hid_in.data[hbase + s_off + d];
+                        hid_out.data[hbase + s_off + d] =
+                            qwen4_rmsnorm_weight_plus_one(v, hinv, hid_nw.data[s_off + d]);
+                    }
+                }
+            } else {
+                float hsq = 0.0;
+                for (uint d = tid; d < hdim; d += 256u) {
+                    float v = hid_in.data[hbase + d];
+                    hsq = fma(v, v, hsq);
+                }
+                float htot = wg_reduce_sum(hsq, wave_id, lane);
+                float hinv = qwen4_rmsnorm_inv_rms(htot, inv_hdim, pc.norm_eps);
+                for (uint d = tid; d < hdim; d += 256u) {
+                    float v = hid_in.data[hbase + d];
+                    hid_out.data[hbase + d] = qwen4_rmsnorm_weight_plus_one(v, hinv, hid_nw.data[d]);
+                }
+            }
+        }
+    } else {
+        // Stage 1: SUM_AND_REPEAT -> x_mtp_out[m, s, d] = fc_embed_out[m, d] + fc_hidden_out[m, s, d]
+        F32RO fc_e = F32RO(pc.fc_embed_out_addr);
+        F32RO fc_h = F32RO(pc.fc_hidden_out_addr);
+        F32WO xout = F32WO(pc.x_mtp_out_addr);
+        bool h_is_4stream = (pc.hidden_norm_dim == 8192u);
+
+        for (uint m = 0u; m < pc.active_m; ++m) {
+            uint mb = m * QWEN4_HIDDEN_DIM;
+            uint xb = m * 8192u;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint d = tid + k * 256u;
+                float fe = fc_e.data[mb + d];
+                if (h_is_4stream) {
+                    xout.data[xb + 0u * 2048u + d] = fe + fc_h.data[xb + 0u * 2048u + d];
+                    xout.data[xb + 1u * 2048u + d] = fe + fc_h.data[xb + 1u * 2048u + d];
+                    xout.data[xb + 2u * 2048u + d] = fe + fc_h.data[xb + 2u * 2048u + d];
+                    xout.data[xb + 3u * 2048u + d] = fe + fc_h.data[xb + 3u * 2048u + d];
+                } else {
+                    float v = fe + fc_h.data[mb + d];
+                    xout.data[xb + 0u * 2048u + d] = v;
+                    xout.data[xb + 1u * 2048u + d] = v;
+                    xout.data[xb + 2u * 2048u + d] = v;
+                    xout.data[xb + 3u * 2048u + d] = v;
+                }
+            }
+        }
+    }
+}

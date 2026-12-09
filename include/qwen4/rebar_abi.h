@@ -167,20 +167,31 @@ static_assert(alignof(Q4LmHeadOut) == 64u);
 static_assert(offsetof(Q4LmHeadOut, top64_ids) == 0x008u);
 static_assert(offsetof(Q4LmHeadOut, top64_logits) == 0x108u);
 
+// 32 B per-(layer, m) routing trace record written by router_top8_ert_dispatch_q4.comp
+struct alignas(4) Q4RebarRouteTrace {
+    uint8_t  expert_id[8];      // +0x00: Top-8 routed expert IDs (0..255)
+    uint16_t weight_fp16[8];    // +0x08: Top-8 normalized FP16 router weights
+    float    router_entropy;    // +0x18: Full-256 softmax entropy -sum(p ln p)
+    uint32_t valid_flags;       // +0x1C: 1 = written by GPU router
+};
+
+static_assert(sizeof(Q4RebarRouteTrace) == 32u);
+
 // Exact 2 MiB (2,097,152 B) M_REBAR Mailbox Layout (IMPLEMENTATION_PLAN_QWEN4.md §1.7 (2))
 struct alignas(64) Q4RebarMailbox {
-    Q4RebarControl   ctrl;                                              // +0x00000 (256 B)
-    Q4RebarMissDesc  misses[kRebarMaxMisses];                           // +0x00100 (512 B)
-    uint8_t          pad_hdr[256];                                      // +0x00300 (256 B)
-    float            gpu_to_cpu_x[kRebarMaxM][kHiddenDim];              // +0x00400 (32 KiB)
-    float            cpu_summed_partial[kRebarMaxM][kHiddenDim];        // +0x08400 (32 KiB)
-    float            engram_l1_rows[kRebarMaxM][16u][128u];             // +0x10400 (32 KiB FP32)
-    float            cpu_expert_partials[kRebarMaxMisses][kHiddenDim];  // +0x18400 (256 KiB)
-    Q4RebarLayerLog  layer_log[kRebarLayerLogEntries];                  // +0x58400 (2,816 B)
-    Q4HostTokenInput host_in;                                           // +0x58F00 (64 B)
-    uint16_t         host_embed_in[kRebarMaxM][kHiddenDim];             // +0x58F40 (16 KiB FP16)
-    Q4LmHeadOut      lm_out[kRebarMaxM];                                // +0x5CF40 (2,304 B)
-    uint8_t          reserved[1714112];                                 // +0x5D840..+0x1FFFFF
+    Q4RebarControl    ctrl;                                             // +0x00000 (256 B)
+    Q4RebarMissDesc   misses[kRebarMaxMisses];                          // +0x00100 (512 B)
+    uint8_t           pad_hdr[256];                                     // +0x00300 (256 B)
+    float             gpu_to_cpu_x[kRebarMaxM][kHiddenDim];             // +0x00400 (32 KiB)
+    float             cpu_summed_partial[kRebarMaxM][kHiddenDim];       // +0x08400 (32 KiB)
+    float             engram_l1_rows[kRebarMaxM][16u][128u];            // +0x10400 (32 KiB FP32)
+    float             cpu_expert_partials[kRebarMaxMisses][kHiddenDim]; // +0x18400 (256 KiB)
+    Q4RebarLayerLog   layer_log[kRebarLayerLogEntries];                 // +0x58400 (2,816 B)
+    Q4HostTokenInput  host_in;                                          // +0x58F00 (64 B)
+    uint16_t          host_embed_in[kRebarMaxM][kHiddenDim];            // +0x58F40 (16 KiB FP16)
+    Q4LmHeadOut       lm_out[kRebarMaxM];                               // +0x5CF40 (2,304 B)
+    Q4RebarRouteTrace route_trace[kNumLayers][kRebarMaxM];              // +0x5D840 (5,120 B)
+    uint8_t           reserved[1708992];                                // +0x5EC40..+0x1FFFFF
 };
 
 static_assert(sizeof(Q4RebarMailbox) == kRebarMailboxBytes);
@@ -196,6 +207,7 @@ static_assert(offsetof(Q4RebarMailbox, layer_log) == 0x58400u);
 static_assert(offsetof(Q4RebarMailbox, host_in) == 0x58F00u);
 static_assert(offsetof(Q4RebarMailbox, host_embed_in) == 0x58F40u);
 static_assert(offsetof(Q4RebarMailbox, lm_out) == 0x5CF40u);
-static_assert(offsetof(Q4RebarMailbox, reserved) == 0x5D840u);
+static_assert(offsetof(Q4RebarMailbox, route_trace) == 0x5D840u);
+static_assert(offsetof(Q4RebarMailbox, reserved) == 0x5EC40u);
 
 } // namespace qwen4

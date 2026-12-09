@@ -1,0 +1,167 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "qwen4_types.glslh"
+
+// Milestone 1D Shader 3.5: lm_head_argmax_topk_q4.comp
+// - WG=(256,1,1), <= 32 VGPRs, <= 2,048 B LDS (cap <= 4,096 B).
+// - Stage 0 (grid=(256, M, 1)): reduces V=248,320 logits into 256 per-WG (max_val, min_id) partials.
+// - Stage 1 (grid=(1, M, 1)): deterministic lowest-vocab_id bitonic sort over the 256 partials ->
+//     writes exact global argmax_id, argmax_val, and descending top64_ids/top64_logits into
+//     m_rebar.lm_out[m] (Q4LmHeadOut, 576 B/token).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define NEG_INF_F32 (-3.402823466e+38)
+#define INVALID_ID  0xFFFFFFFFu
+
+// Exact 576 B std430 mirror of Q4LmHeadOut (include/qwen4/rebar_abi.h)
+struct Q4LmHeadOut {
+    uint  argmax_id;       // +0x000
+    float argmax_val;      // +0x004
+    uint  top64_ids[64];   // +0x008..+0x107
+    float top64_logits[64];// +0x108..+0x207
+    uint  pad[14];         // +0x208..+0x23F
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32RW {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32RW {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 64) writeonly buffer LmOutWO {
+    Q4LmHeadOut out_arr[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t logits_addr;       // +0x00: [M, V] FP32 logits
+    uint64_t partial_vals_addr; // +0x08: [M, num_stage1_wgs] FP32
+    uint64_t partial_ids_addr;  // +0x10: [M, num_stage1_wgs] uint32_t
+    uint64_t lm_out_addr;       // +0x18: Q4LmHeadOut[4] BDA (m_rebar + 0x5CF40)
+    uint     active_m;          // +0x20: 1..4
+    uint     vocab_size;        // +0x24: 248320
+    uint     num_stage1_wgs;    // +0x28: 256
+    uint     stage;             // +0x2C: 0=STAGE1_REDUCE, 1=STAGE2_FINAL
+} pc;
+
+shared float s_vals[256];
+shared uint  s_ids[256];
+
+// Deterministic tie-breaker: strictly higher logit wins; on exact tie, lowest vocab_id wins.
+bool is_better(float val_a, uint id_a, float val_b, uint id_b) {
+    return (val_a > val_b) || (val_a == val_b && id_a < id_b);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m   = gl_WorkGroupID.y;
+    if (m >= pc.active_m) return;
+
+    if (pc.stage == 0u) {
+        // Stage 0: grid=(num_stage1_wgs, M, 1)
+        uint wg      = gl_WorkGroupID.x;
+        uint stride  = pc.num_stage1_wgs * 256u;
+        uint base    = m * pc.vocab_size;
+        F32RO logits = F32RO(pc.logits_addr);
+
+        float best_val = NEG_INF_F32;
+        uint  best_id  = INVALID_ID;
+
+        for (uint idx = wg * 256u + tid; idx < pc.vocab_size; idx += stride) {
+            float v = logits.data[base + idx];
+            if (is_better(v, idx, best_val, best_id)) {
+                best_val = v;
+                best_id  = idx;
+            }
+        }
+
+        // Wave32 deterministic argmax reduction
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            float ov = subgroupShuffleXor(best_val, off);
+            uint  oi = subgroupShuffleXor(best_id, off);
+            if (is_better(ov, oi, best_val, best_id)) {
+                best_val = ov;
+                best_id  = oi;
+            }
+        }
+
+        uint wave_id = tid >> 5;
+        uint lane    = tid & 31u;
+        if (lane == 0u) {
+            s_vals[wave_id] = best_val;
+            s_ids[wave_id]  = best_id;
+        }
+        barrier();
+
+        if (wave_id == 0u) {
+            float wv = (lane < 8u) ? s_vals[lane] : NEG_INF_F32;
+            uint  wi = (lane < 8u) ? s_ids[lane]  : INVALID_ID;
+            for (uint off = 4u; off > 0u; off >>= 1u) {
+                float ov = subgroupShuffleXor(wv, off);
+                uint  oi = subgroupShuffleXor(wi, off);
+                if (is_better(ov, oi, wv, wi)) {
+                    wv = ov;
+                    wi = oi;
+                }
+            }
+            if (lane == 0u) {
+                uint dst = m * pc.num_stage1_wgs + wg;
+                F32RW(pc.partial_vals_addr).data[dst] = wv;
+                U32RW(pc.partial_ids_addr).data[dst]  = wi;
+            }
+        }
+    } else {
+        // Stage 1: grid=(1, M, 1) — load up to 256 partials into LDS & bitonic-sort descending
+        uint pbase = m * pc.num_stage1_wgs;
+        float v = NEG_INF_F32;
+        uint  id = INVALID_ID;
+        if (tid < pc.num_stage1_wgs) {
+            v  = F32RW(pc.partial_vals_addr).data[pbase + tid];
+            id = U32RW(pc.partial_ids_addr).data[pbase + tid];
+        }
+        s_vals[tid] = v;
+        s_ids[tid]  = id;
+        barrier();
+
+        // Bitonic sort 256 entries descending by (val, -id)
+        for (uint k = 2u; k <= 256u; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                uint ixj = tid ^ j;
+                if (ixj > tid) {
+                    float va = s_vals[tid];
+                    uint  ia = s_ids[tid];
+                    float vb = s_vals[ixj];
+                    uint  ib = s_ids[ixj];
+                    bool ascending_block = ((tid & k) == 0u);
+                    // We want index 0 to be the BEST (highest val, lowest id).
+                    bool b_better = is_better(vb, ib, va, ia);
+                    bool do_swap  = ascending_block ? b_better : !b_better;
+                    if (do_swap) {
+                        s_vals[tid] = vb;
+                        s_ids[tid]  = ib;
+                        s_vals[ixj] = va;
+                        s_ids[ixj]  = ia;
+                    }
+                }
+                barrier();
+            }
+        }
+
+        LmOutWO lm_out = LmOutWO(pc.lm_out_addr);
+        if (tid == 0u) {
+            lm_out.out_arr[m].argmax_id  = s_ids[0];
+            lm_out.out_arr[m].argmax_val = s_vals[0];
+        }
+        if (tid < 64u) {
+            lm_out.out_arr[m].top64_ids[tid]    = s_ids[tid];
+            lm_out.out_arr[m].top64_logits[tid] = s_vals[tid];
+        }
+    }
+}

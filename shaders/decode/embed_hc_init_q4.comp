@@ -1,0 +1,64 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+
+#include "qwen4_types.glslh"
+
+// Milestone 1D Shader 3.2: embed_hc_init_q4.comp
+// - WG=(32,1,1), grid=(64, M, 1) (direct or indirect via IND_CMD_EMBED_HC_INIT).
+// - <= 24 VGPRs, 0 B LDS.
+// - Expands FP16 (or FP32) host_embed_in[m][2048] -> 4-stream FP32 X_0[m][4][2048] (.repeat(1,1,4)).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#define EMBED_HC_FLAG_IN_FP32 (1u << 0)
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16RO {
+    float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 64) readonly buffer RuntimeStateRO {
+    Q4TokenRuntimeState st;
+};
+
+layout(push_constant) uniform PC {
+    uint64_t embed_in_addr;      // +0x00: [M, 2048] FP16 (m_rebar + 0x58F40) or FP32
+    uint64_t x_out_addr;         // +0x08: [M, 4, 2048] FP32 X_0
+    uint64_t runtime_state_addr; // +0x10: optional Q4TokenRuntimeState BDA (0 = use active_m)
+    uint     active_m;           // +0x18: 1..4
+    uint     hidden_dim;         // +0x1C: 2048
+    uint     hc_streams;         // +0x20: 4
+    uint     flags;              // +0x24: bit0=EMBED_IN_FP32
+} pc;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+
+    uint eff_m = pc.active_m;
+    if (pc.runtime_state_addr != 0ul) {
+        eff_m = RuntimeStateRO(pc.runtime_state_addr).st.initial_m;
+    }
+    if (m >= eff_m || d >= pc.hidden_dim) return;
+
+    uint src_idx = m * pc.hidden_dim + d;
+    float v;
+    if ((pc.flags & EMBED_HC_FLAG_IN_FP32) != 0u) {
+        v = F32RO(pc.embed_in_addr).data[src_idx];
+    } else {
+        v = float(F16RO(pc.embed_in_addr).data[src_idx]);
+    }
+
+    F32WO x_out = F32WO(pc.x_out_addr);
+    uint dst_base = m * pc.hc_streams * pc.hidden_dim + d;
+    for (uint s = 0u; s < pc.hc_streams; ++s) {
+        x_out.data[dst_base + s * pc.hidden_dim] = v;
+    }
+}

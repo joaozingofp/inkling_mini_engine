@@ -1,0 +1,134 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_memory_scope_semantics : require
+
+#include "qwen4_types.glslh"
+
+// Milestone 1D Shader 3.1: decode_indirect_setup_q4.comp
+// - WG=(32,1,1), grid=(1,1,1), <= 32 VGPRs, 0 B LDS.
+// - Reads m_rebar.host_in (+0x58F00) -> populates Q4TokenRuntimeState & Q4IndirectDispatchBlock.
+// - Resets ONLY transient per-step flags; NEVER resets monotonic doorbells or #32 counters.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#define IND_CMD_EMBED_HC_INIT     2u
+#define IND_CMD_LM_HEAD_Q8        3u
+#define IND_CMD_LM_ARGMAX_S1      4u
+#define IND_CMD_LM_ARGMAX_FINAL   5u
+#define IND_CMD_QSA_IDX_HIST      6u
+#define IND_CMD_QSA_IDX_TOP512    7u
+#define IND_CMD_QSA_SPARSE_ATTN   8u
+#define IND_CMD_QSA_SPLITK_REDUCE 9u
+
+layout(buffer_reference, std430, buffer_reference_align = 64) readonly buffer HostInRO {
+    Q4HostTokenInput hin;
+};
+layout(buffer_reference, std430, buffer_reference_align = 64) buffer RuntimeStateRW {
+    Q4TokenRuntimeState st;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer IndirectBlockRW {
+    Q4IndirectDispatchCmd cmds[16];
+};
+layout(buffer_reference, std430, buffer_reference_align = 64) buffer RebarCtrlRW {
+    Q4RebarControl ctrl;
+};
+
+layout(push_constant) uniform PC {
+    uint64_t rebar_bda;           // +0x00: 2 MiB M_REBAR BDA (reads host_in at +0x58F00)
+    uint64_t runtime_state_addr;  // +0x08: Q4TokenRuntimeState BDA (128 B)
+    uint64_t indirect_block_addr; // +0x10: Q4IndirectDispatchBlock BDA (256 B)
+    uint     vocab_size;          // +0x18: 248320
+    uint     qsa_num_splits;      // +0x1C: S (1..64)
+    uint     lm_rows_per_wg;      // +0x20: 4
+    uint     flags;               // +0x24: 0
+} pc;
+
+void main() {
+    if (gl_LocalInvocationID.x != 0u) return;
+
+    HostInRO hin_buf = HostInRO(pc.rebar_bda + QWEN4_REBAR_OFF_HOST_IN);
+    Q4HostTokenInput h = hin_buf.hin;
+
+    uint active_m = clamp(h.initial_m, 1u, QWEN4_REBAR_MAX_M);
+    uint vocab    = (h.vocab_size > 0u) ? h.vocab_size : pc.vocab_size;
+    if (vocab == 0u) vocab = QWEN4_VOCAB_SIZE;
+
+    uint active_kv  = h.pos_base + active_m;
+    uint num_blocks = (active_kv + 3u) >> 2;
+    uint num_pages  = (active_kv + 63u) >> 6;
+    uint splits     = clamp(pc.qsa_num_splits, 1u, 64u);
+    uint rows_wg    = max(pc.lm_rows_per_wg, 1u);
+    uint lm_wgs     = (vocab + rows_wg - 1u) / rows_wg;
+
+    // Reset ONLY transient per-step watchdog flag (NEVER monotonic doorbells or #32 counters)
+    if (pc.rebar_bda != 0ul) {
+        RebarCtrlRW ctrl_rw = RebarCtrlRW(pc.rebar_bda);
+        ctrl_rw.ctrl.watchdog_tripped = QWEN4_REBAR_WD_OK;
+        ctrl_rw.ctrl.initial_m        = active_m;
+    }
+
+    if (pc.runtime_state_addr != 0ul) {
+        RuntimeStateRW st_rw = RuntimeStateRW(pc.runtime_state_addr);
+        st_rw.st.seq_len              = h.seq_len;
+        st_rw.st.pos_base             = h.pos_base;
+        st_rw.st.initial_m            = active_m;
+        st_rw.st.token_seq            = h.token_seq;
+        st_rw.st.engram_target_seq    = h.engram_target_seq;
+        st_rw.st.gdn_state_buf_idx    = h.gdn_state_buf_idx & 1u;
+        st_rw.st.mtp_commit_count     = clamp(h.mtp_commit_count, 1u, active_m);
+        st_rw.st.resskip_enabled      = h.resskip_enabled;
+        st_rw.st.resskip_thresh       = h.resskip_thresh;
+        st_rw.st.vocab_size           = vocab;
+        st_rw.st.debug_flags          = h.debug_flags;
+        st_rw.st.qsa_sink_blocks      = h.qsa_sink_blocks;
+        st_rw.st.qsa_local_blocks     = h.qsa_local_blocks;
+        st_rw.st.qsa_num_blocks       = num_blocks;
+        st_rw.st.qsa_num_pages        = num_pages;
+        st_rw.st.qsa_active_kv_tokens = active_kv;
+    }
+
+    if (pc.indirect_block_addr != 0ul) {
+        IndirectBlockRW ind = IndirectBlockRW(pc.indirect_block_addr);
+
+        ind.cmds[IND_CMD_EMBED_HC_INIT].x = 64u;
+        ind.cmds[IND_CMD_EMBED_HC_INIT].y = active_m;
+        ind.cmds[IND_CMD_EMBED_HC_INIT].z = 1u;
+        ind.cmds[IND_CMD_EMBED_HC_INIT].pad = 0u;
+
+        ind.cmds[IND_CMD_LM_HEAD_Q8].x = lm_wgs;
+        ind.cmds[IND_CMD_LM_HEAD_Q8].y = active_m;
+        ind.cmds[IND_CMD_LM_HEAD_Q8].z = 1u;
+        ind.cmds[IND_CMD_LM_HEAD_Q8].pad = 0u;
+
+        ind.cmds[IND_CMD_LM_ARGMAX_S1].x = 256u;
+        ind.cmds[IND_CMD_LM_ARGMAX_S1].y = active_m;
+        ind.cmds[IND_CMD_LM_ARGMAX_S1].z = 1u;
+        ind.cmds[IND_CMD_LM_ARGMAX_S1].pad = 0u;
+
+        ind.cmds[IND_CMD_LM_ARGMAX_FINAL].x = 1u;
+        ind.cmds[IND_CMD_LM_ARGMAX_FINAL].y = active_m;
+        ind.cmds[IND_CMD_LM_ARGMAX_FINAL].z = 1u;
+        ind.cmds[IND_CMD_LM_ARGMAX_FINAL].pad = 0u;
+
+        ind.cmds[IND_CMD_QSA_IDX_HIST].x = 128u;
+        ind.cmds[IND_CMD_QSA_IDX_HIST].y = active_m;
+        ind.cmds[IND_CMD_QSA_IDX_HIST].z = 1u;
+        ind.cmds[IND_CMD_QSA_IDX_HIST].pad = 0u;
+
+        ind.cmds[IND_CMD_QSA_IDX_TOP512].x = 1u;
+        ind.cmds[IND_CMD_QSA_IDX_TOP512].y = active_m;
+        ind.cmds[IND_CMD_QSA_IDX_TOP512].z = 1u;
+        ind.cmds[IND_CMD_QSA_IDX_TOP512].pad = 0u;
+
+        ind.cmds[IND_CMD_QSA_SPARSE_ATTN].x = splits;
+        ind.cmds[IND_CMD_QSA_SPARSE_ATTN].y = 2u;
+        ind.cmds[IND_CMD_QSA_SPARSE_ATTN].z = active_m;
+        ind.cmds[IND_CMD_QSA_SPARSE_ATTN].pad = 0u;
+
+        ind.cmds[IND_CMD_QSA_SPLITK_REDUCE].x = 16u;
+        ind.cmds[IND_CMD_QSA_SPLITK_REDUCE].y = active_m;
+        ind.cmds[IND_CMD_QSA_SPLITK_REDUCE].z = 1u;
+        ind.cmds[IND_CMD_QSA_SPLITK_REDUCE].pad = 0u;
+    }
+}
