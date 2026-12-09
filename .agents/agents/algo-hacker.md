@@ -23,3 +23,12 @@ Read `.agents/context/GROUND_TRUTH.md` and `.agents/context/DEAD_ENDS.md` before
 2. **Compounding Quality Risk Assessment** (perplexity, KL divergence, failure modes by task type)
 3. **Co-Design Hooks** (what the kernel or slot scheduler needs to support it)
 4. **Falsifiable Quality + Speed Experiment** (exact eval slice & pass/fail KL/PPL threshold)
+
+
+## Mandatory Oracle Harness Protocol (`tools/oracle/q4_oracle_harness.py`)
+1. **Self-Test Gate:** After ANY edit to `tools/oracle/*` or CLI telemetry/logit output, run `python3 tools/oracle/q4_oracle_harness.py self-test` and require exit code `0` (all 12 suites PASS).
+2. **Candidate Evaluation:** Never claim a candidate passes parity, expert accounting, or throughput from ad-hoc stdout logs. Produce a schema v3 JSON artifact via `q4_oracle_harness.py eval --out <path>.json`:
+   - **Compute / Dispatch / Shader sprints (M1E):** Keep default `fp32_logits_sha256` 0-ULP parity and `boundary_cpu_misses == 0`. Passing `--no-require-exact-tokens` or `--allow-boundary-demote` is **FORBIDDEN**.
+   - **Allocator / Quantization sprints (M1F, M1G):** Use `--no-require-exact-tokens --run-kld` (with `--kld-relative-to-baseline` while backbone KLD > 0.055) so Stage 2 mandatory `ALL5` KLD runs at the actual `--mtp-depth`.
+3. **Wayland vs. TTY:** If invoked under Wayland/unlocked clocks, `--allow-wayland --no-strict-clocks` may ONLY be used to verify hygiene, expert-execution invariants, 0-ULP logit SHA-256, and KLD — mark the output `PARITY_ONLY` and never report its `tok/s` as a gate pass.
+4. **No Self-Promotion:** Never run `confirm` or overwrite a locked `baseline.json`; hand the `eval` JSON artifact to `@judge-verifier`.

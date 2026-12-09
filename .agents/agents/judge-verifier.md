@@ -32,3 +32,13 @@ expected_delta:
 falsifiable_next_test: "<exact micro-benchmark, RGA check, or Python trace replay + pass/fail threshold>"
 new_dead_ends_to_log: [] # Items to append to DEAD_ENDS.md if refuted
 ```
+
+## Mandatory Oracle Harness Adjudication (`tools/oracle/q4_oracle_harness.py`)
+1. **No Artifact, No Throughput Verdict:** Reject any performance or parity claim backed only by terminal summaries or single-pass `ctest` runs. Require a `q4_oracle_harness.py` schema v3 JSON artifact (`eval` for candidate acceptance, `confirm` with `verdict == "CONFIRMED_PROMOTE"` before promoting a baseline or tagging a milestone).
+2. **Required JSON Audit Fields:** Before signing off, explicitly verify and quote from the JSON artifact:
+   - `verdict` (`ACCEPT` / `CONFIRMED_PROMOTE`) and `preflight.ok == true` with `preflight.strict == true` (Headless TTY + `profile_peak`/`high` + CPU `performance` governor)
+   - `interleaved_abba == true` (unless explicitly waiving to `--stored-baseline` with `evals_since_baseline <= 10`)
+   - `parity_mode` & `kld_only_gate`: MUST be `fp32_logits_sha256` (`logit_parity_match == true`, `kld_only_gate == false`, `allow_boundary_demote == false`) on pure compute/dispatch sprints (M1E); MUST have `kld_gate.passed == true` and `kld_gate.full_all5_evaluated == true` at the candidate's actual `mtp_depth` on allocator/quant sprints (M1F/M1G)
+   - `candidate_results.hygiene_all_ok == true` (0 swap, 0 major faults, 0 dynamic allocs, 0 watchdogs, 0 HQ-2 violations, exact `steps * L * top_k` expert invariant)
+   - `routing_drift` and `warnings` (preserve any non-empty warning in `minority_dissent_preserved`)
+3. **Two-Phase Dev Sign-Off:** If an `eval` artifact was produced under `--allow-wayland --no-strict-clocks`, issue at most `CODE_AND_PARITY_PASS (PENDING_TTY_CONFIRM)` — never promote a baseline or close a speed milestone until a Headless TTY `confirm` run exits `0`.

@@ -248,3 +248,18 @@ All production pipelines verified forced Wave32, `Spilled VGPRs = 0`, `Spilled S
 | **0.8D-2 `qsa_indexer_top512_select`** | `64 (17)` / `16` | `11.0 KiB` | **`17.9 µs/L <= 20`** (`57.8 µs/L` combined) | `100%` exact incl. 66k zero-ties | **PASS** |
 | **0.8D-3 `qsa_sparse_attn_nvfp4` (LDS)** | `64` / `16` | `4.0 KiB` | **`17.0 µs/L <= 25`** (`2.44×` vs L0); Reduce `1.3 µs/L`; `M=4 = 63.9 µs/L` | `max_abs=1.22e-4`, `0`-ULP repeat | **PASS** |
 | **0.8D-4 `prefill_fa2_hd256` (`Br=64×Bc=32`)** | **`128 (124/128)` / `8`** | **`23.0 KiB`** | **`5.753 ms` (`11.85 TFLOPS >= 10.5`)** (`+30.5%` vs `32×32`, `+58.2%` vs `64×16`) | `max_abs=5.10e-5 <= 1e-4` | **PASS** |
+
+
+---
+
+## §9. Battle 1E Throughput, Dispatch, `SPEC_M` & Multi-Miss CPU Baseline (2026-12-09)
+> **Source:** `docs/BATTLE_1E_REPORT.md` (`phase0/battle_1e/probe_1e0{1,2,3,4}_*` on live `marcryzen-llinus`, Mesa `26.3.1` RADV ACO, Vulkan `1.4.363`, Ryzen 5 5600X 5c No-SMT AVX2).
+
+| Probe / Mechanism | Live Silicon Measurement (`marcryzen-llinus`) | Impact / Verdict |
+| :--- | :--- | :--- |
+| **1E-01 Static CB Record** | `CB_HEADLESS_M1=0.17–0.25 ms`, `M_VERIFY=0.11–0.15 ms`, `MTP_DRAFT=0.005 ms`, `ROLLBACK=0.0005 ms` (ALL templates currently re-record per step) | Static CB replay saves `0.11–0.25 ms/step` |
+| **1E-01 `HL_32K` / `HL_264K` Baseline** | `HL_32K`: `M=1` `27.8–28.8 tok/s` (`35.4 ms`), `M=2` `31.4–34.0 tok/s` (`58.5 ms`). `HL_264K`: `M=1` `26.6–26.9 tok/s` (`37.3 ms`, `gpu=15.6 ms`, `cpu=21.7 ms`, `267 misses/step`), `M=2` prose `32.6 tok/s` (`60.5 ms`) | Resolves `BATTLE-1E-00` (`17.09 ms` vs `22.41 ms` = `238` vs `269` misses/step; swap cliff spikes `cpu_moe` to `46–50 ms` if `VmSwap > 0`) |
+| **1E-02 Barrier & Dispatch Tax** | `VkMemoryBarrier2` = **`1.238 µs/barrier`** (`142` fewer = `0.176 ms`); `162× grid=(1,1,1)` HC = **`1.392 ms`** → `81× grid=(32,1,1)` = **`0.067 ms`** (**`-1.325 ms`**); GDN `in_proj_z` fold (`30×`) = **`-0.482 ms`**; QSA `4*M` merge (`10×`) = **`-0.179 / -0.288 / -0.421 ms`** (`M=1/2/3`) | Total `743→601` + multi-WG HC saves **`1.986 ms/step`** (`M=1`) / **`~2.1–2.8 ms`** (`M=2`) |
+| **1E-03 `SPEC_M ∈ {1,2,3}` ACO Gate** | `0` spills, `0 B` scratch, `64` VGPRs, `16` waves/SIMD, `0`-ULP exact (`max_diff=0.0`) across ALL `M=1..3`. `T(M)/T(1)`: `lm_head_q8` = **`1.074×` (`M=2`) / `1.265×` (`M=3`)** (vs current `2.020×`!); `dense_nvfp4` = `1.422× / 1.981×`; `moe_nvfp4` (`168E`) = **`1.171× / 1.362×`** | **PASS** for `SPEC_M=2` and `SPEC_M=3`; `lm_head_q8` `SPEC_M=2` alone saves `~1.98 ms/round` |
+| **1E-04 Real 40L CPU Replay (`256` real tokens)** | **Unranked 1E:** `M=1` `19.51 ms` (`249.3` misses), `M=2` `31.82 ms` (`391.4`), `M=3` `42.84 ms` (`516.4`), `M=4` `53.23 ms` (`620.8`). **OptC-HQ3 1F (`2k 4.5 + 6k 3.5`):** `M=1` **`14.47 ms`** (`181.3`), `M=2` **`24.38 ms`** (`295.7`), `M=3` **`33.33 ms`** (`399.3`), `M=4` **`41.20 ms`** (`487.8`) | OptC-HQ3 saves **`-5.04 ms`** (`M=1`) / **`-7.44 ms`** (`M=2`); **`2,000` `4.5-bpw` RAM slots add `0 ms` DDR4 tax** (`-0.22` to `-0.37 ms` vs pure `3.5-bpw`) |
+| **Silicon-Anchored Gates (`264k`)** | **1E (Unranked):** `M=1 >= 28.0 tok/s`, `M=2 >= 32.0 tok/s` (`40 tok/s` physically impossible on unranked ERT). **1F (OptC-HQ3 + 1E):** `M=1 >= 34.0 tok/s`, `M=2 >= 40.0 tok/s` | Lock `M=2 >= 40.0 tok/s` strictly to **1E + 1F combined** |
