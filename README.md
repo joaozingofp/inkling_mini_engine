@@ -51,3 +51,29 @@ hardware and optimization background, while the active model scope and
 implementation decisions are defined by `IMPLEMENTATION_PLAN_QWEN4.md`.
 The machine-specific measurements should not be read as general performance
 claims for other GPUs or systems.
+
+## A note on where this ends
+
+This project stops at Milestone 1E.
+
+The gate report in `BATTLE_1E_REPORT.md` is the reason. The plan had been built
+toward a set of throughput targets that didn't survive contact with the
+silicon — not because the code was wrong, but because the targets were ahead
+of what an 8 GB RX 7600 could deliver at this quality. The same discipline
+that carried the project through six milestones is the one that said to put
+it down.
+
+I don't think of this as a failure, and I'd rather not pretend it's a
+victory. It's the third thing, the one that's harder to say: a complete,
+honest record of what it takes to run a 35B model on consumer hardware,
+including the measurements that say when it doesn't.
+
+The thing I keep coming back to is that the methodology is the output. The
+Dead Ends file, the Empirical Baseline, the Oracle Harness, the ACO audits,
+the probe that falsified the M=2 target before the shader rewrite — none of
+that is wasted. The engine was the point, but the method outlived it, and
+that seems like a fair trade.
+
+The hardware was real. The measurements were real. The stopping was real too.
+
+— marcos, December 2026
