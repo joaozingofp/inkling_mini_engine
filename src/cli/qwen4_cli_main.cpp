@@ -43,6 +43,7 @@ struct CliOptions {
     bool             load_engram    = true;
     bool             allow_cow_dev  = false;
     bool             stop_on_eos    = true;
+    bool             uniform_4p5    = false;
 };
 
 void print_usage(const char* prog) {
@@ -71,6 +72,7 @@ void print_usage(const char* prog) {
         "  --telemetry-json <path.json>  Write telemetry summary JSON\n"
         "  --shader-dir <dir>            Override compiled SPIR-V directory\n"
         "  --allow-cow-dev               Allow COW filesystem when FS_NOCOW_FL unavailable\n"
+        "  --uniform-4p5                 Evaluate all non-VRAM interior experts in 4.5-bpw NVFP4 (HQ-3 ref)\n"
         "  --no-stop-eos                 Do not stop early on eos_token_id (248044)\n"
         "  --help                        Show this help\n",
         prog);
@@ -184,6 +186,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             const char* v = need("--shader-dir"); if (!v) return false; opts.shader_dir = v;
         } else if (arg == "--allow-cow-dev") {
             opts.allow_cow_dev = true;
+        } else if (arg == "--uniform-4p5") {
+            opts.uniform_4p5 = true;
         } else if (arg == "--no-stop-eos") {
             opts.stop_on_eos = false;
         } else if (arg == "--help" || arg == "-h") {
@@ -242,11 +246,12 @@ int main(int argc, char** argv) {
     }
 
     DecodeSchedulerInitParams init_p{};
-    init_p.q4k_path      = opts.q4k_path;
-    init_p.engram_path   = opts.engram_path;
-    init_p.shader_dir    = opts.shader_dir;
-    init_p.allow_cow_dev = opts.allow_cow_dev;
-    init_p.load_engram   = opts.load_engram;
+    init_p.q4k_path              = opts.q4k_path;
+    init_p.engram_path           = opts.engram_path;
+    init_p.shader_dir            = opts.shader_dir;
+    init_p.allow_cow_dev         = opts.allow_cow_dev;
+    init_p.load_engram           = opts.load_engram;
+    init_p.force_uniform_4p5_cpu = opts.uniform_4p5;
 
     if (opts.mode_str == "headless-264k") {
         init_p.config.profile            = Q4RuntimeProfile::HEADLESS_264K;

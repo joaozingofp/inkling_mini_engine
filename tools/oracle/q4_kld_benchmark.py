@@ -1985,6 +1985,7 @@ def _dump_llama_cpp_python(
     n_batch: int,
     n_gpu_layers: int,
     n_threads: int,
+    only_slice: Optional[str] = None,
 ) -> None:
     """
     Uses llama-cpp-python feeding the EXACT uint32 token IDs from eval_bundle.json.
@@ -1992,8 +1993,9 @@ def _dump_llama_cpp_python(
     """
     from llama_cpp import Llama  # type: ignore
 
+    selected = _select_slices(manifest, only_slice)
     vocab_size = int(manifest["vocab_size"])
-    num_eval = int(manifest["total_eval_positions"])
+    num_eval = sum(int(sl["num_eval_positions"]) for sl in selected)
     out_np_dtype = np.float16 if dtype_code == DTYPE_FP16 else np.float32
 
     print(
@@ -2017,7 +2019,7 @@ def _dump_llama_cpp_python(
         )
         t0 = time.perf_counter()
         done = 0
-        for sl in manifest["slices"]:
+        for sl in selected:
             t_off = sl["token_offset"]
             n_tok = sl["num_tokens"]
             es = sl["eval_start_in_slice"]
@@ -2043,6 +2045,18 @@ def _dump_llama_cpp_python(
                 f"({done}/{num_eval}, {time.perf_counter() - t0:.1f}s)",
                 flush=True,
             )
+    if only_slice:
+        Path(str(out_path) + ".slices.json").write_text(
+            json.dumps(
+                {
+                    "bundle_sha256": manifest["bundle_sha256"],
+                    "slices": [sl["name"] for sl in selected],
+                    "num_positions": done,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
     print(f"Saved GGUF logits -> {out_path}")
 
 
@@ -2055,9 +2069,11 @@ def _dump_q4k_subprocess(
     size_gib: float,
     q4k_cmd_template: str,
     raw_logits_dtype: str,
+    only_slice: Optional[str] = None,
 ) -> None:
+    selected = _select_slices(manifest, only_slice)
     vocab_size = int(manifest["vocab_size"])
-    num_eval = int(manifest["total_eval_positions"])
+    num_eval = sum(int(sl["num_eval_positions"]) for sl in selected)
     out_np_dtype = np.float16 if dtype_code == DTYPE_FP16 else np.float32
     in_np_dtype = np.float16 if raw_logits_dtype == "fp16" else np.float32
 
@@ -2070,7 +2086,7 @@ def _dump_q4k_subprocess(
             )
             t0 = time.perf_counter()
             done = 0
-            for sl in manifest["slices"]:
+            for sl in selected:
                 t_off = sl["token_offset"]
                 n_tok = sl["num_tokens"]
                 es = sl["eval_start_in_slice"]
@@ -2109,6 +2125,18 @@ def _dump_q4k_subprocess(
                     f"({done}/{num_eval}, {time.perf_counter() - t0:.1f}s)",
                     flush=True,
                 )
+    if only_slice:
+        Path(str(out_path) + ".slices.json").write_text(
+            json.dumps(
+                {
+                    "bundle_sha256": manifest["bundle_sha256"],
+                    "slices": [sl["name"] for sl in selected],
+                    "num_positions": done,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
     print(f"Saved .q4k logits -> {out_path}")
 
 
@@ -2120,9 +2148,11 @@ def _import_raw_logits(
     dtype_code: int,
     label: str,
     size_gib: float,
+    only_slice: Optional[str] = None,
 ) -> None:
+    selected = _select_slices(manifest, only_slice)
     vocab_size = int(manifest["vocab_size"])
-    num_eval = int(manifest["total_eval_positions"])
+    num_eval = sum(int(sl["num_eval_positions"]) for sl in selected)
     in_dt = np.float16 if raw_dtype_str == "fp16" else np.float32
     out_dt = np.float16 if dtype_code == DTYPE_FP16 else np.float32
 
@@ -2134,6 +2164,18 @@ def _import_raw_logits(
         )
         for i in range(num_eval):
             fh.write(np.asarray(mm[i], dtype=out_dt).tobytes())
+    if only_slice:
+        Path(str(out_path) + ".slices.json").write_text(
+            json.dumps(
+                {
+                    "bundle_sha256": manifest["bundle_sha256"],
+                    "slices": [sl["name"] for sl in selected],
+                    "num_positions": num_eval,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
     print(f"Wrapped raw logits ({raw_path}) -> {out_path}")
 
 
@@ -2180,6 +2222,7 @@ def cmd_dump_bf16(args: argparse.Namespace) -> None:
             n_batch=args.n_batch,
             n_gpu_layers=args.n_gpu_layers,
             n_threads=args.n_threads,
+            only_slice=args.only_slice,
         )
     elif args.backend == "raw":
         _import_raw_logits(
@@ -2190,6 +2233,7 @@ def cmd_dump_bf16(args: argparse.Namespace) -> None:
             dtype_code,
             label=args.label,
             size_gib=args.size_gib,
+            only_slice=args.only_slice,
         )
     else:
         raise ValueError(f"Unknown backend: {args.backend}")
@@ -2213,8 +2257,20 @@ def cmd_dump_candidate(args: argparse.Namespace) -> None:
             n_batch=args.n_batch,
             n_gpu_layers=args.n_gpu_layers,
             n_threads=args.n_threads,
+            only_slice=args.only_slice,
         )
     elif args.backend == "q4k":
+        if (
+            args.q4k_cmd
+            and "uniform" in args.label.lower()
+            and "--uniform-4p5" not in args.q4k_cmd
+        ):
+            print(
+                "[WARN] --label mentions 'uniform' but --q4k-cmd does not include '--uniform-4p5'; "
+                "qwen4_decode defaults to Hybrid 4.5/3.5-bpw unless --uniform-4p5 is passed!",
+                file=sys.stderr,
+                flush=True,
+            )
         _dump_q4k_subprocess(
             manifest,
             tokens,
@@ -2224,6 +2280,7 @@ def cmd_dump_candidate(args: argparse.Namespace) -> None:
             size_gib=args.size_gib,
             q4k_cmd_template=args.q4k_cmd,
             raw_logits_dtype=args.raw_dtype,
+            only_slice=args.only_slice,
         )
     elif args.backend == "raw":
         _import_raw_logits(
@@ -2234,6 +2291,7 @@ def cmd_dump_candidate(args: argparse.Namespace) -> None:
             dtype_code,
             label=args.label,
             size_gib=args.size_gib,
+            only_slice=args.only_slice,
         )
     else:
         raise ValueError(f"Unknown backend: {args.backend}")
@@ -3009,7 +3067,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cnd.add_argument(
         "--q4k-cmd",
         default=None,
-        help="Command template for qwen4_decode using {tokens_bin} and {logits_out}",
+        help="Command template for qwen4_decode using {tokens_bin} and {logits_out} (pass --uniform-4p5 for Uniform-4.5 runs)",
     )
     p_cnd.add_argument("--raw-logits", default=None, help="Flat logits file (if --backend raw)")
     p_cnd.add_argument("--raw-dtype", choices=["fp16", "fp32"], default="fp32")
@@ -3018,6 +3076,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cnd.add_argument("--n-gpu-layers", type=int, default=0)
     p_cnd.add_argument("--n-threads", type=int, default=5)
     p_cnd.add_argument("--fp32", action="store_true", help="Store FP32 logits instead of FP16")
+    p_cnd.add_argument(
+        "--only-slice",
+        default=None,
+        help="Comma-separated slice name(s) to run (e.g. 'prose' for a fast ablation)",
+    )
     p_cnd.add_argument("--label", required=True, help="Candidate display label")
     p_cnd.add_argument("--size-gib", type=float, default=0.0, help="Resident trunk size in GiB")
     p_cnd.add_argument("--out", required=True, help="Output .q4logits path")

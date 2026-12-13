@@ -382,6 +382,34 @@ void test_end_to_end_pack_and_inspect() {
         EXPECT_TRUE(run_cmd(std::string(QWEN4_INSPECT_BIN) + " " + engr_1l) == 0);
         EXPECT_TRUE(run_cmd(std::string(QWEN4_INSPECT_BIN) + " " + q4k_1l +
                             " --verify-all-slots --bind-engram " + engr_1l) == 0);
+
+        // Verify small-weight (std ~ 0.02) dense NVFP4 tensor_scale at +0x34 and 0.0f -> 1.0f fallback
+        static_assert(offsetof(Q4kDenseTensorDesc, tensor_scale) == 0x34u);
+        EXPECT_TRUE(q4k_effective_tensor_scale(0.0f) == 1.0f);
+        EXPECT_TRUE(q4k_effective_tensor_scale(0.125f) == 0.125f);
+        int fd = ::open(q4k_1l.c_str(), O_RDONLY);
+        EXPECT_TRUE(fd >= 0);
+        if (fd >= 0) {
+            Q4kFileHeader hdr{};
+            EXPECT_TRUE(::pread(fd, &hdr, sizeof(hdr), 0) == static_cast<ssize_t>(sizeof(hdr)));
+            const size_t n_descs = static_cast<size_t>(hdr.dense_manifest_bytes / sizeof(Q4kDenseTensorDesc));
+            std::vector<Q4kDenseTensorDesc> descs(n_descs);
+            EXPECT_TRUE(::pread(fd, descs.data(), hdr.dense_manifest_bytes,
+                                static_cast<off_t>(hdr.dense_manifest_offset)) ==
+                        static_cast<ssize_t>(hdr.dense_manifest_bytes));
+            ::close(fd);
+            uint32_t nvfp4_seen = 0;
+            for (const auto& d : descs) {
+                if (d.byte_size == 0) break;
+                if (d.dtype == static_cast<uint8_t>(Q4kDenseDtype::NVFP4_NIB)) {
+                    EXPECT_TRUE(std::isfinite(d.tensor_scale));
+                    EXPECT_TRUE(d.tensor_scale > 0.0f && d.tensor_scale < 1.0f);
+                    EXPECT_TRUE(q4k_effective_tensor_scale(d.tensor_scale) == d.tensor_scale);
+                    ++nvfp4_seen;
+                }
+            }
+            EXPECT_TRUE(nvfp4_seen > 0u);
+        }
     }
 
     // 2. 40L synthetic dual-slab .q4k (L0,L1,L38,L39 sealed 4.5-bpw; L2..L37 dual-slab 3.5-bpw)

@@ -175,7 +175,7 @@ struct alignas(64) Q4kDenseTensorDesc {
     uint64_t section_rel_offset; // +0x20
     uint64_t byte_size;          // +0x28
     uint32_t crc32c;             // +0x30
-    uint32_t pad2;               // +0x34
+    float    tensor_scale;       // +0x34: two-level NVFP4 tensor_scale (0.0f = legacy 1.0f)
     uint64_t reserved;           // +0x38
 };
 
@@ -187,7 +187,12 @@ static_assert(offsetof(Q4kDenseTensorDesc, dim0) == 0x0Cu);
 static_assert(offsetof(Q4kDenseTensorDesc, section_rel_offset) == 0x20u);
 static_assert(offsetof(Q4kDenseTensorDesc, byte_size) == 0x28u);
 static_assert(offsetof(Q4kDenseTensorDesc, crc32c) == 0x30u);
+static_assert(offsetof(Q4kDenseTensorDesc, tensor_scale) == 0x34u);
 static_assert(offsetof(Q4kDenseTensorDesc, reserved) == 0x38u);
+
+inline float q4k_effective_tensor_scale(float ts) noexcept {
+    return (ts == 0.0f) ? 1.0f : ts;
+}
 
 // Section 6 — Planar 4.5-bpw NVFP4 Expert Slot (exact 1,773,568 B = 0x1B1000 = 433 * 4 KiB)
 struct alignas(64) Q4Nvfp4MetaTail {

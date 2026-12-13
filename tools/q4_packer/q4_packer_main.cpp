@@ -273,7 +273,8 @@ bool write_dense_blob(NoCowFileWriter& writer,
                       const void* data,
                       size_t byte_size,
                       std::vector<Q4kDenseTensorDesc>& descs,
-                      std::string* err) {
+                      std::string* err,
+                      float tensor_scale = 1.0f) {
     if (!align_section_offset(writer, model_sha, section_start_offset, kCacheLineBytes, err)) {
         return false;
     }
@@ -290,6 +291,7 @@ bool write_dense_blob(NoCowFileWriter& writer,
     desc.section_rel_offset = writer.offset() - section_start_offset;
     desc.byte_size          = byte_size;
     desc.crc32c             = crc32c_bytes(data, byte_size);
+    desc.tensor_scale       = tensor_scale;
 
     model_sha.update(data, byte_size);
     if (!writer.write_all(data, byte_size, err)) return false;
@@ -481,20 +483,20 @@ bool emit_nvfp4_matrix(const SafeTensorsReader* reader,
 
     std::vector<uint8_t> nib(static_cast<size_t>(rows) * (cols / 2u));
     std::vector<uint8_t> scl(static_cast<size_t>(rows) * (cols / 16u));
-    (void)quantize_matrix_nvfp4(f32.data(), static_cast<int>(rows), static_cast<int>(cols),
-                                nib.data(), scl.data(), /*use_tensor_scale=*/false);
+    const float tscale = quantize_matrix_nvfp4(f32.data(), static_cast<int>(rows), static_cast<int>(cols),
+                                               nib.data(), scl.data(), /*use_tensor_scale=*/true);
     if (!write_dense_blob(writer, model_sha, section_start_offset,
                           next_tid++, layer_id, sub_idx_nib,
                           Q4kDenseDtype::NVFP4_NIB, residency,
                           rows, cols / 2u, 1u,
-                          nib.data(), nib.size(), descs, err)) {
+                          nib.data(), nib.size(), descs, err, tscale)) {
         return false;
     }
     return write_dense_blob(writer, model_sha, section_start_offset,
                             next_tid++, layer_id, sub_idx_scl,
                             Q4kDenseDtype::E4M3_U8, residency,
                             rows, cols / 16u, 1u,
-                            scl.data(), scl.size(), descs, err);
+                            scl.data(), scl.size(), descs, err, tscale);
 }
 
 // Packs a 4-stream HC mixer (attn_hyper_connection, mlp_hyper_connection, or final hyper_connection_mixer).

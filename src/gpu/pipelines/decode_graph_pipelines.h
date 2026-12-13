@@ -95,6 +95,25 @@ struct Q4LayerWeightBdas {
     uint64_t ple_norm_key_fp32 = 0ULL;       // Q4K_SUB_PLE_NORM_KEY_FP32       (85)
     uint64_t ple_norm_query_fp32 = 0ULL;     // Q4K_SUB_PLE_NORM_QUERY_FP32     (86)
     uint64_t ple_norm_conv_fp32 = 0ULL;      // Q4K_SUB_PLE_NORM_CONV_FP32      (87)
+
+    // Per-matrix two-level NVFP4 tensor_scales (default 1.0f for legacy .q4k)
+    float attn_hc_wdown_tensor_scale = 1.0f;
+    float attn_hc_wup_tensor_scale   = 1.0f;
+    float mlp_hc_wdown_tensor_scale  = 1.0f;
+    float mlp_hc_wup_tensor_scale    = 1.0f;
+    float shared_gate_tensor_scale   = 1.0f;
+    float shared_up_tensor_scale     = 1.0f;
+    float shared_down_tensor_scale   = 1.0f;
+    float gdn_inproj_qkv_tensor_scale = 1.0f;
+    float gdn_inproj_z_tensor_scale   = 1.0f;
+    float gdn_out_proj_tensor_scale   = 1.0f;
+    float qsa_q_proj_tensor_scale     = 1.0f;
+    float qsa_k_proj_tensor_scale     = 1.0f;
+    float qsa_v_proj_tensor_scale     = 1.0f;
+    float qsa_o_proj_tensor_scale     = 1.0f;
+    float qsa_idx_qk_tensor_scale     = 1.0f;
+    float ple_key_proj_tensor_scale   = 1.0f;
+    float ple_val_proj_tensor_scale   = 1.0f;
 };
 
 // Global PINNED_STATIC weight BDAs (layer_id = 0xFFFF, Q4kGlobalSubIdx 1:1)
@@ -106,6 +125,9 @@ struct Q4GlobalWeightBdas {
     uint64_t final_hc_wup_nib = 0ULL;        // Q4K_GLOBAL_FINAL_HC_WUP_NIB     (12)
     uint64_t final_hc_wup_scl = 0ULL;        // Q4K_GLOBAL_FINAL_HC_WUP_SCL     (13)
     uint64_t final_hc_norm_fp32 = 0ULL;      // Q4K_GLOBAL_FINAL_HC_NORM_FP32   (14)
+
+    float final_hc_wdown_tensor_scale = 1.0f;
+    float final_hc_wup_tensor_scale   = 1.0f;
 };
 
 // MTP_HEAD weight BDAs (layer_id = 40, Q4kMtpSubIdx 1:1)
@@ -162,6 +184,24 @@ struct Q4MtpWeightBdas {
     uint64_t shared_expert_gate = 0ULL;      // Q4K_MTP_SHARED_EXPERT_GATE_FP32 (67)
     uint64_t shared_expert_slot_bda = 0ULL;  // Optional packed Q4Nvfp4ExpertSlot BDA for folded MoE
     uint64_t routed_experts_base_bda = 0ULL; // Q4K_MTP_ROUTED_EXPERTS_SLOTS    (70)
+
+    // Per-matrix two-level NVFP4 tensor_scales (default 1.0f for legacy .q4k)
+    float fc_embed_tensor_scale       = 1.0f;
+    float fc_hidden_tensor_scale      = 1.0f;
+    float final_hc_wdown_tensor_scale = 1.0f;
+    float final_hc_wup_tensor_scale   = 1.0f;
+    float attn_hc_wdown_tensor_scale  = 1.0f;
+    float attn_hc_wup_tensor_scale    = 1.0f;
+    float mlp_hc_wdown_tensor_scale   = 1.0f;
+    float mlp_hc_wup_tensor_scale     = 1.0f;
+    float qsa_q_proj_tensor_scale     = 1.0f;
+    float qsa_k_proj_tensor_scale     = 1.0f;
+    float qsa_v_proj_tensor_scale     = 1.0f;
+    float qsa_o_proj_tensor_scale     = 1.0f;
+    float qsa_idx_qk_tensor_scale     = 1.0f;
+    float shared_gate_tensor_scale    = 1.0f;
+    float shared_up_tensor_scale      = 1.0f;
+    float shared_down_tensor_scale    = 1.0f;
 };
 
 // Complete resolved model weight BDA table

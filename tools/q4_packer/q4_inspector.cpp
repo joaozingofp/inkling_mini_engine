@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -341,6 +343,9 @@ bool inspect_q4k(const DirectFileReader& reader,
         uint32_t seen_pinned = 0;
         uint32_t seen_mtp = 0;
         uint32_t seen_embed = 0;
+        float nvfp4_ts_min = std::numeric_limits<float>::infinity();
+        float nvfp4_ts_max = 0.0f;
+        uint32_t nvfp4_ts_count = 0;
         for (uint32_t i = 0; i < max_descs; ++i) {
             const Q4kDenseTensorDesc& d = descs[i];
             if (d.byte_size == 0) {
@@ -363,6 +368,16 @@ bool inspect_q4k(const DirectFileReader& reader,
             if (d.tensor_id != i) {
                 std::fprintf(stderr, "FAIL: dense descriptor tensor_id=%u != expected %u\n", d.tensor_id, i);
                 return false;
+            }
+            if (!(d.tensor_scale == 0.0f || (std::isfinite(d.tensor_scale) && d.tensor_scale > 0.0f))) {
+                std::fprintf(stderr, "FAIL: dense descriptor %u invalid tensor_scale=%g\n", i, d.tensor_scale);
+                return false;
+            }
+            if (d.dtype == static_cast<uint8_t>(Q4kDenseDtype::NVFP4_NIB)) {
+                const float eff_ts = q4k_effective_tensor_scale(d.tensor_scale);
+                nvfp4_ts_min = std::min(nvfp4_ts_min, eff_ts);
+                nvfp4_ts_max = std::max(nvfp4_ts_max, eff_ts);
+                ++nvfp4_ts_count;
             }
             uint64_t base_off = 0;
             uint64_t sec_size = 0;
@@ -409,6 +424,11 @@ bool inspect_q4k(const DirectFileReader& reader,
             std::fprintf(stderr, "FAIL: real 40L descriptor residency counts short (pinned=%u mtp=%u embed=%u)\n",
                          seen_pinned, seen_mtp, seen_embed);
             return false;
+        }
+        if (!opts.quiet) {
+            const float min_out = (nvfp4_ts_count > 0u) ? nvfp4_ts_min : 0.0f;
+            std::printf("[q4_inspect] dense NVFP4 tensor_scale: min=%.6g max=%.6g count=%u\n",
+                        min_out, nvfp4_ts_max, nvfp4_ts_count);
         }
     }
 

@@ -565,15 +565,16 @@ Q4Status DecodeScheduler::load_weights_and_bind_bdas(const DecodeSchedulerInitPa
     std::array<SharedDescs, kNumLayers + 1u> shared_descs{};
 
     for (const auto& d : q4k_.dense_manifest()) {
+        const float ts = q4k_effective_tensor_scale(d.tensor_scale);
         if (d.residency == static_cast<uint8_t>(Q4kDenseResidency::PINNED_STATIC)) {
             const uint64_t addr = p_base + d.section_rel_offset;
             if (d.layer_id == kQ4kGlobalLayerId) {
                 switch (d.sub_idx) {
                     case Q4K_GLOBAL_LM_HEAD_Q8_INT8:    weights_.global.lm_head_q8_int8    = addr; break;
                     case Q4K_GLOBAL_LM_HEAD_Q8_FP16SCL: weights_.global.lm_head_q8_fp16scl = addr; break;
-                    case Q4K_GLOBAL_FINAL_HC_WDOWN_NIB: weights_.global.final_hc_wdown_nib = addr; break;
+                    case Q4K_GLOBAL_FINAL_HC_WDOWN_NIB: weights_.global.final_hc_wdown_nib = addr; weights_.global.final_hc_wdown_tensor_scale = ts; break;
                     case Q4K_GLOBAL_FINAL_HC_WDOWN_SCL: weights_.global.final_hc_wdown_scl = addr; break;
-                    case Q4K_GLOBAL_FINAL_HC_WUP_NIB:   weights_.global.final_hc_wup_nib   = addr; break;
+                    case Q4K_GLOBAL_FINAL_HC_WUP_NIB:   weights_.global.final_hc_wup_nib   = addr; weights_.global.final_hc_wup_tensor_scale   = ts; break;
                     case Q4K_GLOBAL_FINAL_HC_WUP_SCL:   weights_.global.final_hc_wup_scl   = addr; break;
                     case Q4K_GLOBAL_FINAL_HC_NORM_FP32: weights_.global.final_hc_norm_fp32 = addr; break;
                     default: break;
@@ -583,30 +584,30 @@ Q4Status DecodeScheduler::load_weights_and_bind_bdas(const DecodeSchedulerInitPa
                 auto& sd = shared_descs[d.layer_id];
                 switch (d.sub_idx) {
                     case Q4K_SUB_ROUTER_GATE_FP16:        lw.router_gate_fp16     = addr; break;
-                    case Q4K_SUB_ATTN_HC_WDOWN_NIB:       lw.attn_hc_wdown_nib    = addr; break;
+                    case Q4K_SUB_ATTN_HC_WDOWN_NIB:       lw.attn_hc_wdown_nib    = addr; lw.attn_hc_wdown_tensor_scale = ts; break;
                     case Q4K_SUB_ATTN_HC_WDOWN_SCL:       lw.attn_hc_wdown_scl    = addr; break;
-                    case Q4K_SUB_ATTN_HC_WUP_NIB:         lw.attn_hc_wup_nib      = addr; break;
+                    case Q4K_SUB_ATTN_HC_WUP_NIB:         lw.attn_hc_wup_nib      = addr; lw.attn_hc_wup_tensor_scale   = ts; break;
                     case Q4K_SUB_ATTN_HC_WUP_SCL:         lw.attn_hc_wup_scl      = addr; break;
                     case Q4K_SUB_ATTN_HC_NORM_FP32:       lw.attn_hc_norm_fp32    = addr; break;
                     case Q4K_SUB_ATTN_HC_INJECT_FP16:     lw.attn_hc_inject_fp16  = addr; break;
-                    case Q4K_SUB_MLP_HC_WDOWN_NIB:        lw.mlp_hc_wdown_nib     = addr; break;
+                    case Q4K_SUB_MLP_HC_WDOWN_NIB:        lw.mlp_hc_wdown_nib     = addr; lw.mlp_hc_wdown_tensor_scale  = ts; break;
                     case Q4K_SUB_MLP_HC_WDOWN_SCL:        lw.mlp_hc_wdown_scl     = addr; break;
-                    case Q4K_SUB_MLP_HC_WUP_NIB:          lw.mlp_hc_wup_nib       = addr; break;
+                    case Q4K_SUB_MLP_HC_WUP_NIB:          lw.mlp_hc_wup_nib       = addr; lw.mlp_hc_wup_tensor_scale    = ts; break;
                     case Q4K_SUB_MLP_HC_WUP_SCL:          lw.mlp_hc_wup_scl       = addr; break;
                     case Q4K_SUB_MLP_HC_NORM_FP32:        lw.mlp_hc_norm_fp32     = addr; break;
                     case Q4K_SUB_MLP_HC_INJECT_FP16:      lw.mlp_hc_inject_fp16   = addr; break;
-                    case Q4K_SUB_SHARED_GATE_NIB:         lw.shared_gate_nib = addr; sd.gate_nib = &d; break;
+                    case Q4K_SUB_SHARED_GATE_NIB:         lw.shared_gate_nib = addr; lw.shared_gate_tensor_scale = ts; sd.gate_nib = &d; break;
                     case Q4K_SUB_SHARED_GATE_SCL:         lw.shared_gate_scl = addr; sd.gate_scl = &d; break;
-                    case Q4K_SUB_SHARED_UP_NIB:           lw.shared_up_nib   = addr; sd.up_nib   = &d; break;
+                    case Q4K_SUB_SHARED_UP_NIB:           lw.shared_up_nib   = addr; lw.shared_up_tensor_scale   = ts; sd.up_nib   = &d; break;
                     case Q4K_SUB_SHARED_UP_SCL:           lw.shared_up_scl   = addr; sd.up_scl   = &d; break;
-                    case Q4K_SUB_SHARED_DOWN_NIB:         lw.shared_down_nib = addr; sd.down_nib = &d; break;
+                    case Q4K_SUB_SHARED_DOWN_NIB:         lw.shared_down_nib = addr; lw.shared_down_tensor_scale = ts; sd.down_nib = &d; break;
                     case Q4K_SUB_SHARED_DOWN_SCL:         lw.shared_down_scl = addr; sd.down_scl = &d; break;
                     case Q4K_SUB_SHARED_EXPERT_GATE_FP32: lw.shared_expert_gate   = addr; break;
-                    case Q4K_SUB_GDN_INPROJ_QKV_NIB:      lw.gdn_inproj_qkv_nib   = addr; break;
+                    case Q4K_SUB_GDN_INPROJ_QKV_NIB:      lw.gdn_inproj_qkv_nib   = addr; lw.gdn_inproj_qkv_tensor_scale = ts; break;
                     case Q4K_SUB_GDN_INPROJ_QKV_SCL:      lw.gdn_inproj_qkv_scl   = addr; break;
-                    case Q4K_SUB_GDN_INPROJ_Z_NIB:        lw.gdn_inproj_z_nib     = addr; break;
+                    case Q4K_SUB_GDN_INPROJ_Z_NIB:        lw.gdn_inproj_z_nib     = addr; lw.gdn_inproj_z_tensor_scale   = ts; break;
                     case Q4K_SUB_GDN_INPROJ_Z_SCL:        lw.gdn_inproj_z_scl     = addr; break;
-                    case Q4K_SUB_GDN_OUT_PROJ_NIB:        lw.gdn_out_proj_nib     = addr; break;
+                    case Q4K_SUB_GDN_OUT_PROJ_NIB:        lw.gdn_out_proj_nib     = addr; lw.gdn_out_proj_tensor_scale   = ts; break;
                     case Q4K_SUB_GDN_OUT_PROJ_SCL:        lw.gdn_out_proj_scl     = addr; break;
                     case Q4K_SUB_GDN_INPROJ_A_FP16:       lw.gdn_inproj_a_fp16    = addr; break;
                     case Q4K_SUB_GDN_INPROJ_B_FP16:       lw.gdn_inproj_b_fp16    = addr; break;
@@ -614,23 +615,23 @@ Q4Status DecodeScheduler::load_weights_and_bind_bdas(const DecodeSchedulerInitPa
                     case Q4K_SUB_GDN_A_LOG_FP32:          lw.gdn_a_log_fp32       = addr; break;
                     case Q4K_SUB_GDN_DT_BIAS_FP32:        lw.gdn_dt_bias_fp32     = addr; break;
                     case Q4K_SUB_GDN_NORM_FP32:           lw.gdn_norm_fp32        = addr; break;
-                    case Q4K_SUB_QSA_Q_PROJ_NIB:          lw.qsa_q_proj_nib       = addr; break;
+                    case Q4K_SUB_QSA_Q_PROJ_NIB:          lw.qsa_q_proj_nib       = addr; lw.qsa_q_proj_tensor_scale     = ts; break;
                     case Q4K_SUB_QSA_Q_PROJ_SCL:          lw.qsa_q_proj_scl       = addr; break;
-                    case Q4K_SUB_QSA_K_PROJ_NIB:          lw.qsa_k_proj_nib       = addr; break;
+                    case Q4K_SUB_QSA_K_PROJ_NIB:          lw.qsa_k_proj_nib       = addr; lw.qsa_k_proj_tensor_scale     = ts; break;
                     case Q4K_SUB_QSA_K_PROJ_SCL:          lw.qsa_k_proj_scl       = addr; break;
-                    case Q4K_SUB_QSA_V_PROJ_NIB:          lw.qsa_v_proj_nib       = addr; break;
+                    case Q4K_SUB_QSA_V_PROJ_NIB:          lw.qsa_v_proj_nib       = addr; lw.qsa_v_proj_tensor_scale     = ts; break;
                     case Q4K_SUB_QSA_V_PROJ_SCL:          lw.qsa_v_proj_scl       = addr; break;
-                    case Q4K_SUB_QSA_O_PROJ_NIB:          lw.qsa_o_proj_nib       = addr; break;
+                    case Q4K_SUB_QSA_O_PROJ_NIB:          lw.qsa_o_proj_nib       = addr; lw.qsa_o_proj_tensor_scale     = ts; break;
                     case Q4K_SUB_QSA_O_PROJ_SCL:          lw.qsa_o_proj_scl       = addr; break;
-                    case Q4K_SUB_QSA_IDX_QK_NIB:          lw.qsa_idx_qk_nib       = addr; break;
+                    case Q4K_SUB_QSA_IDX_QK_NIB:          lw.qsa_idx_qk_nib       = addr; lw.qsa_idx_qk_tensor_scale     = ts; break;
                     case Q4K_SUB_QSA_IDX_QK_SCL:          lw.qsa_idx_qk_scl       = addr; break;
                     case Q4K_SUB_QSA_Q_NORM_FP32:         lw.qsa_q_norm_fp32      = addr; break;
                     case Q4K_SUB_QSA_K_NORM_FP32:         lw.qsa_k_norm_fp32      = addr; break;
                     case Q4K_SUB_QSA_IDX_QNORM_FP32:      lw.qsa_idx_qnorm_fp32   = addr; break;
                     case Q4K_SUB_QSA_IDX_KNORM_FP32:      lw.qsa_idx_knorm_fp32   = addr; break;
-                    case Q4K_SUB_PLE_KEY_PROJ_NIB:        lw.ple_key_proj_nib     = addr; break;
+                    case Q4K_SUB_PLE_KEY_PROJ_NIB:        lw.ple_key_proj_nib     = addr; lw.ple_key_proj_tensor_scale   = ts; break;
                     case Q4K_SUB_PLE_KEY_PROJ_SCL:        lw.ple_key_proj_scl     = addr; break;
-                    case Q4K_SUB_PLE_VAL_PROJ_NIB:        lw.ple_val_proj_nib     = addr; break;
+                    case Q4K_SUB_PLE_VAL_PROJ_NIB:        lw.ple_val_proj_nib     = addr; lw.ple_val_proj_tensor_scale   = ts; break;
                     case Q4K_SUB_PLE_VAL_PROJ_SCL:        lw.ple_val_proj_scl     = addr; break;
                     case Q4K_SUB_PLE_CONV1D_FP32:         lw.ple_conv1d_fp32      = addr; break;
                     case Q4K_SUB_PLE_NORM_KEY_FP32:       lw.ple_norm_key_fp32    = addr; break;
@@ -647,47 +648,47 @@ Q4Status DecodeScheduler::load_weights_and_bind_bdas(const DecodeSchedulerInitPa
             switch (d.sub_idx) {
                 case Q4K_MTP_PRE_FC_NORM_EMBED_FP32:  mw.pre_fc_norm_embed_fp32  = addr; break;
                 case Q4K_MTP_PRE_FC_NORM_HIDDEN_FP32: mw.pre_fc_norm_hidden_fp32 = addr; break;
-                case Q4K_MTP_FC_EMBED_NIB:            mw.fc_embed_nib            = addr; break;
+                case Q4K_MTP_FC_EMBED_NIB:            mw.fc_embed_nib            = addr; mw.fc_embed_tensor_scale       = ts; break;
                 case Q4K_MTP_FC_EMBED_SCL:            mw.fc_embed_scl            = addr; break;
-                case Q4K_MTP_FC_HIDDEN_NIB:           mw.fc_hidden_nib           = addr; break;
+                case Q4K_MTP_FC_HIDDEN_NIB:           mw.fc_hidden_nib           = addr; mw.fc_hidden_tensor_scale      = ts; break;
                 case Q4K_MTP_FC_HIDDEN_SCL:           mw.fc_hidden_scl           = addr; break;
-                case Q4K_MTP_FINAL_HC_WDOWN_NIB:      mw.final_hc_wdown_nib      = addr; break;
+                case Q4K_MTP_FINAL_HC_WDOWN_NIB:      mw.final_hc_wdown_nib      = addr; mw.final_hc_wdown_tensor_scale = ts; break;
                 case Q4K_MTP_FINAL_HC_WDOWN_SCL:      mw.final_hc_wdown_scl      = addr; break;
-                case Q4K_MTP_FINAL_HC_WUP_NIB:        mw.final_hc_wup_nib        = addr; break;
+                case Q4K_MTP_FINAL_HC_WUP_NIB:        mw.final_hc_wup_nib        = addr; mw.final_hc_wup_tensor_scale   = ts; break;
                 case Q4K_MTP_FINAL_HC_WUP_SCL:        mw.final_hc_wup_scl        = addr; break;
                 case Q4K_MTP_FINAL_HC_NORM_FP32:      mw.final_hc_norm_fp32      = addr; break;
-                case Q4K_MTP_ATTN_HC_WDOWN_NIB:       mw.attn_hc_wdown_nib       = addr; break;
+                case Q4K_MTP_ATTN_HC_WDOWN_NIB:       mw.attn_hc_wdown_nib       = addr; mw.attn_hc_wdown_tensor_scale  = ts; break;
                 case Q4K_MTP_ATTN_HC_WDOWN_SCL:       mw.attn_hc_wdown_scl       = addr; break;
-                case Q4K_MTP_ATTN_HC_WUP_NIB:         mw.attn_hc_wup_nib         = addr; break;
+                case Q4K_MTP_ATTN_HC_WUP_NIB:         mw.attn_hc_wup_nib         = addr; mw.attn_hc_wup_tensor_scale    = ts; break;
                 case Q4K_MTP_ATTN_HC_WUP_SCL:         mw.attn_hc_wup_scl         = addr; break;
                 case Q4K_MTP_ATTN_HC_NORM_FP32:       mw.attn_hc_norm_fp32       = addr; break;
                 case Q4K_MTP_ATTN_HC_INJECT_FP16:     mw.attn_hc_inject_fp16     = addr; break;
-                case Q4K_MTP_MLP_HC_WDOWN_NIB:        mw.mlp_hc_wdown_nib        = addr; break;
+                case Q4K_MTP_MLP_HC_WDOWN_NIB:        mw.mlp_hc_wdown_nib        = addr; mw.mlp_hc_wdown_tensor_scale   = ts; break;
                 case Q4K_MTP_MLP_HC_WDOWN_SCL:        mw.mlp_hc_wdown_scl        = addr; break;
-                case Q4K_MTP_MLP_HC_WUP_NIB:          mw.mlp_hc_wup_nib          = addr; break;
+                case Q4K_MTP_MLP_HC_WUP_NIB:          mw.mlp_hc_wup_nib          = addr; mw.mlp_hc_wup_tensor_scale     = ts; break;
                 case Q4K_MTP_MLP_HC_WUP_SCL:          mw.mlp_hc_wup_scl          = addr; break;
                 case Q4K_MTP_MLP_HC_NORM_FP32:        mw.mlp_hc_norm_fp32        = addr; break;
                 case Q4K_MTP_MLP_HC_INJECT_FP16:      mw.mlp_hc_inject_fp16      = addr; break;
-                case Q4K_MTP_QSA_Q_PROJ_NIB:          mw.qsa_q_proj_nib          = addr; break;
+                case Q4K_MTP_QSA_Q_PROJ_NIB:          mw.qsa_q_proj_nib          = addr; mw.qsa_q_proj_tensor_scale     = ts; break;
                 case Q4K_MTP_QSA_Q_PROJ_SCL:          mw.qsa_q_proj_scl          = addr; break;
-                case Q4K_MTP_QSA_K_PROJ_NIB:          mw.qsa_k_proj_nib          = addr; break;
+                case Q4K_MTP_QSA_K_PROJ_NIB:          mw.qsa_k_proj_nib          = addr; mw.qsa_k_proj_tensor_scale     = ts; break;
                 case Q4K_MTP_QSA_K_PROJ_SCL:          mw.qsa_k_proj_scl          = addr; break;
-                case Q4K_MTP_QSA_V_PROJ_NIB:          mw.qsa_v_proj_nib          = addr; break;
+                case Q4K_MTP_QSA_V_PROJ_NIB:          mw.qsa_v_proj_nib          = addr; mw.qsa_v_proj_tensor_scale     = ts; break;
                 case Q4K_MTP_QSA_V_PROJ_SCL:          mw.qsa_v_proj_scl          = addr; break;
-                case Q4K_MTP_QSA_O_PROJ_NIB:          mw.qsa_o_proj_nib          = addr; break;
+                case Q4K_MTP_QSA_O_PROJ_NIB:          mw.qsa_o_proj_nib          = addr; mw.qsa_o_proj_tensor_scale     = ts; break;
                 case Q4K_MTP_QSA_O_PROJ_SCL:          mw.qsa_o_proj_scl          = addr; break;
-                case Q4K_MTP_QSA_IDX_QK_NIB:          mw.qsa_idx_qk_nib          = addr; break;
+                case Q4K_MTP_QSA_IDX_QK_NIB:          mw.qsa_idx_qk_nib          = addr; mw.qsa_idx_qk_tensor_scale     = ts; break;
                 case Q4K_MTP_QSA_IDX_QK_SCL:          mw.qsa_idx_qk_scl          = addr; break;
                 case Q4K_MTP_QSA_Q_NORM_FP32:         mw.qsa_q_norm_fp32         = addr; break;
                 case Q4K_MTP_QSA_K_NORM_FP32:         mw.qsa_k_norm_fp32         = addr; break;
                 case Q4K_MTP_QSA_IDX_QNORM_FP32:      mw.qsa_idx_qnorm_fp32      = addr; break;
                 case Q4K_MTP_QSA_IDX_KNORM_FP32:      mw.qsa_idx_knorm_fp32      = addr; break;
                 case Q4K_MTP_ROUTER_GATE_FP16:        mw.router_gate_fp16        = addr; break;
-                case Q4K_MTP_SHARED_GATE_NIB:         mw.shared_gate_nib = addr; sd.gate_nib = &d; break;
+                case Q4K_MTP_SHARED_GATE_NIB:         mw.shared_gate_nib = addr; mw.shared_gate_tensor_scale = ts; sd.gate_nib = &d; break;
                 case Q4K_MTP_SHARED_GATE_SCL:         mw.shared_gate_scl = addr; sd.gate_scl = &d; break;
-                case Q4K_MTP_SHARED_UP_NIB:           mw.shared_up_nib   = addr; sd.up_nib   = &d; break;
+                case Q4K_MTP_SHARED_UP_NIB:           mw.shared_up_nib   = addr; mw.shared_up_tensor_scale   = ts; sd.up_nib   = &d; break;
                 case Q4K_MTP_SHARED_UP_SCL:           mw.shared_up_scl   = addr; sd.up_scl   = &d; break;
-                case Q4K_MTP_SHARED_DOWN_NIB:         mw.shared_down_nib = addr; sd.down_nib = &d; break;
+                case Q4K_MTP_SHARED_DOWN_NIB:         mw.shared_down_nib = addr; mw.shared_down_tensor_scale = ts; sd.down_nib = &d; break;
                 case Q4K_MTP_SHARED_DOWN_SCL:         mw.shared_down_scl = addr; sd.down_scl = &d; break;
                 case Q4K_MTP_SHARED_EXPERT_GATE_FP32: mw.shared_expert_gate      = addr; break;
                 case Q4K_MTP_ROUTED_EXPERTS_SLOTS:    mw.routed_experts_base_bda = addr; break;
@@ -696,7 +697,7 @@ Q4Status DecodeScheduler::load_weights_and_bind_bdas(const DecodeSchedulerInitPa
         }
     }
 
-    // Pack the 40 (+1 MTP) shared experts into contiguous Q4Nvfp4ExpertSlots (tensor_scale={1,1,1})
+    // Pack the 40 (+1 MTP) shared experts into contiguous Q4Nvfp4ExpertSlots
     const uint32_t total_shared = hdr.num_layers + (has_mtp ? 1u : 0u);
     st = create_vram_buf(static_cast<uint64_t>(total_shared) * kSlot4p5Bytes, 0u, &shared_experts_buf_, err);
     if (!is_ok(st)) return st;
@@ -706,9 +707,9 @@ Q4Status DecodeScheduler::load_weights_and_bind_bdas(const DecodeSchedulerInitPa
         const bool is_mtp_slot = (idx == hdr.num_layers);
         const auto& sd = shared_descs[is_mtp_slot ? kNumLayers : idx];
         std::memset(packed_slot, 0, sizeof(Q4Nvfp4ExpertSlot));
-        packed_slot->meta_tail.tensor_scale[0] = 1.0f;
-        packed_slot->meta_tail.tensor_scale[1] = 1.0f;
-        packed_slot->meta_tail.tensor_scale[2] = 1.0f;
+        packed_slot->meta_tail.tensor_scale[0] = q4k_effective_tensor_scale(sd.gate_nib ? sd.gate_nib->tensor_scale : 0.0f);
+        packed_slot->meta_tail.tensor_scale[1] = q4k_effective_tensor_scale(sd.up_nib   ? sd.up_nib->tensor_scale   : 0.0f);
+        packed_slot->meta_tail.tensor_scale[2] = q4k_effective_tensor_scale(sd.down_nib ? sd.down_nib->tensor_scale : 0.0f);
         packed_slot->meta_tail.fmt_id          = static_cast<uint32_t>(Q4ExpertFormatId::NVFP4_4_5BPW);
 
         if (sd.gate_nib && sd.gate_scl && sd.up_nib && sd.up_scl && sd.down_nib && sd.down_scl) {
@@ -1129,7 +1130,7 @@ Q4Status DecodeScheduler::load_experts_into_vram_and_ram(const DecodeSchedulerIn
     //   non-VRAM slots so vm_swap == 0 KiB while still genuinely exercising LOC_DISK_ONLY!).
     const bool is_wayland = (cfg_.profile == Q4RuntimeProfile::WAYLAND_32K);
     uint32_t max_ram_slots = interior_rem_count;
-    if (params.force_uniform_4p5_cpu) {
+    if (force_uniform_4p5_cpu_) {
         max_ram_slots = 0u;
     } else if (is_wayland) {
         const MeminfoSnapshot live_mi = sample_meminfo();
