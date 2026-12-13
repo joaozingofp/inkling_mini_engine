@@ -130,7 +130,8 @@ struct Q4RebarControl {
     uint     initial_m;             // +0xDC
     uint     clock_mhz;             // +0xE0
     uint     session_flags;         // +0xE4
-    uint     cl3_pad[6];            // +0xE8..+0xFF
+    uint64_t gpu_moe_spin_ticks;    // +0xE8: accumulated 100 MHz clockRealtimeEXT() ticks in rebar_poll_cpu_moe
+    uint     cl3_pad[4];            // +0xF0..+0xFF
 };
 
 struct Q4RebarMissDesc {
@@ -154,7 +155,8 @@ struct Q4HostTokenInput {
     uint  debug_flags;       // +0x28
     uint  qsa_sink_blocks;   // +0x2C
     uint  qsa_local_blocks;  // +0x30
-    uint  pad[3];            // +0x34..+0x3F
+    uint  base_moe_req_seq;  // +0x34
+    uint  pad[2];            // +0x38..+0x3F
 };
 
 // ---- GPU TokenRuntimeState, RoutingPlan & IndirectDispatch (include/qwen4/routing_abi.h) ----

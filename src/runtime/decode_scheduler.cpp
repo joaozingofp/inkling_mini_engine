@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <numeric>
+#include <thread>
 
 #include "qwen4/routing_abi.h"
 #include "cpu/avx2_cold3p5_q4.h"
@@ -72,14 +73,33 @@ void DecodeScheduler::shutdown() noexcept {
             vkDestroyFence(dev, fence_, nullptr);
             fence_ = VK_NULL_HANDLE;
         }
+        auto free_slot = [&](StaticCbSlot& s) {
+            if (s.cb != VK_NULL_HANDLE) {
+                vkFreeCommandBuffers(dev, vk_.command_pool(), 1u, &s.cb);
+                s = {};
+            }
+        };
         if (cmd_ != VK_NULL_HANDLE) {
             vkFreeCommandBuffers(dev, vk_.command_pool(), 1u, &cmd_);
             cmd_ = VK_NULL_HANDLE;
         }
-        for (uint32_t i = 0u; i < 2u; ++i) {
-            if (cb_headless_m1_[i] != VK_NULL_HANDLE) {
-                vkFreeCommandBuffers(dev, vk_.command_pool(), 1u, &cb_headless_m1_[i]);
-                cb_headless_m1_[i] = VK_NULL_HANDLE;
+        for (uint32_t p = 0u; p < kStaticCbPingPongCount; ++p) {
+            free_slot(cb_headless_m1_[p]);
+            for (uint32_t m = 0u; m < kStaticCbVerifyMCount; ++m) {
+                free_slot(cb_headless_verify_[m][p]);
+            }
+            for (uint32_t m = 0u; m < kRebarMaxM; ++m) {
+                for (uint32_t b = 0u; b < kWaylandNumBlocks; ++b) {
+                    free_slot(cb_wayland_blocks_[m][b][p]);
+                }
+            }
+            for (uint32_t d = 0u; d < 5u; ++d) {
+                free_slot(cb_mtp_draft_[d][p]);
+            }
+            for (uint32_t a = 0u; a < 3u; ++a) {
+                for (uint32_t mu = 0u; mu < 2u; ++mu) {
+                    free_slot(cb_gdn_rollback_[a][mu][p]);
+                }
             }
         }
 
@@ -125,10 +145,12 @@ void DecodeScheduler::shutdown() noexcept {
     engram_.close();
     q4k_.close();
 
-    weights_            = {};
-    rt_bdas_            = {};
-    telemetry_          = {};
-    seq_len_            = 0u;
+    weights_               = {};
+    rt_bdas_               = {};
+    telemetry_             = {};
+    mtp_rounds_timed_      = 0ULL;
+    pending_aux_cb_rec_ms_ = 0.0;
+    seq_len_               = 0u;
     gdn_state_buf_idx_  = 0u;
     token_seq_          = 1u;
     next_engram_seq_    = 1u;
@@ -232,6 +254,11 @@ Q4Status DecodeScheduler::init(const DecodeSchedulerInitParams& params, std::str
 
     cfg_                   = params.config;
     force_uniform_4p5_cpu_ = params.force_uniform_4p5_cpu;
+    if (force_uniform_4p5_cpu_) {
+        // Honest NVMe O_DIRECT reads under --uniform-4p5: 400 ms/layer ceiling keeps any 10-layer block <= 4.0s
+        // (strictly below AMDGPU's 10s gfx_0.0.0 ring timeout!).
+        cfg_.moe_watchdog_us = std::max<uint64_t>(cfg_.moe_watchdog_us, 400000ULL);
+    }
     init_meminfo_          = sample_meminfo();
     init_majflt_           = query_major_faults();
 
@@ -296,22 +323,50 @@ Q4Status DecodeScheduler::init(const DecodeSchedulerInitParams& params, std::str
         return Q4Status::OUT_OF_MEMORY;
     }
 
-    // Allocate command buffers (main + ping-pong Headless M=1 pair), fence, and timestamp query pool
+    // Allocate command buffers (utility + static ping-pong cache: 1 + 2 + 6 + 32 + 10 + 12 = 63),
+    // fence, and timestamp query pool
     {
         VkDevice dev = vk_.device();
-        VkCommandBuffer cbs[3]{};
+        constexpr uint32_t kTotalCbs = 1u + 2u + 6u + 32u + 10u + 12u;
+        std::array<VkCommandBuffer, kTotalCbs> cbs{};
         VkCommandBufferAllocateInfo cbai{};
         cbai.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         cbai.commandPool        = vk_.command_pool();
         cbai.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 3u;
-        if (vkAllocateCommandBuffers(dev, &cbai, cbs) != VK_SUCCESS) {
+        cbai.commandBufferCount = kTotalCbs;
+        if (vkAllocateCommandBuffers(dev, &cbai, cbs.data()) != VK_SUCCESS) {
             shutdown();
             return Q4Status::OUT_OF_MEMORY;
         }
-        cmd_                = cbs[0];
-        cb_headless_m1_[0]  = cbs[1];
-        cb_headless_m1_[1]  = cbs[2];
+        uint32_t ci = 0u;
+        cmd_ = cbs[ci++];
+        for (uint32_t p = 0u; p < kStaticCbPingPongCount; ++p) {
+            cb_headless_m1_[p] = {cbs[ci++], 0u, false};
+        }
+        for (uint32_t m = 0u; m < kStaticCbVerifyMCount; ++m) {
+            for (uint32_t p = 0u; p < kStaticCbPingPongCount; ++p) {
+                cb_headless_verify_[m][p] = {cbs[ci++], 0u, false};
+            }
+        }
+        for (uint32_t m = 0u; m < kRebarMaxM; ++m) {
+            for (uint32_t b = 0u; b < kWaylandNumBlocks; ++b) {
+                for (uint32_t p = 0u; p < kStaticCbPingPongCount; ++p) {
+                    cb_wayland_blocks_[m][b][p] = {cbs[ci++], 0u, false};
+                }
+            }
+        }
+        for (uint32_t d = 0u; d < 5u; ++d) {
+            for (uint32_t p = 0u; p < kStaticCbPingPongCount; ++p) {
+                cb_mtp_draft_[d][p] = {cbs[ci++], 0u, false};
+            }
+        }
+        for (uint32_t a = 0u; a < 3u; ++a) {
+            for (uint32_t mu = 0u; mu < 2u; ++mu) {
+                for (uint32_t p = 0u; p < kStaticCbPingPongCount; ++p) {
+                    cb_gdn_rollback_[a][mu][p] = {cbs[ci++], 0u, false};
+                }
+            }
+        }
 
         // Pre-allocate 5 per-worker 4 KiB-aligned bounce slots for parallel honest LOC_DISK_ONLY / uniform-4.5 eval
         for (uint32_t i = 0u; i < kDiskBounceWorkers; ++i) {
@@ -356,26 +411,47 @@ Q4Status DecodeScheduler::init(const DecodeSchedulerInitParams& params, std::str
         72ULL * kMiB +                        // Packed shared experts
         20ULL * kMiB +                        // Packed fused small/PLE weights
         24ULL * kMiB +                        // RUNTIME_SCRATCH_AND_IB
+        16ULL * kMiB +                        // M_REBAR 16 MiB device-local coherent mailbox
         (has_mtp ? 120ULL : 60ULL) * kMiB +   // GDN FP32 state (ping-pong for MTP)
         (has_mtp ? 650ULL : 0ULL) * kMiB;     // 1-Layer MTP_HEAD + L10 QSA KV/idx
 
-    uint64_t effective_budget = (sysfs_vram > os_reserve) ? (sysfs_vram - os_reserve) : 0ULL;
-    if (preflight_.vram_total_bytes > preflight_.vram_used_bytes) {
-        const uint64_t live_free = preflight_.vram_total_bytes - preflight_.vram_used_bytes;
-        const uint64_t live_cap  = (live_free > 384ULL * kMiB) ? (live_free - 384ULL * kMiB) : 0ULL;
-        effective_budget = std::min(effective_budget, live_cap);
+    const uint64_t kv_idx_slabs_bytes =
+        (is_264k ? (kQsaIdxSlabsMain264k + kQsaKvSlabsMain264k)
+                 : (kQsaIdxSlabsMain32k + kQsaKvSlabsMain32k)) *
+        static_cast<uint64_t>(kQsaSlabBytes);
+    const uint64_t min_hq3_arena_bytes = align_up_u64(
+        kv_idx_slabs_bytes + static_cast<uint64_t>(kBoundaryExpertCount + (is_wayland ? 8u : 0u)) * kSlot4p5Bytes,
+        2ULL * kMiB);
+
+    auto compute_arena_bytes = [&]() -> uint64_t {
+        uint64_t effective_budget = (sysfs_vram > os_reserve) ? (sysfs_vram - os_reserve) : 0ULL;
+        if (preflight_.vram_total_bytes > preflight_.vram_used_bytes) {
+            const uint64_t live_free = preflight_.vram_total_bytes - preflight_.vram_used_bytes;
+            const uint64_t live_cap  = (live_free > 384ULL * kMiB) ? (live_free - 384ULL * kMiB) : 0ULL;
+            effective_budget = std::min(effective_budget, live_cap);
+        }
+        return (effective_budget > fixed_non_arena)
+                   ? floor_2mib(effective_budget - fixed_non_arena)
+                   : (2048ULL * kMiB);
+    };
+
+    // Guard against stale sysfs vram_used right after a prior DecodeScheduler::shutdown() (AMDGPU TTM delayed-delete)
+    uint64_t arena_bytes = compute_arena_bytes();
+    for (uint32_t wait_i = 0u; arena_bytes < min_hq3_arena_bytes && wait_i < 5u; ++wait_i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        PreflightReport fresh{};
+        if (is_ok(run_preflight(&fresh, params.q4k_path, params.allow_cow_dev, nullptr))) {
+            preflight_.vram_used_bytes = fresh.vram_used_bytes;
+            arena_bytes = compute_arena_bytes();
+        }
+    }
+    if (arena_bytes < min_hq3_arena_bytes && (sysfs_vram > os_reserve + fixed_non_arena + min_hq3_arena_bytes)) {
+        arena_bytes = min_hq3_arena_bytes;
     }
 
-    uint64_t arena_bytes = (effective_budget > fixed_non_arena)
-                               ? floor_2mib(effective_budget - fixed_non_arena)
-                               : (2048ULL * kMiB);
     if (params.max_vram_slots_override > 0u) {
-        const uint64_t kv_idx_bytes =
-            (is_264k ? (kQsaIdxSlabsMain264k + kQsaKvSlabsMain264k)
-                     : (kQsaIdxSlabsMain32k + kQsaKvSlabsMain32k)) *
-            static_cast<uint64_t>(kQsaSlabBytes);
         const uint64_t wanted = align_up_u64(
-            kv_idx_bytes + static_cast<uint64_t>(params.max_vram_slots_override) * kSlot4p5Bytes + 16ULL * kMiB,
+            kv_idx_slabs_bytes + static_cast<uint64_t>(params.max_vram_slots_override) * kSlot4p5Bytes + 16ULL * kMiB,
             2ULL * kMiB);
         arena_bytes = std::min(arena_bytes, wanted);
     }
@@ -386,6 +462,14 @@ Q4Status DecodeScheduler::init(const DecodeSchedulerInitParams& params, std::str
     acfg.qsa_kv_slabs        = is_264k ? kQsaKvSlabsMain264k  : kQsaKvSlabsMain32k;
     acfg.promo_staging_slots = is_wayland ? 8u : 0u;
     st = arena_.init(vk_, acfg, err);
+    // Guard against transient AMDGPU TTM delayed-delete right after a prior scheduler shutdown()
+    for (uint32_t retry = 0u; !is_ok(st) && retry < 4u; ++retry) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (acfg.arena_bytes > min_hq3_arena_bytes + 64ULL * kMiB) {
+            acfg.arena_bytes = floor_2mib(acfg.arena_bytes - 64ULL * kMiB);
+        }
+        st = arena_.init(vk_, acfg, err);
+    }
     if (!is_ok(st)) { shutdown(); return st; }
 
     // 1. Load PINNED_STATIC, MTP_HEAD, shared experts, host FP16 embed table & resolve BDAs
@@ -1548,69 +1632,140 @@ Q4Status DecodeScheduler::submit_cb_and_serve_rebar(VkCommandBuffer cmd,
                                                     std::string* err,
                                                     double* out_engram_ms,
                                                     double* out_cpu_ms,
-                                                    double* out_gpu_wait_ms) {
+                                                    double* out_gpu_wait_ms,
+                                                    double* out_gpu_cb_ms) {
     const auto sub_t0 = std::chrono::steady_clock::now();
     VkDevice dev = vk_.device();
     vkResetFences(dev, 1u, &fence_);
-    rebar_.mailbox()->ctrl.watchdog_tripped = REBAR_WD_OK;
+    rebar_.mailbox()->ctrl.watchdog_tripped   = REBAR_WD_OK;
+    rebar_.mailbox()->ctrl.gpu_moe_spin_ticks = 0ULL;
     _mm_sfence();
 
     uint32_t last_req_seq = rebar_.read_gpu_req_seq();
+
+    double engram_ms = 0.0;
+    double cpu_ms    = 0.0;
+
+    // M1E Slice 2: Non-blocking Core-0 Engram begin BEFORE vkQueueSubmit.
+    // - 100% CLOCK cache hit: publish engram_done_seq immediately (0 GPU L1 stall!).
+    // - NVMe miss: io_uring_submit() starts DMA right before GPU kick and overlaps with Layer 0!
+    io::EngramAsyncFetchState engram_state{};
+    io::EngramFetchStats engram_stats{};
+    Q4Status engram_err_status = Q4Status::OK;
+    if (run_engram_async) {
+        const auto et0 = std::chrono::steady_clock::now();
+        if (engram_.is_open() && uring_pool_.rings_initialized() && engram_tokens != nullptr) {
+            const Q4Status bst = engram_.begin_fetch_batch(
+                uring_pool_, engram_tokens, active_m, engram_ctx_,
+                rebar_.mailbox()->engram_l1_rows, &engram_state, nullptr, &engram_stats, err);
+            if (!is_ok(bst)) {
+                rebar_.signal_engram_done(engram_target_seq, 0u, engram_stats.cache_hits, 1u);
+                return bst;
+            }
+            if (!engram_state.in_flight) {
+                _mm_sfence();
+                rebar_.signal_engram_done(engram_target_seq, 0u, engram_stats.cache_hits, 0u);
+                telemetry_.engram_cache_hits   += engram_stats.cache_hits;
+                telemetry_.engram_cache_misses += engram_stats.cache_misses;
+                if (out_engram_stats != nullptr) *out_engram_stats = engram_stats;
+                if (out_engram_done != nullptr)  *out_engram_done  = true;
+            }
+        } else {
+            std::memset(rebar_.mailbox()->engram_l1_rows, 0, sizeof(rebar_.mailbox()->engram_l1_rows));
+            _mm_sfence();
+            rebar_.signal_engram_done(engram_target_seq, 0u, 0u, 0u);
+            if (out_engram_done != nullptr) *out_engram_done = true;
+        }
+        const auto et1 = std::chrono::steady_clock::now();
+        engram_ms += std::chrono::duration<double, std::milli>(et1 - et0).count();
+    }
 
     VkSubmitInfo si{};
     si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1u;
     si.pCommandBuffers    = &cmd;
     if (vkQueueSubmit(vk_.compute_queue(), 1u, &si, fence_) != VK_SUCCESS) {
+        // Drain any in-flight async Engram I/O before returning error
+        while (engram_state.in_flight) {
+            bool done = false;
+            (void)engram_.poll_fetch_batch(uring_pool_, &engram_state, &done, nullptr, nullptr);
+            if (!done) _mm_pause();
+        }
         if (err) *err = "DecodeScheduler: vkQueueSubmit failed";
         return Q4Status::VK_COMMAND_FAILED;
     }
 
-    double engram_ms = 0.0;
-    double cpu_ms    = 0.0;
+    // Core-0 non-blocking dual-event loop: M_REBAR 5c AVX2 MoE + async ring_engram poll interleaved with vkGetFenceStatus
+    VkResult fence_res = VK_NOT_READY;
+    uint32_t idle_spins = 0u;
+    while ((fence_res = vkGetFenceStatus(dev, fence_)) == VK_NOT_READY) {
+        bool did_work = false;
 
-    // Core-0 concurrent Engram fetch (hides behind Layer 0 on GPU!)
-    if (run_engram_async) {
-        const auto et0 = std::chrono::steady_clock::now();
-        io::EngramFetchStats stats{};
-        if (engram_.is_open() && uring_pool_.rings_initialized() && engram_tokens != nullptr) {
-            const Q4Status est = engram_.fetch_batch(
-                uring_pool_, engram_tokens, active_m, engram_ctx_,
-                rebar_.mailbox()->engram_l1_rows, nullptr, &stats, err);
-            rebar_.signal_engram_done(engram_target_seq, stats.unique_pages_read, stats.cache_hits,
-                                      is_ok(est) ? 0u : 1u);
-            telemetry_.engram_cache_hits   += stats.cache_hits;
-            telemetry_.engram_cache_misses += stats.cache_misses;
-            if (out_engram_stats != nullptr) *out_engram_stats = stats;
-            if (out_engram_done != nullptr)  *out_engram_done  = true;
-            if (!is_ok(est)) {
-                vkWaitForFences(dev, 1u, &fence_, VK_TRUE, UINT64_MAX);
-                return est;
+        if (engram_state.in_flight) {
+            const auto pt0 = std::chrono::steady_clock::now();
+            bool done = false;
+            const Q4Status pst = engram_.poll_fetch_batch(
+                uring_pool_, &engram_state, &done, &engram_stats, err);
+            const auto pt1 = std::chrono::steady_clock::now();
+            if (done || !is_ok(pst)) {
+                engram_ms += std::chrono::duration<double, std::milli>(pt1 - pt0).count();
             }
-        } else {
-            std::memset(rebar_.mailbox()->engram_l1_rows, 0, sizeof(rebar_.mailbox()->engram_l1_rows));
-            rebar_.signal_engram_done(engram_target_seq, 0u, 0u, 0u);
-            if (out_engram_done != nullptr) *out_engram_done = true;
+            if (done) {
+                did_work = true;
+                _mm_sfence();
+                rebar_.signal_engram_done(engram_target_seq, engram_stats.unique_pages_read,
+                                          engram_stats.cache_hits, is_ok(pst) ? 0u : 1u);
+                telemetry_.engram_cache_hits   += engram_stats.cache_hits;
+                telemetry_.engram_cache_misses += engram_stats.cache_misses;
+                if (out_engram_stats != nullptr) *out_engram_stats = engram_stats;
+                if (out_engram_done != nullptr)  *out_engram_done  = true;
+                if (!is_ok(pst) && is_ok(engram_err_status)) {
+                    engram_err_status = pst;
+                }
+            }
         }
-        const auto et1 = std::chrono::steady_clock::now();
-        engram_ms = std::chrono::duration<double, std::milli>(et1 - et0).count();
-    }
 
-    // Core-0 non-blocking M_REBAR server loop interleaved with vkGetFenceStatus
-    while (vkGetFenceStatus(dev, fence_) == VK_NOT_READY) {
         const uint32_t req = rebar_.read_gpu_req_seq();
         if (req > last_req_seq) {
+            did_work = true;
             const auto ct0 = std::chrono::steady_clock::now();
             service_cpu_moe_request(req);
             const auto ct1 = std::chrono::steady_clock::now();
             cpu_ms += std::chrono::duration<double, std::milli>(ct1 - ct0).count();
             last_req_seq = req;
+        }
+
+        if (!did_work) {
+            _mm_pause();
+            if ((++idle_spins & 0xFFFFFu) == 0u) {
+                const double waited_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - sub_t0).count();
+                if (waited_ms > 15000.0) {
+                    if (err) *err = "DecodeScheduler: host fence timeout (>15s, possible AMDGPU ring reset)";
+                    return Q4Status::VK_COMMAND_FAILED;
+                }
+            }
+        } else {
+            idle_spins = 0u;
+        }
+    }
+
+    // Trailing drain check for any in-flight Engram I/O (keeps ring_engram clean even on watchdog trip)
+    while (engram_state.in_flight) {
+        bool done = false;
+        const Q4Status pst = engram_.poll_fetch_batch(uring_pool_, &engram_state, &done, &engram_stats, err);
+        if (done) {
+            _mm_sfence();
+            rebar_.signal_engram_done(engram_target_seq, engram_stats.unique_pages_read,
+                                      engram_stats.cache_hits, is_ok(pst) ? 0u : 1u);
+            if (out_engram_done != nullptr) *out_engram_done = true;
+            if (!is_ok(pst) && is_ok(engram_err_status)) engram_err_status = pst;
         } else {
             _mm_pause();
         }
     }
 
-    // Trailing drain check
+    // Trailing drain check for MoE
     const uint32_t trailing = rebar_.read_gpu_req_seq();
     if (trailing > last_req_seq) {
         const auto ct0 = std::chrono::steady_clock::now();
@@ -1619,12 +1774,39 @@ Q4Status DecodeScheduler::submit_cb_and_serve_rebar(VkCommandBuffer cmd,
         cpu_ms += std::chrono::duration<double, std::milli>(ct1 - ct0).count();
     }
 
+    if (fence_res != VK_SUCCESS) {
+        if (err) *err = "DecodeScheduler: vkGetFenceStatus failed (VK_ERROR_DEVICE_LOST)";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
     const auto sub_t1 = std::chrono::steady_clock::now();
     const double total_sub_ms = std::chrono::duration<double, std::milli>(sub_t1 - sub_t0).count();
-    const double gpu_wait_ms  = std::max(0.0, total_sub_ms - cpu_ms - engram_ms);
+    _mm_lfence();
+    const uint64_t spin_ticks = static_cast<const volatile uint64_t&>(rebar_.mailbox()->ctrl.gpu_moe_spin_ticks);
+    // clockRealtimeEXT() is 100 MHz (10 ns/tick = 1e-5 ms/tick)
+    const double gpu_spin_ms  = static_cast<double>(spin_ticks) * 1e-5;
+
+    double cb_gpu_ms = 0.0;
+    if (ts_pool_ != VK_NULL_HANDLE) {
+        uint64_t ts[2]{};
+        if (vkGetQueryPoolResults(dev, ts_pool_, 2u, 2u, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
+            ts[1] >= ts[0]) {
+            const double period_ns = static_cast<double>(vk_.device_properties().limits.timestampPeriod);
+            cb_gpu_ms = static_cast<double>(ts[1] - ts[0]) * period_ns * 1e-6;
+        }
+    }
+    const double pure_gpu_ms = (cb_gpu_ms > 0.0)
+                                   ? std::max(0.0, cb_gpu_ms - gpu_spin_ms)
+                                   : std::max(0.0, total_sub_ms - cpu_ms - engram_ms);
     if (out_engram_ms != nullptr)   *out_engram_ms   += engram_ms;
     if (out_cpu_ms != nullptr)      *out_cpu_ms      += cpu_ms;
-    if (out_gpu_wait_ms != nullptr) *out_gpu_wait_ms += gpu_wait_ms;
+    if (out_gpu_wait_ms != nullptr) *out_gpu_wait_ms += gpu_spin_ms;
+    if (out_gpu_cb_ms != nullptr)   *out_gpu_cb_ms   += pure_gpu_ms;
+
+    if (!is_ok(engram_err_status)) {
+        return engram_err_status;
+    }
 
     const uint32_t wd = rebar_.read_watchdog_tripped();
     if (wd != REBAR_WD_OK) {
@@ -1640,7 +1822,31 @@ Q4Status DecodeScheduler::submit_cb_and_serve_rebar(VkCommandBuffer cmd,
     return Q4Status::OK;
 }
 
+void DecodeScheduler::reset_telemetry() noexcept {
+    const double saved_lm_gbps  = telemetry_.lm_head_gb_s;
+    const double saved_kvc_gbps = telemetry_.kvc_restore_gb_s;
+    telemetry_                  = {};
+    telemetry_.lm_head_gb_s     = saved_lm_gbps;
+    telemetry_.kvc_restore_gb_s = saved_kvc_gbps;
+    mtp_rounds_timed_           = 0ULL;
+    pending_aux_cb_rec_ms_      = 0.0;
+    init_meminfo_               = sample_meminfo();
+    init_majflt_                = query_major_faults();
+}
+
+void DecodeScheduler::record_mtp_round_timing(double draft_ms,
+                                              double verify_ms,
+                                              double rollback_ms) noexcept {
+    ++mtp_rounds_timed_;
+    const double n = static_cast<double>(mtp_rounds_timed_);
+    telemetry_.mtp_draft_ms    += (draft_ms    - telemetry_.mtp_draft_ms)    / n;
+    telemetry_.mtp_verify_ms   += (verify_ms   - telemetry_.mtp_verify_ms)   / n;
+    telemetry_.mtp_rollback_ms += (rollback_ms - telemetry_.mtp_rollback_ms) / n;
+}
+
 void DecodeScheduler::update_telemetry_after_step(double step_ms,
+                                                  double cb_record_ms,
+                                                  double gpu_cb_ms,
                                                   double max_block_ms,
                                                   double engram_ms,
                                                   double cpu_ms,
@@ -1649,12 +1855,16 @@ void DecodeScheduler::update_telemetry_after_step(double step_ms,
     ++telemetry_.steps_executed;
     telemetry_.tokens_generated += active_m;
     const double n = static_cast<double>(telemetry_.steps_executed);
+    const double total_cb_rec_ms = cb_record_ms + pending_aux_cb_rec_ms_;
+    pending_aux_cb_rec_ms_ = 0.0;
     telemetry_.avg_step_ms    = telemetry_.avg_step_ms    + (step_ms - telemetry_.avg_step_ms) / n;
+    telemetry_.cb_record_ms   = telemetry_.cb_record_ms   + (total_cb_rec_ms - telemetry_.cb_record_ms) / n;
     telemetry_.engram_wait_ms = telemetry_.engram_wait_ms + (engram_ms - telemetry_.engram_wait_ms) / n;
     telemetry_.cpu_compute_ms = telemetry_.cpu_compute_ms + (cpu_ms - telemetry_.cpu_compute_ms) / n;
     telemetry_.gpu_wait_ms    = telemetry_.gpu_wait_ms    + (gpu_wait_ms - telemetry_.gpu_wait_ms) / n;
-    const double pure_gpu     = std::max(0.0, step_ms - cpu_ms);
-    telemetry_.pure_gpu_ms    = telemetry_.pure_gpu_ms    + (pure_gpu - telemetry_.pure_gpu_ms) / n;
+    // Hardware GPU CB elapsed time (TOP_OF_PIPE -> BOTTOM_OF_PIPE via VK_QUERY_TYPE_TIMESTAMP)
+    const double gpu_hw_ms    = (gpu_cb_ms > 0.0) ? gpu_cb_ms : std::max(0.0, step_ms - cpu_ms);
+    telemetry_.pure_gpu_ms    = telemetry_.pure_gpu_ms    + (gpu_hw_ms - telemetry_.pure_gpu_ms) / n;
     if (telemetry_.avg_step_ms > 0.0) {
         telemetry_.decode_tok_s = (static_cast<double>(telemetry_.tokens_generated) /
                                    (telemetry_.avg_step_ms * n)) * 1000.0;
@@ -1686,6 +1896,47 @@ void DecodeScheduler::update_telemetry_after_step(double step_ms,
         static_cast<int64_t>(init_meminfo_.swap_free_kib) - static_cast<int64_t>(cur_mem.swap_free_kib);
     telemetry_.process_vm_swap_kib = query_process_vm_swap_kib();
     telemetry_.major_faults = query_major_faults() - init_majflt_;
+}
+
+Q4Status DecodeScheduler::ensure_static_cb_recorded(StaticCbSlot& slot,
+                                                    const Q4CbRecordParams& rp,
+                                                    bool record_gpu_timestamps,
+                                                    double* out_cb_record_ms,
+                                                    uint32_t* out_dispatches) {
+    if (!slot.recorded) {
+        const auto cb_t0 = std::chrono::steady_clock::now();
+        vkResetCommandBuffer(slot.cb, 0u);
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = 0u; // Reusable static CB: NO ONE_TIME_SUBMIT_BIT, NO SIMULTANEOUS_USE_BIT
+        if (vkBeginCommandBuffer(slot.cb, &cbbi) != VK_SUCCESS) {
+            return Q4Status::VK_COMMAND_FAILED;
+        }
+        if (record_gpu_timestamps && ts_pool_ != VK_NULL_HANDLE) {
+            vkCmdResetQueryPool(slot.cb, ts_pool_, 2u, 2u);
+            vkCmdWriteTimestamp(slot.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ts_pool_, 2u);
+        }
+        uint32_t disp = 0u;
+        Q4Status st = pipelines_1d_.record_cb_template(
+            slot.cb, pipelines_1c_, weights_, rt_bdas_, rp, &disp);
+        if (!is_ok(st)) return st;
+        if (record_gpu_timestamps && ts_pool_ != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp(slot.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool_, 3u);
+        }
+        if (vkEndCommandBuffer(slot.cb) != VK_SUCCESS) {
+            return Q4Status::VK_COMMAND_FAILED;
+        }
+        const auto cb_t1 = std::chrono::steady_clock::now();
+        if (out_cb_record_ms != nullptr) {
+            *out_cb_record_ms += std::chrono::duration<double, std::milli>(cb_t1 - cb_t0).count();
+        }
+        slot.dispatches = disp;
+        slot.recorded   = true;
+    }
+    if (out_dispatches != nullptr) {
+        *out_dispatches += slot.dispatches;
+    }
+    return Q4Status::OK;
 }
 
 Q4Status DecodeScheduler::step_decode(const uint32_t* token_ids,
@@ -1734,58 +1985,59 @@ Q4Status DecodeScheduler::step_decode(const uint32_t* token_ids,
     mb->host_in.debug_flags       = 0u;
     mb->host_in.qsa_sink_blocks   = cfg_.qsa_sink_blocks;
     mb->host_in.qsa_local_blocks  = cfg_.qsa_local_blocks;
+    mb->host_in.base_moe_req_seq  = base_moe_req_seq;
     _mm_sfence();
 
     Q4CbRecordParams rp{};
-    rp.active_m              = active_m;
-    rp.pos_base              = seq_len_;
-    rp.seq_len               = seq_len_ + active_m;
-    rp.token_seq             = cur_tok_seq;
-    rp.engram_target_seq     = cur_engram_seq;
-    rp.gdn_state_buf_idx     = gdn_state_buf_idx_;
-    rp.mtp_commit_count      = active_m;
-    rp.qsa_sink_blocks       = cfg_.qsa_sink_blocks;
-    rp.qsa_local_blocks      = cfg_.qsa_local_blocks;
-    rp.qsa_num_splits        = cfg_.qsa_num_splits;
-    rp.vocab_size            = kVocabSize;
-    rp.moe_watchdog_ticks    = cfg_.moe_watchdog_us * kRebarTicksPerUs;
-    rp.engram_watchdog_ticks = cfg_.engram_watchdog_us * kRebarTicksPerUs;
-    rp.base_moe_req_seq      = base_moe_req_seq;
-    rp.use_indirect_m        = true;
-    rp.shared_gate_is_fp32   = true;
-    rp.ple_enabled           = true;
-    rp.resskip_enabled       = promo_.resskip_active();
-    rp.resskip_thresh        = promo_.active_resskip_thresh();
+    rp.active_m                    = active_m;
+    rp.pos_base                    = seq_len_;
+    rp.seq_len                     = seq_len_ + active_m;
+    rp.token_seq                   = cur_tok_seq;
+    rp.engram_target_seq           = cur_engram_seq;
+    rp.gdn_state_buf_idx           = gdn_state_buf_idx_;
+    rp.mtp_commit_count            = active_m;
+    rp.qsa_sink_blocks             = cfg_.qsa_sink_blocks;
+    rp.qsa_local_blocks            = cfg_.qsa_local_blocks;
+    rp.qsa_num_splits              = cfg_.qsa_num_splits;
+    rp.vocab_size                  = kVocabSize;
+    rp.moe_watchdog_ticks          = cfg_.moe_watchdog_us * kRebarTicksPerUs;
+    rp.engram_watchdog_ticks       = cfg_.engram_watchdog_us * kRebarTicksPerUs;
+    rp.base_moe_req_seq            = base_moe_req_seq;
+    rp.use_indirect_m              = true;
+    rp.shared_gate_is_fp32         = true;
+    rp.ple_enabled                 = true;
+    rp.resskip_enabled             = promo_.resskip_active();
+    rp.resskip_thresh              = promo_.active_resskip_thresh();
+    rp.use_static_cb_runtime_state = true;
 
     const bool is_wayland = (cfg_.profile == Q4RuntimeProfile::WAYLAND_32K);
+    // In --uniform-4p5 (disk-only), split into 4x 10-layer submits so no single CB approaches AMDGPU's 10s ring timeout
+    const bool use_4block_submit = is_wayland || force_uniform_4p5_cpu_;
     uint32_t total_dispatches = 0u;
     double max_block_ms = 0.0;
+    double step_cb_record_ms = 0.0;
+    double step_gpu_cb_ms = 0.0;
     double step_engram_ms = 0.0;
     double step_cpu_ms = 0.0;
     double step_gpu_wait_ms = 0.0;
 
-    if (!is_wayland) {
-        // Headless 32k/264k: Single 40-layer submit (ping-pong CB_HEADLESS_M1[0/1])
+    if (!use_4block_submit) {
+        // Headless 32k/264k: Single 40-layer submit via static ping-pong CB cache
         rp.template_id = (active_m == 1u) ? CB_TMPL_HEADLESS_M1 : CB_TMPL_HEADLESS_M_VERIFY;
-        VkCommandBuffer active_cb = (active_m == 1u) ? cb_headless_m1_[gdn_state_buf_idx_] : cmd_;
-        vkResetCommandBuffer(active_cb, 0u);
-        VkCommandBufferBeginInfo cbbi{};
-        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (vkBeginCommandBuffer(active_cb, &cbbi) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
-
-        Q4Status st = pipelines_1d_.record_cb_template(
-            active_cb, pipelines_1c_, weights_, rt_bdas_, rp, &total_dispatches);
+        StaticCbSlot& slot = (active_m == 1u)
+                                 ? cb_headless_m1_[gdn_state_buf_idx_ & 1u]
+                                 : cb_headless_verify_[active_m - 2u][gdn_state_buf_idx_ & 1u];
+        Q4Status st = ensure_static_cb_recorded(slot, rp, /*record_gpu_timestamps=*/true,
+                                                &step_cb_record_ms, &total_dispatches);
         if (!is_ok(st)) return st;
-        if (vkEndCommandBuffer(active_cb) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
 
         bool engram_done = false;
         st = submit_cb_and_serve_rebar(
-            active_cb, true, token_ids, active_m, cur_engram_seq, &out->engram_stats, &engram_done, err,
-            &step_engram_ms, &step_cpu_ms, &step_gpu_wait_ms);
+            slot.cb, true, token_ids, active_m, cur_engram_seq, &out->engram_stats, &engram_done, err,
+            &step_engram_ms, &step_cpu_ms, &step_gpu_wait_ms, &step_gpu_cb_ms);
         if (!is_ok(st)) return st;
     } else {
-        // Wayland 32k: 4 x 10-layer block submits (<= 12.0 ms/block) with submit-boundary HQ-2 promos
+        // Wayland 32k (or --uniform-4p5 M>=2): 4 x 10-layer block submits via static ping-pong CB cache
         const Q4CbTemplateId blocks[kWaylandNumBlocks] = {
             CB_TMPL_WAYLAND_B0, CB_TMPL_WAYLAND_B1, CB_TMPL_WAYLAND_B2, CB_TMPL_WAYLAND_B3
         };
@@ -1794,37 +2046,31 @@ Q4Status DecodeScheduler::step_decode(const uint32_t* token_ids,
             const auto bt0 = std::chrono::steady_clock::now();
             rp.template_id = blocks[b];
 
-            vkResetCommandBuffer(cmd_, 0u);
-            VkCommandBufferBeginInfo cbbi{};
-            cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
-
-            uint32_t b_disp = 0u;
-            Q4Status st = pipelines_1d_.record_cb_template(
-                cmd_, pipelines_1c_, weights_, rt_bdas_, rp, &b_disp);
+            StaticCbSlot& slot = cb_wayland_blocks_[active_m - 1u][b][gdn_state_buf_idx_ & 1u];
+            Q4Status st = ensure_static_cb_recorded(slot, rp, /*record_gpu_timestamps=*/true,
+                                                    &step_cb_record_ms, &total_dispatches);
             if (!is_ok(st)) return st;
-            total_dispatches += b_disp;
-            if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
 
             st = submit_cb_and_serve_rebar(
-                cmd_, (b == 0u), token_ids, active_m, cur_engram_seq,
+                slot.cb, (b == 0u), token_ids, active_m, cur_engram_seq,
                 (b == 0u) ? &out->engram_stats : nullptr, &engram_done, err,
-                &step_engram_ms, &step_cpu_ms, &step_gpu_wait_ms);
+                &step_engram_ms, &step_cpu_ms, &step_gpu_wait_ms, &step_gpu_cb_ms);
             if (!is_ok(st)) return st;
 
             const auto bt1 = std::chrono::steady_clock::now();
             const double b_ms = std::chrono::duration<double, std::milli>(bt1 - bt0).count();
             if (b_ms > max_block_ms) max_block_ms = b_ms;
 
-            // Submit-boundary HQ-2 native 4.5-bpw promotions (paused during B0 until engram_done)
-            uint32_t promoted = 0u;
-            st = promo_.execute_submit_boundary_promos(
-                b, engram_done, vk_, staging_, arena_, q4k_, ert_, &promoted, err);
-            if (!is_ok(st)) return st;
-            if (promoted > 0u) {
-                st = sync_ert_to_gpu(err);
+            // Submit-boundary HQ-2 native 4.5-bpw promotions (Wayland only; paused during B0 until engram_done)
+            if (is_wayland) {
+                uint32_t promoted = 0u;
+                st = promo_.execute_submit_boundary_promos(
+                    b, engram_done, vk_, staging_, arena_, q4k_, ert_, &promoted, err);
                 if (!is_ok(st)) return st;
+                if (promoted > 0u) {
+                    st = sync_ert_to_gpu(err);
+                    if (!is_ok(st)) return st;
+                }
             }
         }
     }
@@ -1870,9 +2116,179 @@ Q4Status DecodeScheduler::step_decode(const uint32_t* token_ids,
 
     out->dispatches_recorded       = total_dispatches;
     out->step_ms                   = step_ms;
+    out->cb_record_ms              = step_cb_record_ms;
     out->max_block_ms              = max_block_ms;
     telemetry_.dispatches_per_step = total_dispatches;
-    update_telemetry_after_step(step_ms, max_block_ms, step_engram_ms, step_cpu_ms, step_gpu_wait_ms, active_m);
+    update_telemetry_after_step(step_ms, step_cb_record_ms, step_gpu_cb_ms, max_block_ms,
+                                step_engram_ms, step_cpu_ms, step_gpu_wait_ms, active_m);
+    return Q4Status::OK;
+}
+
+Q4Status DecodeScheduler::profile_decode_step(const uint32_t* token_ids,
+                                              uint32_t active_m,
+                                              KernelProfileResult* out,
+                                              bool auto_commit_state,
+                                              std::string* err) {
+    if (!initialized_ || token_ids == nullptr || active_m < 1u || active_m > kRebarMaxM || out == nullptr) {
+        if (err) *err = "DecodeScheduler::profile_decode_step: invalid arguments";
+        return Q4Status::INVALID_ARGUMENT;
+    }
+
+    *out = {};
+    out->active_m = active_m;
+
+    // 1. Copy FP16 embeddings for active_m tokens into M_REBAR host_embed_in
+    Q4RebarMailbox* mb = rebar_.mailbox();
+    for (uint32_t m = 0u; m < active_m; ++m) {
+        const uint32_t tid = std::min(token_ids[m], kVocabSize - 1u);
+        if (embed_table_ != nullptr) {
+            std::memcpy(mb->host_embed_in[m],
+                        embed_table_ + static_cast<size_t>(tid) * kHiddenDim,
+                        kHiddenDim * sizeof(uint16_t));
+        } else {
+            std::memset(mb->host_embed_in[m], 0, kHiddenDim * sizeof(uint16_t));
+        }
+    }
+
+    const uint32_t cur_tok_seq      = token_seq_++;
+    const uint32_t cur_engram_seq   = next_engram_seq_++;
+    const uint32_t base_moe_req_seq = rebar_.read_gpu_req_seq() + 1u;
+
+    mb->host_in.seq_len           = seq_len_ + active_m;
+    mb->host_in.pos_base          = seq_len_;
+    mb->host_in.initial_m         = active_m;
+    mb->host_in.token_seq         = cur_tok_seq;
+    mb->host_in.engram_target_seq = cur_engram_seq;
+    mb->host_in.gdn_state_buf_idx = gdn_state_buf_idx_;
+    mb->host_in.mtp_commit_count  = active_m;
+    mb->host_in.resskip_enabled   = promo_.resskip_active() ? 1u : 0u;
+    mb->host_in.resskip_thresh    = promo_.active_resskip_thresh();
+    mb->host_in.vocab_size        = kVocabSize;
+    mb->host_in.debug_flags       = 0u;
+    mb->host_in.qsa_sink_blocks   = cfg_.qsa_sink_blocks;
+    mb->host_in.qsa_local_blocks  = cfg_.qsa_local_blocks;
+    mb->host_in.base_moe_req_seq  = base_moe_req_seq;
+    _mm_sfence();
+
+    // 2. Create temporary per-dispatch timestamp query pool (2 * 700 = 1400 queries)
+    constexpr uint32_t kMaxProfQueries = 1400u;
+    VkDevice dev = vk_.device();
+    VkQueryPool prof_pool = VK_NULL_HANDLE;
+    VkQueryPoolCreateInfo qpci{};
+    qpci.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qpci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+    qpci.queryCount = kMaxProfQueries;
+    if (vkCreateQueryPool(dev, &qpci, nullptr, &prof_pool) != VK_SUCCESS) {
+        if (err) *err = "profile_decode_step: vkCreateQueryPool failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    Q4DispatchProfileHook hook{};
+    hook.query_pool  = prof_pool;
+    hook.max_queries = kMaxProfQueries;
+    hook.next_query  = 0u;
+    hook.buckets.reserve(700u);
+
+    Q4CbRecordParams rp{};
+    rp.template_id                 = (active_m == 1u) ? CB_TMPL_HEADLESS_M1 : CB_TMPL_HEADLESS_M_VERIFY;
+    rp.active_m                    = active_m;
+    rp.pos_base                    = seq_len_;
+    rp.seq_len                     = seq_len_ + active_m;
+    rp.token_seq                   = cur_tok_seq;
+    rp.engram_target_seq           = cur_engram_seq;
+    rp.gdn_state_buf_idx           = gdn_state_buf_idx_;
+    rp.mtp_commit_count            = active_m;
+    rp.qsa_sink_blocks             = cfg_.qsa_sink_blocks;
+    rp.qsa_local_blocks            = cfg_.qsa_local_blocks;
+    rp.qsa_num_splits              = cfg_.qsa_num_splits;
+    rp.vocab_size                  = kVocabSize;
+    rp.moe_watchdog_ticks          = cfg_.moe_watchdog_us * kRebarTicksPerUs;
+    rp.engram_watchdog_ticks       = cfg_.engram_watchdog_us * kRebarTicksPerUs;
+    rp.base_moe_req_seq            = base_moe_req_seq;
+    rp.use_indirect_m              = true;
+    rp.shared_gate_is_fp32         = true;
+    rp.ple_enabled                 = true;
+    rp.resskip_enabled             = promo_.resskip_active();
+    rp.resskip_thresh              = promo_.active_resskip_thresh();
+    rp.use_static_cb_runtime_state = true;
+    rp.profile_hook                = &hook;
+
+    vkResetCommandBuffer(cmd_, 0u);
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) {
+        vkDestroyQueryPool(dev, prof_pool, nullptr);
+        if (err) *err = "profile_decode_step: vkBeginCommandBuffer failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    if (ts_pool_ != VK_NULL_HANDLE) {
+        vkCmdResetQueryPool(cmd_, ts_pool_, 2u, 2u);
+        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ts_pool_, 2u);
+    }
+    vkCmdResetQueryPool(cmd_, prof_pool, 0u, kMaxProfQueries);
+
+    uint32_t disp = 0u;
+    Q4Status st = pipelines_1d_.record_cb_template(
+        cmd_, pipelines_1c_, weights_, rt_bdas_, rp, &disp);
+    if (!is_ok(st)) {
+        vkDestroyQueryPool(dev, prof_pool, nullptr);
+        return st;
+    }
+
+    if (ts_pool_ != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool_, 3u);
+    }
+    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
+        vkDestroyQueryPool(dev, prof_pool, nullptr);
+        if (err) *err = "profile_decode_step: vkEndCommandBuffer failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    io::EngramFetchStats engram_stats{};
+    bool engram_done = false;
+    double gpu_spin_ms = 0.0;
+    double pure_gpu_ms = 0.0;
+    st = submit_cb_and_serve_rebar(
+        cmd_, true, token_ids, active_m, cur_engram_seq, &engram_stats, &engram_done, err,
+        nullptr, nullptr, &gpu_spin_ms, &pure_gpu_ms);
+    if (!is_ok(st)) {
+        vkDestroyQueryPool(dev, prof_pool, nullptr);
+        return st;
+    }
+
+    out->total_dispatches = disp;
+    out->gpu_spin_ms      = gpu_spin_ms;
+    out->pure_gpu_ms      = pure_gpu_ms;
+    out->cb_gpu_ms        = pure_gpu_ms + gpu_spin_ms;
+
+    if (hook.next_query > 0u) {
+        std::vector<uint64_t> ts(hook.next_query, 0ULL);
+        if (vkGetQueryPoolResults(dev, prof_pool, 0u, hook.next_query,
+                                  ts.size() * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            const double period_ns = static_cast<double>(vk_.device_properties().limits.timestampPeriod);
+            const size_t n_disp = hook.buckets.size();
+            for (size_t i = 0u; i < n_disp; ++i) {
+                const uint64_t t0 = ts[2u * i];
+                const uint64_t t1 = ts[2u * i + 1u];
+                const double dt_ms = (t1 >= t0) ? (static_cast<double>(t1 - t0) * period_ns * 1e-6) : 0.0;
+                const size_t b = static_cast<size_t>(hook.buckets[i]);
+                if (b < static_cast<size_t>(Q4KernelBucket::COUNT)) {
+                    out->bucket_ms[b] += dt_ms;
+                    out->bucket_count[b] += 1u;
+                }
+            }
+        }
+    }
+
+    vkDestroyQueryPool(dev, prof_pool, nullptr);
+
+    if (auto_commit_state) {
+        gdn_state_buf_idx_ ^= 1u;
+        commit_tokens(token_ids, active_m);
+    }
     return Q4Status::OK;
 }
 
@@ -1911,20 +2327,17 @@ Q4Status DecodeScheduler::run_mtp_draft_step(uint32_t draft_token_id,
     rp.vocab_size            = kVocabSize;
     rp.shared_gate_is_fp32   = true;
     rp.mtp_hidden_is_4stream = true;
-    rp.mtp_chain_from_draft  = (draft_step_idx > 0u);
-    rp.mtp_src_token_idx     = (draft_step_idx == 0u) ? anchor_slot : 0u;
+    rp.mtp_chain_from_draft        = (draft_step_idx > 0u);
+    rp.mtp_src_token_idx           = (draft_step_idx == 0u) ? anchor_slot : 0u;
+    rp.use_static_cb_runtime_state = true;
 
-    vkResetCommandBuffer(cmd_, 0u);
-    VkCommandBufferBeginInfo cbbi{};
-    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
-
-    Q4Status st = pipelines_1d_.record_mtp_draft(cmd_, pipelines_1c_, weights_, rt_bdas_, rp);
+    const uint32_t slot_idx = (draft_step_idx > 0u) ? 4u : std::min(anchor_slot, 3u);
+    StaticCbSlot& slot = cb_mtp_draft_[slot_idx][rp.gdn_state_buf_idx & 1u];
+    Q4Status st = ensure_static_cb_recorded(slot, rp, /*record_gpu_timestamps=*/false,
+                                            &pending_aux_cb_rec_ms_, nullptr);
     if (!is_ok(st)) return st;
-    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
 
-    st = submit_cb_and_serve_rebar(cmd_, false, nullptr, 1u, 0u, nullptr, nullptr, err);
+    st = submit_cb_and_serve_rebar(slot.cb, false, nullptr, 1u, 0u, nullptr, nullptr, err);
     if (!is_ok(st)) return st;
 
     _mm_lfence();
@@ -1942,24 +2355,25 @@ Q4Status DecodeScheduler::run_gdn_rollback(uint32_t commit_count,
         return Q4Status::INVALID_ARGUMENT;
     }
 
+    Q4RebarMailbox* mb = rebar_.mailbox();
+    mb->host_in.pos_base         = pos_base;
+    mb->host_in.mtp_commit_count = commit_count;
+    _mm_sfence();
+
     Q4CbRecordParams rp{};
-    rp.template_id             = CB_TMPL_GDN_ROLLBACK;
-    rp.mtp_commit_count        = commit_count;
-    rp.pos_base                = pos_base;
-    rp.gdn_state_buf_idx       = gdn_state_buf_idx_;
-    rp.rollback_num_qsa_layers = mtp_used_since_reset_ ? kNumTotalQsaLayers : kNumMainQsaLayers;
+    rp.template_id                 = CB_TMPL_GDN_ROLLBACK;
+    rp.mtp_commit_count            = commit_count;
+    rp.pos_base                    = pos_base;
+    rp.gdn_state_buf_idx           = gdn_state_buf_idx_;
+    rp.rollback_num_qsa_layers     = mtp_used_since_reset_ ? kNumTotalQsaLayers : kNumMainQsaLayers;
+    rp.use_static_cb_runtime_state = true;
 
-    vkResetCommandBuffer(cmd_, 0u);
-    VkCommandBufferBeginInfo cbbi{};
-    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
-
-    Q4Status st = pipelines_1d_.record_gdn_rollback(cmd_, pipelines_1c_, rt_bdas_, rp);
+    StaticCbSlot& slot = cb_gdn_rollback_[commit_count - 1u][mtp_used_since_reset_ ? 1u : 0u][gdn_state_buf_idx_ & 1u];
+    Q4Status st = ensure_static_cb_recorded(slot, rp, /*record_gpu_timestamps=*/false,
+                                            &pending_aux_cb_rec_ms_, nullptr);
     if (!is_ok(st)) return st;
-    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) return Q4Status::VK_COMMAND_FAILED;
 
-    st = submit_cb_and_serve_rebar(cmd_, false, nullptr, 1u, 0u, nullptr, nullptr, err);
+    st = submit_cb_and_serve_rebar(slot.cb, false, nullptr, 1u, 0u, nullptr, nullptr, err);
     if (!is_ok(st)) return st;
 
     gdn_state_buf_idx_ ^= 1u;

@@ -134,9 +134,10 @@ endif()
 # ============================================================================
 set(_qwen4_1c_shader_targets "")
 set(_qwen4_1c_shader_files
-    # Shared (7)
+    # Shared (8)
     shaders/decode/hc_pre_mix_rebar_merge.comp
     shaders/decode/hc_post_mixer_pre_moe.comp
+    shaders/decode/hc_wup_combine_nvfp4.comp
     shaders/decode/dense_nvfp4_gemv.comp
     shaders/decode/router_fp16_gemv_q4.comp
     shaders/decode/router_top8_ert_dispatch_q4.comp
@@ -449,6 +450,41 @@ if(BUILD_TESTING)
             endif()
             add_test(NAME "${_tname}" COMMAND "${_tname}")
             set_tests_properties("${_tname}" PROPERTIES LABELS "1D")
+        endif()
+    endforeach()
+
+    # ========================================================================
+    # Milestone 1E: Decode Speed, ACO ISA Audit & 0-ULP Parity Harness (-L 1E)
+    # ========================================================================
+    set(_qwen4_1e_parity_tests
+        test_1e_decode_speed_and_parity
+    )
+    foreach(_tname IN LISTS _qwen4_1e_parity_tests)
+        set(_tsrc "${CMAKE_SOURCE_DIR}/tests/parity/${_tname}.cpp")
+        if(EXISTS "${_tsrc}" AND TARGET qwen4_runtime)
+            add_executable("${_tname}" "${_tsrc}")
+            target_include_directories("${_tname}" PRIVATE
+                "${CMAKE_SOURCE_DIR}/tests/parity"
+                "${CMAKE_SOURCE_DIR}/src"
+            )
+            target_link_libraries("${_tname}" PRIVATE qwen4_runtime)
+            if(TARGET q4_packer_core)
+                target_link_libraries("${_tname}" PRIVATE q4_packer_core)
+            endif()
+            if(TARGET qwen4_shaders_1b)
+                add_dependencies("${_tname}" qwen4_shaders_1b)
+            endif()
+            if(TARGET qwen4_shaders_1c)
+                add_dependencies("${_tname}" qwen4_shaders_1c)
+            endif()
+            if(TARGET qwen4_shaders_1d)
+                add_dependencies("${_tname}" qwen4_shaders_1d)
+            endif()
+            target_compile_definitions("${_tname}" PRIVATE
+                QWEN4_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            )
+            add_test(NAME "${_tname}" COMMAND "${_tname}")
+            set_tests_properties("${_tname}" PROPERTIES LABELS "1E")
         endif()
     endforeach()
 endif()

@@ -2,6 +2,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -44,18 +45,31 @@ public:
 
     bool is_initialized() const noexcept { return initialized_; }
 
-    // --- Shared (7 shaders, 8 pipelines incl. SPEC_IS_MTP {0, 1}) ---
+    // --- Shared (8 shaders; SPEC_M in {0=dynamic, 1, 2, 3} for GEMV/MoE + SPEC_IS_MTP {0, 1}) ---
     const Q4PipelineEntry& hc_pre_mix_rebar_merge() const noexcept { return hc_pre_mix_rebar_merge_; }
     const Q4PipelineEntry& hc_post_mixer_pre_moe() const noexcept { return hc_post_mixer_pre_moe_; }
-    const Q4PipelineEntry& dense_nvfp4_gemv() const noexcept { return dense_nvfp4_gemv_; }
-    const Q4PipelineEntry& router_fp16_gemv_q4() const noexcept { return router_fp16_gemv_q4_; }
+    const Q4PipelineEntry& hc_wup_combine_nvfp4(uint32_t spec_m = 0u) const noexcept {
+        return hc_wup_combine_nvfp4_[spec_m <= 3u ? spec_m : 0u];
+    }
+    const Q4PipelineEntry& dense_nvfp4_gemv(uint32_t spec_m = 0u) const noexcept {
+        return dense_nvfp4_gemv_[spec_m <= 3u ? spec_m : 0u];
+    }
+    const Q4PipelineEntry& router_fp16_gemv_q4(uint32_t spec_m = 0u) const noexcept {
+        return router_fp16_gemv_q4_[spec_m <= 3u ? spec_m : 0u];
+    }
     const Q4PipelineEntry& router_top8_ert_dispatch_main() const noexcept { return router_top8_ert_dispatch_main_; }
     const Q4PipelineEntry& router_top8_ert_dispatch_mtp() const noexcept { return router_top8_ert_dispatch_mtp_; }
-    const Q4PipelineEntry& moe_nvfp4_gate_up_swiglu_q4() const noexcept { return moe_nvfp4_gate_up_swiglu_q4_; }
-    const Q4PipelineEntry& moe_nvfp4_down_proj_q4() const noexcept { return moe_nvfp4_down_proj_q4_; }
+    const Q4PipelineEntry& moe_nvfp4_gate_up_swiglu_q4(uint32_t spec_m = 0u) const noexcept {
+        return moe_nvfp4_gate_up_swiglu_q4_[spec_m <= 3u ? spec_m : 0u];
+    }
+    const Q4PipelineEntry& moe_nvfp4_down_proj_q4(uint32_t spec_m = 0u) const noexcept {
+        return moe_nvfp4_down_proj_q4_[spec_m <= 3u ? spec_m : 0u];
+    }
 
     // --- Slice A: Gated DeltaNet + Entry-L1 PLE/Engram (6 shaders) ---
-    const Q4PipelineEntry& gdn_inproj_nvfp4() const noexcept { return gdn_inproj_nvfp4_; }
+    const Q4PipelineEntry& gdn_inproj_nvfp4(uint32_t spec_m = 0u) const noexcept {
+        return gdn_inproj_nvfp4_[spec_m <= 3u ? spec_m : 0u];
+    }
     const Q4PipelineEntry& gdn_conv1d_silu_l2norm() const noexcept { return gdn_conv1d_silu_l2norm_; }
     const Q4PipelineEntry& gated_deltanet_decode() const noexcept { return gated_deltanet_decode_; }
     const Q4PipelineEntry& gated_deltanet_rollback_commit() const noexcept { return gated_deltanet_rollback_commit_; }
@@ -63,7 +77,9 @@ public:
     const Q4PipelineEntry& engram_l1_gate_conv_fuse() const noexcept { return engram_l1_gate_conv_fuse_; }
 
     // --- Slice B: QSA Decode + Prefill FA-2 HD=256 (7 shaders, 8 pipelines incl. FA-2 FP16/NVFP4) ---
-    const Q4PipelineEntry& qsa_qkv_idx_nvfp4() const noexcept { return qsa_qkv_idx_nvfp4_; }
+    const Q4PipelineEntry& qsa_qkv_idx_nvfp4(uint32_t spec_m = 0u) const noexcept {
+        return qsa_qkv_idx_nvfp4_[spec_m <= 3u ? spec_m : 0u];
+    }
     const Q4PipelineEntry& qsa_rope_kv_nvfp4_append() const noexcept { return qsa_rope_kv_nvfp4_append_; }
     const Q4PipelineEntry& qsa_indexer_score_hist() const noexcept { return qsa_indexer_score_hist_; }
     const Q4PipelineEntry& qsa_indexer_top512_select() const noexcept { return qsa_indexer_top512_select_; }
@@ -93,18 +109,19 @@ private:
     bool initialized_ = false;
     VkDescriptorSetLayout prefill_fa2_ds_layout_ = VK_NULL_HANDLE;
 
-    // Shared
+    // Shared (array[4]: [0]=dynamic SPEC_M=0, [1..3]=SPEC_M=1..3)
     Q4PipelineEntry hc_pre_mix_rebar_merge_{};
     Q4PipelineEntry hc_post_mixer_pre_moe_{};
-    Q4PipelineEntry dense_nvfp4_gemv_{};
-    Q4PipelineEntry router_fp16_gemv_q4_{};
+    std::array<Q4PipelineEntry, 4u> hc_wup_combine_nvfp4_{};
+    std::array<Q4PipelineEntry, 4u> dense_nvfp4_gemv_{};
+    std::array<Q4PipelineEntry, 4u> router_fp16_gemv_q4_{};
     Q4PipelineEntry router_top8_ert_dispatch_main_{};
     Q4PipelineEntry router_top8_ert_dispatch_mtp_{};
-    Q4PipelineEntry moe_nvfp4_gate_up_swiglu_q4_{};
-    Q4PipelineEntry moe_nvfp4_down_proj_q4_{};
+    std::array<Q4PipelineEntry, 4u> moe_nvfp4_gate_up_swiglu_q4_{};
+    std::array<Q4PipelineEntry, 4u> moe_nvfp4_down_proj_q4_{};
 
     // Slice A
-    Q4PipelineEntry gdn_inproj_nvfp4_{};
+    std::array<Q4PipelineEntry, 4u> gdn_inproj_nvfp4_{};
     Q4PipelineEntry gdn_conv1d_silu_l2norm_{};
     Q4PipelineEntry gated_deltanet_decode_{};
     Q4PipelineEntry gated_deltanet_rollback_commit_{};
@@ -112,7 +129,7 @@ private:
     Q4PipelineEntry engram_l1_gate_conv_fuse_{};
 
     // Slice B + Prefill
-    Q4PipelineEntry qsa_qkv_idx_nvfp4_{};
+    std::array<Q4PipelineEntry, 4u> qsa_qkv_idx_nvfp4_{};
     Q4PipelineEntry qsa_rope_kv_nvfp4_append_{};
     Q4PipelineEntry qsa_indexer_score_hist_{};
     Q4PipelineEntry qsa_indexer_top512_select_{};

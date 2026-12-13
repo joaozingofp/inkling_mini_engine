@@ -61,11 +61,12 @@ void main() {
     uint rows_wg    = max(pc.lm_rows_per_wg, 1u);
     uint lm_wgs     = (vocab + rows_wg - 1u) / rows_wg;
 
-    // Reset ONLY transient per-step watchdog flag (NEVER monotonic doorbells or #32 counters)
+    // Reset ONLY transient per-step watchdog & spin counter (NEVER monotonic doorbells or #32 counters)
     if (pc.rebar_bda != 0ul) {
         RebarCtrlRW ctrl_rw = RebarCtrlRW(pc.rebar_bda);
-        ctrl_rw.ctrl.watchdog_tripped = QWEN4_REBAR_WD_OK;
-        ctrl_rw.ctrl.initial_m        = active_m;
+        ctrl_rw.ctrl.watchdog_tripped   = QWEN4_REBAR_WD_OK;
+        ctrl_rw.ctrl.initial_m          = active_m;
+        ctrl_rw.ctrl.gpu_moe_spin_ticks = 0ul;
     }
 
     if (pc.runtime_state_addr != 0ul) {
@@ -97,7 +98,7 @@ void main() {
         ind.cmds[IND_CMD_EMBED_HC_INIT].pad = 0u;
 
         ind.cmds[IND_CMD_LM_HEAD_Q8].x = lm_wgs;
-        ind.cmds[IND_CMD_LM_HEAD_Q8].y = active_m;
+        ind.cmds[IND_CMD_LM_HEAD_Q8].y = (active_m <= 3u) ? 1u : active_m;
         ind.cmds[IND_CMD_LM_HEAD_Q8].z = 1u;
         ind.cmds[IND_CMD_LM_HEAD_Q8].pad = 0u;
 

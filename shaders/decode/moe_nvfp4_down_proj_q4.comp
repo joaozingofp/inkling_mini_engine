@@ -11,12 +11,12 @@
 #include "qwen4_types.glslh"
 #include "nvfp4_unpack.glslh"
 
-// Milestone 1C Shared Shader 1.7: moe_nvfp4_down_proj_q4.comp
+// Milestone 1C Shared Shader 1.7 (M1E Slice 4.5): moe_nvfp4_down_proj_q4.comp
 // - WG=(32,1,1), Indirect grid=(128, total_dispatched, 1) (16 rows/WG = 2,048 hidden dims).
-// - K = 512 = 16 uvec4/row -> 16 lanes cover an ENTIRE row in ONE load (2 rows in parallel per Wave32!).
-// - 4-XOR half-wave reduction (XOR 1,2,4,8), 0 B LDS, <= 48 VGPRs, >= 200 GB/s, 0 atomics.
-// - Writes router-weighted FP32 partials to down_partials_addr[(slot_idx * active_m + m) * 2048 + row].
+// - Upgraded to Vec4RO/Uvec4RO (16B loads) + 2-row MLP unroll while preserving DEAD_ENDS #18 overflow-free dot32_pk_f16!
+// - 0 B LDS, <= 64 VGPRs, 16 waves/SIMD32, 0 spills.
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_M = 0u; // 0 = dynamic pc.active_m, 1..3 = specialized Tiny-GEMM
 
 #define MOE_FLAG_SWIGLU_FP32 (1u << 1)
 
@@ -27,14 +27,11 @@ layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO {
     uvec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
+    vec4 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16RO {
     uint16_t data[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F16Vec2RO {
-    f16vec2 data[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2RO {
-    vec2 data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
     float data[];
@@ -59,17 +56,24 @@ layout(push_constant) uniform PC {
 } pc;
 
 void load_h32(uint slot_idx, uint m, uint sub_lane, bool in_is_f32, out f16vec2 xv[16]) {
-    uint base = ((slot_idx * pc.active_m + m) * QWEN4_MOE_INTER + sub_lane * 32u) >> 1;
+    uint elem_base = (slot_idx * pc.active_m + m) * QWEN4_MOE_INTER + sub_lane * 32u;
     if (in_is_f32) {
-        Vec2RO h32 = Vec2RO(pc.swiglu_in_addr);
-        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
-            vec2 v = h32.data[base + j];
-            xv[j] = f16vec2(float16_t(v.x), float16_t(v.y));
+        Vec4RO h32 = Vec4RO(pc.swiglu_in_addr);
+        uint base = elem_base >> 2;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            vec4 v = h32.data[base + j];
+            xv[j * 2u + 0u] = f16vec2(float16_t(v.x), float16_t(v.y));
+            xv[j * 2u + 1u] = f16vec2(float16_t(v.z), float16_t(v.w));
         }
     } else {
-        F16Vec2RO h16 = F16Vec2RO(pc.swiglu_in_addr);
-        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
-            xv[j] = h16.data[base + j];
+        Uvec4RO h16 = Uvec4RO(pc.swiglu_in_addr);
+        uint base = elem_base >> 3;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uvec4 v = h16.data[base + j];
+            xv[j * 4u + 0u] = unpackFloat2x16(v.x);
+            xv[j * 4u + 1u] = unpackFloat2x16(v.y);
+            xv[j * 4u + 2u] = unpackFloat2x16(v.z);
+            xv[j * 4u + 3u] = unpackFloat2x16(v.w);
         }
     }
 }
@@ -105,34 +109,76 @@ void main() {
     float ts_down = mt.data[2];
 
     bool in_is_f32 = (pc.flags & MOE_FLAG_SWIGLU_FP32) != 0u;
+    uint m_lim     = (SPEC_M > 0u) ? SPEC_M : pc.active_m;
 
-    // For inactive tokens, zero out partials so hc_pre_mix_rebar_merge sums unconditionally
-    for (uint m = 0u; m < pc.active_m; ++m) {
+    for (uint m = 0u; m < m_lim; ++m) {
         if ((active_mask & (1u << m)) == 0u) {
             if (lane < 16u) {
-                dp_wo.data[(slot_idx * pc.active_m + m) * QWEN4_HIDDEN_DIM + row0 + lane] = 0.0;
+                dp_wo.data[(slot_idx * m_lim + m) * QWEN4_HIDDEN_DIM + row0 + lane] = 0.0;
             }
         }
     }
     if (active_mask == 0u) return;
 
-    // Preload active tokens' h vectors into registers? Better: iterate m in outer or pair rows in inner!
-    // Outer loop over 4-row chunks (4 x 2 = 8 rows per pass -> 2 passes for 16 rows) to keep VGPRs <= 48!
-    for (uint m = 0u; m < pc.active_m; ++m) {
-        if ((active_mask & (1u << m)) == 0u) continue;
-
+    if (SPEC_M == 1u) {
         f16vec2 xv[16];
-        load_h32(slot_idx, m, sub_lane, in_is_f32, xv);
-        float scale_w = ts_down * slot.weight[m];
-        uint out_base = (slot_idx * pc.active_m + m) * QWEN4_HIDDEN_DIM + row0;
+        load_h32(slot_idx, 0u, sub_lane, in_is_f32, xv);
+        float scale_w = ts_down * slot.weight[0];
+        uint out_base = slot_idx * QWEN4_HIDDEN_DIM + row0;
+
+        [[unroll]] for (uint r = 0u; r < 16u; r += 4u) {
+            uint rowA = row0 + r + sub_id;
+            uint rowB = row0 + r + 2u + sub_id;
+            uvec4 pA = dn.data[rowA * 16u + sub_lane];
+            uvec4 pB = dn.data[rowB * 16u + sub_lane];
+            f16vec2 sA = unpack_2_e4m3_scale_x16(uint(ds.data[rowA * 16u + sub_lane]));
+            f16vec2 sB = unpack_2_e4m3_scale_x16(uint(ds.data[rowB * 16u + sub_lane]));
+            float dA = reduce16(dot32_pk_f16(pA, sA, xv));
+            float dB = reduce16(dot32_pk_f16(pB, sB, xv));
+            if (sub_lane == 0u) {
+                dp_wo.data[out_base + r + sub_id]      = dA * scale_w;
+                dp_wo.data[out_base + r + 2u + sub_id] = dB * scale_w;
+            }
+        }
+    } else if (SPEC_M == 2u) {
+        f16vec2 xv0[16];
+        f16vec2 xv1[16];
+        bool a0 = (active_mask & 1u) != 0u;
+        bool a1 = (active_mask & 2u) != 0u;
+        if (a0) load_h32(slot_idx, 0u, sub_lane, in_is_f32, xv0);
+        if (a1) load_h32(slot_idx, 1u, sub_lane, in_is_f32, xv1);
+        float sw0 = ts_down * slot.weight[0];
+        float sw1 = ts_down * slot.weight[1];
+        uint out_base0 = (slot_idx * 2u + 0u) * QWEN4_HIDDEN_DIM + row0;
+        uint out_base1 = (slot_idx * 2u + 1u) * QWEN4_HIDDEN_DIM + row0;
 
         [[unroll]] for (uint r = 0u; r < 16u; r += 2u) {
             uint row = row0 + r + sub_id;
             uvec4 p = dn.data[row * 16u + sub_lane];
             f16vec2 s = unpack_2_e4m3_scale_x16(uint(ds.data[row * 16u + sub_lane]));
-            float dot_val = reduce16(dot32_pk_f16(p, s, xv));
-            if (sub_lane == 0u) {
-                dp_wo.data[out_base + r + sub_id] = dot_val * scale_w;
+            if (a0) {
+                float d0 = reduce16(dot32_pk_f16(p, s, xv0));
+                if (sub_lane == 0u) dp_wo.data[out_base0 + r + sub_id] = d0 * sw0;
+            }
+            if (a1) {
+                float d1 = reduce16(dot32_pk_f16(p, s, xv1));
+                if (sub_lane == 0u) dp_wo.data[out_base1 + r + sub_id] = d1 * sw1;
+            }
+        }
+    } else {
+        [[unroll]] for (uint r = 0u; r < 16u; r += 2u) {
+            uint row = row0 + r + sub_id;
+            uvec4 p = dn.data[row * 16u + sub_lane];
+            f16vec2 s = unpack_2_e4m3_scale_x16(uint(ds.data[row * 16u + sub_lane]));
+            for (uint m = 0u; m < m_lim; ++m) {
+                if ((active_mask & (1u << m)) == 0u) continue;
+                f16vec2 xv[16];
+                load_h32(slot_idx, m, sub_lane, in_is_f32, xv);
+                float dot_val = reduce16(dot32_pk_f16(p, s, xv));
+                if (sub_lane == 0u) {
+                    uint out_base = (slot_idx * m_lim + m) * QWEN4_HIDDEN_DIM + row0;
+                    dp_wo.data[out_base + r + sub_id] = dot_val * (ts_down * slot.weight[m]);
+                }
             }
         }
     }

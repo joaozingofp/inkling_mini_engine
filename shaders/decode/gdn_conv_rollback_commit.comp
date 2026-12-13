@@ -20,6 +20,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
     float data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32RO {
+    uint data[];
+};
 
 layout(push_constant) uniform PC {
     uint64_t gdn_conv_in_addr;     // +0x00: [30, 3, 8192] FP32 cur (read-only)
@@ -37,12 +40,14 @@ layout(push_constant) uniform PC {
     uint     num_qsa_layers;       // +0x54: 11 (10 main + 1 MTP)
     uint     ple_conv_dilation;    // +0x58: 3 (state_len = 9)
     uint     flags;                // +0x5C: 0
+    uint64_t runtime_state_addr;   // +0x60: optional Q4HostTokenInput BDA (0 = use pc.pos_base)
 } pc;
 
 void main() {
     uint wg  = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
     uint a   = min(pc.commit_count, 3u);
+    uint dyn_pos_base = (pc.runtime_state_addr != 0ul) ? U32RO(pc.runtime_state_addr).data[1] : pc.pos_base;
 
     if (wg < pc.num_gdn_layers) {
         // WGs 0..29: GDN conv1d state ([30, 3, 8192] FP32)
@@ -107,7 +112,7 @@ void main() {
         float t3 = tail_in.data[tbase + 3u * QSA_TAIL_DIM + tid];
 
         for (uint m = 0u; m < a; ++m) {
-            uint slot = (pc.pos_base + m) & 3u;
+            uint slot = (dyn_pos_base + m) & 3u;
             float rk  = replay.data[rbase + m * QSA_TAIL_DIM + tid];
             if (slot == 0u)      t0 = rk;
             else if (slot == 1u) t1 = rk;

@@ -23,6 +23,11 @@ layout(constant_id = 0) const uint SPEC_IS_MTP = 0u;
 
 #define ROUTER_DISP_FLAG_NORM_TOPK     (1u << 0)
 #define ROUTER_DISP_FLAG_SHARED_EXPERT (1u << 1)
+#define ROUTER_DISP_FLAG_DYNAMIC_STEP  (1u << 2)
+
+layout(buffer_reference, std430, buffer_reference_align = 64) readonly buffer HostInRO {
+    Q4HostTokenInput hin;
+};
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
     float data[];
@@ -185,6 +190,18 @@ void main() {
                                   0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
         uint tok_cnt_packed = 0u;
 
+        uint  dyn_token_seq       = pc.token_seq;
+        uint  dyn_next_req_seq    = pc.next_req_seq;
+        uint  dyn_resskip_enabled = pc.resskip_enabled;
+        float dyn_resskip_thresh  = pc.resskip_thresh;
+        if (SPEC_IS_MTP == 0u && (pc.flags & ROUTER_DISP_FLAG_DYNAMIC_STEP) != 0u && pc.rebar_bda != 0ul) {
+            Q4HostTokenInput hin = HostInRO(pc.rebar_bda + QWEN4_REBAR_OFF_HOST_IN).hin;
+            dyn_token_seq       = hin.token_seq;
+            dyn_next_req_seq    = hin.base_moe_req_seq + pc.layer_id;
+            dyn_resskip_enabled = hin.resskip_enabled;
+            dyn_resskip_thresh  = hin.resskip_thresh;
+        }
+
         for (uint m = 0u; m < pc.active_m; ++m) {
             uint tcnt = 0u;
             for (uint k = 0u; k < QWEN4_TOP_K; ++k) {
@@ -248,7 +265,7 @@ void main() {
                 } else {
                     // Wayland ResSkip for low-weight DISK_ONLY tails (#32): compare pre-renormalized softmax prob
                     float raw_p = s_topk_raw_p[m * 8u + k];
-                    if (tier == QWEN4_TIER_DISK_ONLY && pc.resskip_enabled != 0u && raw_p < pc.resskip_thresh) {
+                    if (tier == QWEN4_TIER_DISK_ONLY && dyn_resskip_enabled != 0u && raw_p < dyn_resskip_thresh) {
                         skipped += 1u;
                     } else {
                         cmiss[m] += 1u;
@@ -344,8 +361,8 @@ void main() {
                 }
             }
             if (num_cpu > 0u) {
-                rebar_ring_gpu_moe_doorbell(pc.rebar_bda, pc.next_req_seq, pc.layer_id,
-                                            pc.token_seq, num_cpu, pc.active_m, 0u);
+                rebar_ring_gpu_moe_doorbell(pc.rebar_bda, dyn_next_req_seq, pc.layer_id,
+                                            dyn_token_seq, num_cpu, pc.active_m, 0u);
             }
         }
     }

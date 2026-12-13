@@ -90,6 +90,16 @@ public:
                                      uint32_t count,
                                      std::string* err = nullptr);
 
+    // M1E Slice 2: Non-blocking async READ_FIXED submit & poll on ring_engram (DEFER_TASKRUN-safe).
+    Q4Status submit_engram_pages_async(int fd,
+                                       const uint64_t* page_file_offsets,
+                                       uint32_t count,
+                                       std::string* err = nullptr);
+    Q4Status poll_engram_pages_async(uint32_t expected_count,
+                                     uint32_t* io_completed,
+                                     bool* out_all_done,
+                                     std::string* err = nullptr);
+
     // Helper: detect RLIMIT_MEMLOCK soft limit in bytes (UINT64_MAX for RLIM_INFINITY).
     static uint64_t query_rlimit_memlock_bytes() noexcept;
 

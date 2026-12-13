@@ -889,8 +889,8 @@ void test_slice_a_isa_audit(const SingleLayerPipelines& pipes) {
     const IsaExpect checks[] = {
         {"hc_pre_mix_rebar_merge",         &pipes.hc_pre_mix_rebar_merge(),         64u, 1024u, 16u},
         {"hc_post_mixer_pre_moe",          &pipes.hc_post_mixer_pre_moe(),          64u, 1024u, 16u},
-        {"dense_nvfp4_gemv",               &pipes.dense_nvfp4_gemv(),               64u,    0u, 16u},
-        {"router_fp16_gemv_q4",            &pipes.router_fp16_gemv_q4(),            64u,    0u, 16u},
+        {"dense_nvfp4_gemv",               &pipes.dense_nvfp4_gemv(),               64u, 1024u, 16u},
+        {"router_fp16_gemv_q4",            &pipes.router_fp16_gemv_q4(),            64u, 1024u, 16u},
         {"router_top8_ert_dispatch_main",  &pipes.router_top8_ert_dispatch_main(),  64u, 2048u, 16u},
         {"router_top8_ert_dispatch_mtp",   &pipes.router_top8_ert_dispatch_mtp(),   64u, 2048u, 16u},
         {"moe_nvfp4_gate_up_swiglu_q4",    &pipes.moe_nvfp4_gate_up_swiglu_q4(),    80u,    0u, 12u},

@@ -195,6 +195,25 @@ enum Q4CbTemplateId : uint32_t {
     CB_TMPL_COUNT             = 8u,
 };
 
+// Milestone 1E: SPEC_M Specialization Constant Convention (Slices 2-4)
+// Valid SPEC_M in {1, 2, 3}, variant array index = (SPEC_M - 1u), default = 1u.
+inline constexpr uint32_t kSpecConstMId = 0u;
+inline constexpr uint32_t kSpecMCount   = 3u;
+inline constexpr uint32_t kSpecMDefault = 1u;
+
+// Milestone 1E: Static Command Buffer Replay Slot Conventions (Slice 2)
+inline constexpr uint32_t kStaticCbPingPongCount = 2u; // gdn_state_buf_idx in {0, 1}
+inline constexpr uint32_t kStaticCbVerifyMCount  = 3u; // M in {2, 3, 4} -> idx = M - 2
+inline constexpr uint32_t kStaticCbMtpDraftMax   = 3u; // MTP draft depth d in {0, 1, 2}
+
+enum Q4StaticCbSlotKind : uint32_t {
+    STATIC_CB_HEADLESS_M1       = 0u, // [ping_pong 0..1]
+    STATIC_CB_HEADLESS_M_VERIFY = 1u, // [M_idx 0..2][ping_pong 0..1]
+    STATIC_CB_MTP_DRAFT         = 2u, // [depth 0..2][ping_pong 0..1]
+    STATIC_CB_GDN_ROLLBACK      = 3u, // [commit_idx 0..2][ping_pong 0..1]
+    STATIC_CB_SLOT_KIND_COUNT   = 4u,
+};
+
 // Indirect command indices inside Q4IndirectDispatchBlock (16 x 16 B = 256 B)
 enum Q4IndirectCmdSlot : uint32_t {
     IND_CMD_MOE_GATE_UP       = 0u,  // (128, U+1, 1) — written by router_top8_ert_dispatch_q4
@@ -250,12 +269,13 @@ static_assert(offsetof(PcEmbedHcInit, active_m) == 0x18u);
 // Stage 0 (MERGE_MOE | NORM_ONLY): Wave-0 Lane-0 polls L39 CPU MoE, merges into X_40, computes hc_norm(X_40).
 // Stage 1 (COMBINE_WUP): collapses w_up_out [M,4,2048] * h_norm -> h_final [M,2048] directly for lm_head (NO extra RMSNorm!).
 enum Q4FinalHcFlags : uint32_t {
-    FINAL_HC_FLAG_NONE        = 0u,
-    FINAL_HC_FLAG_MERGE_MOE   = 1u << 0,
-    FINAL_HC_FLAG_NORM_ONLY   = 1u << 1,
-    FINAL_HC_FLAG_COMBINE_WUP = 1u << 2,
-    FINAL_HC_FLAG_POLL_REBAR  = 1u << 3,
-    FINAL_HC_FLAG_OUT_FP16    = 1u << 4,
+    FINAL_HC_FLAG_NONE            = 0u,
+    FINAL_HC_FLAG_MERGE_MOE       = 1u << 0,
+    FINAL_HC_FLAG_NORM_ONLY       = 1u << 1,
+    FINAL_HC_FLAG_COMBINE_WUP     = 1u << 2,
+    FINAL_HC_FLAG_POLL_REBAR      = 1u << 3,
+    FINAL_HC_FLAG_OUT_FP16        = 1u << 4,
+    FINAL_HC_FLAG_DYNAMIC_REQ_SEQ = 1u << 5, // M1E Slice 2: target_req_seq = host_in.base_moe_req_seq + pc.target_req_seq
 };
 
 struct alignas(8) PcFinalHcCollapse {
@@ -369,13 +389,15 @@ struct alignas(8) PcGdnConvRollbackCommit {
     uint32_t pos_base;             // +0x4C: token position of m=0
     uint32_t num_gdn_layers;       // +0x50: 30
     uint32_t num_qsa_layers;       // +0x54: 11 (10 main + 1 MTP)
-    uint32_t ple_conv_dilation;    // +0x58: 3 (state_len = 9)
-    uint32_t flags;                // +0x5C: 0
+    uint32_t ple_conv_dilation;             // +0x58: 3 (state_len = 9)
+    uint32_t flags;                         // +0x5C: 0
+    uint64_t runtime_state_addr = 0ULL;     // +0x60: M1E Slice 2 optional Q4HostTokenInput BDA (0 = use pc.pos_base)
 };
-static_assert(sizeof(PcGdnConvRollbackCommit) == 96u);
+static_assert(sizeof(PcGdnConvRollbackCommit) == 104u);
 static_assert(sizeof(PcGdnConvRollbackCommit) <= kMaxPushConstantBytes);
 static_assert(alignof(PcGdnConvRollbackCommit) == 8u);
 static_assert(offsetof(PcGdnConvRollbackCommit, commit_count) == 0x48u);
+static_assert(offsetof(PcGdnConvRollbackCommit, runtime_state_addr) == 0x60u);
 
 // ----------------------------------------------------------------------------
 // 4. Runtime Decode Configuration & Telemetry Structs (§6.1, §6.3)
@@ -441,6 +463,10 @@ struct Q4DecodeTelemetry {
     double   engram_wait_ms         = 0.0;   // Per-step GPU/CPU stall waiting on Entry-L1 Engram I/O
     uint64_t interior_vram_hits     = 0ULL;  // Interior layers (L2..L37) VRAM hits
     uint64_t interior_cpu_misses    = 0ULL;  // Interior layers (L2..L37) CPU RAM misses
+    double   cb_record_ms           = 0.0;   // Per-step host CB reset/begin/record/end time
+    double   mtp_draft_ms           = 0.0;   // Per-round MTP draft phase
+    double   mtp_verify_ms          = 0.0;   // Per-round MTP verify phase
+    double   mtp_rollback_ms        = 0.0;   // Per-round MTP rollback phase
 };
 
 } // namespace qwen4

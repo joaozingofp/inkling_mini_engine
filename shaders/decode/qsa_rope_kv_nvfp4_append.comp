@@ -48,8 +48,11 @@ layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F1
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32WO {
     uint data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32RO {
+    uint data[];
+};
 
-// Exact byte-for-byte mirror of qwen4::PcQsaRopeKvNvfp4Append (104 B, push_constants_1c.h)
+// Exact byte-for-byte mirror of qwen4::PcQsaRopeKvNvfp4Append (112 B, push_constants_1c.h)
 layout(push_constant) uniform PC {
     uint64_t qkv_idx_in_addr;      // +0x00: [M, qkv_idx_stride] FP32 raw output of qsa_qkv_idx_nvfp4
     uint64_t norm_weights_addr;    // +0x08: [768] FP32 (q_norm[256], k_norm[256], q_idx_norm[128], k_idx_norm[128])
@@ -68,6 +71,7 @@ layout(push_constant) uniform PC {
     uint     qkv_idx_stride;       // +0x5C: 9856
     uint     flags;                // +0x60: Q4QsaAppendFlags
     uint     pad0;                 // +0x64: 0
+    uint64_t runtime_state_addr;   // +0x68: optional Q4HostTokenInput BDA (0 = use pc.pos_base)
 } pc;
 
 // Exact E4M3FN unsigned decode for code in [0..126] (code 127 = NaN -> never emitted)
@@ -327,6 +331,7 @@ void main() {
     F32RO qkv_in = F32RO(pc.qkv_idx_in_addr);
     F32RO norm_w = F32RO(pc.norm_weights_addr);
     bool planar_m = (pc.flags & QSA_APPEND_FLAG_PLANAR_M) != 0u;
+    uint dyn_pos_base = (pc.runtime_state_addr != 0ul) ? U32RO(pc.runtime_state_addr).data[1] : pc.pos_base;
 
     if (wg_id < 16u) {
         // WGs 0..15: Q heads 0..15 (256 dims, 8 dims/lane)
@@ -350,7 +355,7 @@ void main() {
             [[unroll]] for (uint i = 0u; i < 8u; ++i) {
                 v[i] = qwen4_rmsnorm_weight_plus_one(v[i], inv_rms, nw[i]);
             }
-            apply_partial_rope_256(v, lane, int(pc.pos_base + m));
+            apply_partial_rope_256(v, lane, int(dyn_pos_base + m));
 
             uint dst_base = (m * 16u + q_head) * 128u + lane * 4u;
             q_out.data[dst_base + 0u] = f16vec2(float16_t(v[0]), float16_t(v[1]));
@@ -379,7 +384,7 @@ void main() {
             [[unroll]] for (uint i = 0u; i < 8u; ++i) {
                 v[i] = qwen4_rmsnorm_weight_plus_one(v[i], inv_rms, nw[i]);
             }
-            uint pos = pc.pos_base + m;
+            uint pos = dyn_pos_base + m;
             apply_partial_rope_256(v, lane, int(pos));
             quantize_and_store_kv_nvfp4(v, lane, kv_head, pos, false);
         }
@@ -393,7 +398,7 @@ void main() {
             [[unroll]] for (uint i = 0u; i < 8u; ++i) {
                 v[i] = qkv_in.data[src_base + i];
             }
-            quantize_and_store_kv_nvfp4(v, lane, kv_head, pc.pos_base + m, true);
+            quantize_and_store_kv_nvfp4(v, lane, kv_head, dyn_pos_base + m, true);
         }
     } else if (wg_id == 20u) {
         // WG 20: q_idx (4x128) + k_idx (128) block-4 compression & ping-pong tail
@@ -404,7 +409,7 @@ void main() {
             vec4 q_idx_nw = norm_w4.data[128u + lane]; // q_idx_norm[512..639]
 
             for (uint m = 0u; m < pc.active_m; ++m) {
-                int pos = int(pc.pos_base + m);
+                int pos = int(dyn_pos_base + m);
                 [[unroll]] for (uint ih = 0u; ih < 4u; ++ih) {
                     uint src = (planar_m ? (pc.active_m * 9216u + m * 640u) : (m * pc.qkv_idx_stride + 9216u))
                              + ih * 128u + lane * 4u;
@@ -439,7 +444,7 @@ void main() {
         bool emit_blk = !rollback_only || ((pc.flags & QSA_APPEND_FLAG_REBUILD_PARTIAL_BLK) != 0u);
 
         for (uint m = 0u; m < pc.active_m; ++m) {
-            uint pos  = pc.pos_base + m;
+            uint pos  = dyn_pos_base + m;
             uint slot = pos & 3u;
             vec4 rk;
             if (rollback_only) {

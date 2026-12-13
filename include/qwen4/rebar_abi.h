@@ -65,7 +65,8 @@ struct alignas(64) Q4RebarControl {
     uint32_t initial_m;              // +0xDC: 1..4
     uint32_t clock_mhz;              // +0xE0: 100
     uint32_t session_flags;          // +0xE4
-    uint32_t cl3_pad[6];             // +0xE8..+0xFF
+    uint64_t gpu_moe_spin_ticks;     // +0xE8: accumulated 100 MHz clockRealtimeEXT() ticks in rebar_poll_cpu_moe
+    uint32_t cl3_pad[4];             // +0xF0..+0xFF
 };
 
 static_assert(sizeof(Q4RebarControl) == 256u);
@@ -76,6 +77,7 @@ static_assert(offsetof(Q4RebarControl, engram_done_seq) == 0x80u);
 static_assert(offsetof(Q4RebarControl, watchdog_timeout_ticks) == 0xC0u);
 static_assert(offsetof(Q4RebarControl, watchdog_tripped) == 0xD8u);
 static_assert(offsetof(Q4RebarControl, initial_m) == 0xDCu);
+static_assert(offsetof(Q4RebarControl, gpu_moe_spin_ticks) == 0xE8u);
 
 // 16 B CPU miss descriptor written by router_top8_ert_dispatch_q4.comp
 struct alignas(16) Q4RebarMissDesc {
@@ -144,7 +146,8 @@ struct alignas(64) Q4HostTokenInput {
     uint32_t debug_flags;       // +0x28
     uint32_t qsa_sink_blocks;   // +0x2C
     uint32_t qsa_local_blocks;  // +0x30
-    uint32_t pad[3];            // +0x34..+0x3F
+    uint32_t base_moe_req_seq;  // +0x34: M1E Slice 2 monotonic base MoE req_seq for static CB replay
+    uint32_t pad[2];            // +0x38..+0x3F
 };
 
 static_assert(sizeof(Q4HostTokenInput) == 64u);
@@ -152,6 +155,7 @@ static_assert(alignof(Q4HostTokenInput) == 64u);
 static_assert(offsetof(Q4HostTokenInput, initial_m) == 0x08u);
 static_assert(offsetof(Q4HostTokenInput, engram_target_seq) == 0x10u);
 static_assert(offsetof(Q4HostTokenInput, vocab_size) == 0x24u);
+static_assert(offsetof(Q4HostTokenInput, base_moe_req_seq) == 0x34u);
 
 // 576 B LM head output per token in M=1..4 (4 * 576 = 2,304 B)
 struct alignas(64) Q4LmHeadOut {

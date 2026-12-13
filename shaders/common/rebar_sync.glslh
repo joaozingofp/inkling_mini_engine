@@ -63,6 +63,12 @@ bool rebar_poll_cpu_moe(uint64_t rebar_bda,
     if (gl_LocalInvocationIndex != 0u) return true;
 
     Q4RebarCtrlBuf cb = Q4RebarCtrlBuf(rebar_bda);
+    // Fast-exit if an earlier layer in this CB already tripped the watchdog (prevents cascading TDR!)
+    if (atomicLoad(cb.ctrl.watchdog_tripped,
+                   gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                   gl_SemanticsAcquire | gl_SemanticsVolatile) != QWEN4_REBAR_WD_OK) {
+        return false;
+    }
     uint64_t t0 = clockRealtimeEXT();
     uint64_t t_cur = t0;
     cb.ctrl.watchdog_start_ticks = t0;
@@ -91,7 +97,9 @@ bool rebar_poll_cpu_moe(uint64_t rebar_bda,
     }
 
     uint64_t t1 = clockRealtimeEXT();
+    uint64_t elapsed = t1 - t0;
     cb.ctrl.watchdog_last_ticks = t1;
+    cb.ctrl.gpu_moe_spin_ticks += elapsed;
     if (!woke) {
         atomicStore(cb.ctrl.watchdog_tripped, QWEN4_REBAR_WD_MOE_TIMEOUT,
                     gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
@@ -101,7 +109,7 @@ bool rebar_poll_cpu_moe(uint64_t rebar_bda,
                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
 
     out_polls = polls;
-    out_elapsed_ticks = t1 - t0;
+    out_elapsed_ticks = elapsed;
     return woke;
 }
 

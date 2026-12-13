@@ -152,9 +152,13 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
 
     // Fast path: depth == 0 (M = 1)
     if (mtp_depth_ == 0u) {
+        const auto v_t0 = std::chrono::steady_clock::now();
         DecodeStepOutput step_out{};
         const Q4Status st = scheduler_->step_decode(&current_token_id, 1u, &step_out, true, err);
         if (!is_ok(st)) return st;
+        const auto v_t1 = std::chrono::steady_clock::now();
+        const double verify_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
+        scheduler_->record_mtp_round_timing(0.0, verify_ms, 0.0);
 
         const uint32_t next_tok = sample_token_from_lm_out(
             step_out.lm_out[0], greedy_, temperature_, top_k_, philox_seed_, pos_base);
@@ -171,6 +175,7 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
     }
 
     // 1. Draft `mtp_depth_` speculative tokens using 1-layer QSA MTP head (layer 40)
+    const auto d_t0 = std::chrono::steady_clock::now();
     uint32_t verify_tokens[kRebarMaxM]{};
     verify_tokens[0] = current_token_id;
     float draft_probs[kRebarMaxM]{};
@@ -189,11 +194,16 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
         draft_probs[d]        = p_draft;
         draft_in_tok          = draft_tok;
     }
+    const auto d_t1 = std::chrono::steady_clock::now();
+    const double draft_ms = std::chrono::duration<double, std::milli>(d_t1 - d_t0).count();
 
     // 2. Parallel 40-layer verification for M = 1 + mtp_depth_ tokens (auto_commit_state = false)
+    const auto v_t0 = std::chrono::steady_clock::now();
     DecodeStepOutput verify_out{};
     const Q4Status vst = scheduler_->step_decode(verify_tokens, initial_m, &verify_out, false, err);
     if (!is_ok(vst)) return vst;
+    const auto v_t1 = std::chrono::steady_clock::now();
+    const double verify_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
 
     // 3. Exact greedy or Philox-4x32-10 speculative acceptance
     uint32_t accepted_drafts = 0u;
@@ -240,15 +250,20 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
 
     // 4. 0-ULP State Commit: a == M -> 0 us flip; a < M -> CB_TMPL_GDN_ROLLBACK replay (cur -> cur^1) + flip
     bool rolled_back = false;
+    double rollback_ms = 0.0;
     if (accepted_count == initial_m) {
         scheduler_->flip_state_buf_idx();
         ++stats_.full_accepts;
     } else {
+        const auto rb_t0 = std::chrono::steady_clock::now();
         const Q4Status rst = scheduler_->run_gdn_rollback(accepted_count, pos_base, err);
         if (!is_ok(rst)) return rst;
+        const auto rb_t1 = std::chrono::steady_clock::now();
+        rollback_ms = std::chrono::duration<double, std::milli>(rb_t1 - rb_t0).count();
         rolled_back = true;
         ++stats_.rollbacks;
     }
+    scheduler_->record_mtp_round_timing(draft_ms, verify_ms, rollback_ms);
 
     // Commit exact accepted input tokens to sequence history & Engram context
     scheduler_->commit_tokens(verify_tokens, accepted_count);

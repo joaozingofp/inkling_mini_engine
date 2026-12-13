@@ -33,13 +33,14 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U3
 };
 
 layout(push_constant) uniform PC {
-    uint64_t scores_u32_addr;  // [M, score_stride] uint32_t (16 B-aligned)
-    uint64_t hist_global_addr; // [M, 2048] uint32_t (read & zero-cleared!)
-    uint64_t out_blk_ids_addr; // [M, 512] uint32_t ascending block IDs
-    uint     num_blocks;       // up to 66,048
-    uint     score_stride;     // >= num_blocks
-    uint     k_top;            // 512
+    uint64_t scores_u32_addr;    // [M, score_stride] uint32_t (16 B-aligned)
+    uint64_t hist_global_addr;   // [M, 2048] uint32_t (read & zero-cleared!)
+    uint64_t out_blk_ids_addr;   // [M, 512] uint32_t ascending block IDs
+    uint     num_blocks;         // up to 66,048
+    uint     score_stride;       // >= num_blocks
+    uint     k_top;              // 512
     uint     pad0;
+    uint64_t runtime_state_addr; // +0x28: optional Q4HostTokenInput BDA (0 = use push constants)
 } pc;
 
 shared uint s_hist[2048];    // 8,192 B (2048 bins OR 1024 (score, blk_id) pairs!)
@@ -135,8 +136,18 @@ void main() {
     uint lane    = tid & 31u;              // 0..31
     uint m       = gl_WorkGroupID.y;
 
+    uint dyn_num_blocks   = pc.num_blocks;
+    uint dyn_score_stride = pc.score_stride;
+    if (pc.runtime_state_addr != 0ul) {
+        U32RO rs = U32RO(pc.runtime_state_addr);
+        uint dyn_pos     = rs.data[1];
+        uint dyn_m       = rs.data[2];
+        dyn_num_blocks   = (dyn_pos + dyn_m + 3u) >> 2;
+        dyn_score_stride = (dyn_num_blocks + 3u) & ~3u;
+    }
+
     U32RO   sc_ro  = U32RO(pc.scores_u32_addr);
-    Uvec4RO sc_ro4 = Uvec4RO(pc.scores_u32_addr + uint64_t(m * pc.score_stride) * 4ul);
+    Uvec4RO sc_ro4 = Uvec4RO(pc.scores_u32_addr + uint64_t(m * dyn_score_stride) * 4ul);
     U32RW   hg_rw  = U32RW(pc.hist_global_addr);
     U32WO   out_wo = U32WO(pc.out_blk_ids_addr);
 
@@ -151,14 +162,14 @@ void main() {
     if (tid == 0u) { s_meta[4] = 0u; s_meta[5] = 0u; s_meta[6] = 0u; }
     barrier();
 
-    if (pc.num_blocks <= pc.k_top) {
-        if (tid < pc.num_blocks) out_wo.data[out_base + tid] = tid;
+    if (dyn_num_blocks <= pc.k_top) {
+        if (tid < dyn_num_blocks) out_wo.data[out_base + tid] = tid;
         return;
     }
 
-    uint score_base = m * pc.score_stride;
+    uint score_base = m * dyn_score_stride;
     uint target     = pc.k_top; // 512
-    uint num_vec4   = pc.num_blocks >> 2;
+    uint num_vec4   = dyn_num_blocks >> 2;
     uint tail_beg   = num_vec4 << 2;
 
     // --- Level 0 (coarse_bin_11, 2048 bins) ---
@@ -182,7 +193,7 @@ void main() {
             if (sv.z >= piv0_lo) s_sel[atomicAdd(s_meta[4], 1u)] = b0 + 2u;
             if (sv.w >= piv0_lo) s_sel[atomicAdd(s_meta[4], 1u)] = b0 + 3u;
         }
-        if (tid < (pc.num_blocks - tail_beg)) {
+        if (tid < (dyn_num_blocks - tail_beg)) {
             uint blk = tail_beg + tid;
             if (sc_ro.data[score_base + blk] >= piv0_lo) s_sel[atomicAdd(s_meta[4], 1u)] = blk;
         }
@@ -241,7 +252,7 @@ void main() {
                 }
             }
         }
-        if (tid < (pc.num_blocks - tail_beg)) {
+        if (tid < (dyn_num_blocks - tail_beg)) {
             uint blk = tail_beg + tid;
             uint s = sc_ro.data[score_base + blk];
             if (s >= piv0_lo) {
@@ -278,7 +289,7 @@ void main() {
                 }
             }
         }
-        if (tid < (pc.num_blocks - tail_beg)) {
+        if (tid < (dyn_num_blocks - tail_beg)) {
             uint blk = tail_beg + tid;
             uint s = sc_ro.data[score_base + blk];
             uint c = coarse_bin_11(s);
@@ -327,7 +338,7 @@ void main() {
                 }
             }
         }
-        if (tid < (pc.num_blocks - tail_beg)) {
+        if (tid < (dyn_num_blocks - tail_beg)) {
             uint blk = tail_beg + tid;
             uint s = sc_ro.data[score_base + blk];
             if (coarse_bin_11(s) == piv0) {
@@ -375,7 +386,7 @@ void main() {
                         }
                     }
                 }
-                if (tid < (pc.num_blocks - tail_beg)) {
+                if (tid < (dyn_num_blocks - tail_beg)) {
                     uint blk = tail_beg + tid;
                     uint s = sc_ro.data[score_base + blk];
                     if (coarse_bin_11(s) == piv0 && ((s >> l1_shift) & 0x7FFu) == piv1) {
@@ -388,10 +399,10 @@ void main() {
 
             if (cnt2 > need_eq) {
                 uint eq_cursor = 0u;
-                for (uint base = 0u; base < pc.num_blocks && eq_cursor < need_eq; base += 1024u) {
+                for (uint base = 0u; base < dyn_num_blocks && eq_cursor < need_eq; base += 1024u) {
                     uint blk = base + tid;
                     bool is_eq = false;
-                    if (blk < pc.num_blocks) {
+                    if (blk < dyn_num_blocks) {
                         uint s = sc_ro.data[score_base + blk];
                         is_eq = (coarse_bin_11(s) == piv0) &&
                                 (((s >> l1_shift) & 0x7FFu) == piv1) &&

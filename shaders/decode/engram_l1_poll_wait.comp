@@ -13,6 +13,12 @@
 //   using clockRealtimeEXT() bounded watchdog (DEAD_ENDS #56, #58, #59).
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
+#define ENGRAM_POLL_FLAG_DYNAMIC_STEP (1u << 0)
+
+layout(buffer_reference, std430, buffer_reference_align = 64) readonly buffer HostInRO {
+    Q4HostTokenInput hin;
+};
+
 // Exact byte-for-byte mirror of qwen4::PcEngramL1PollWait (32 B, push_constants_1c.h)
 layout(push_constant) uniform PC {
     uint64_t rebar_bda;              // +0x00: 2 MiB M_REBAR BDA
@@ -20,16 +26,20 @@ layout(push_constant) uniform PC {
     uint     target_engram_seq;      // +0x10: expected engram_done_seq >= target_engram_seq
     uint     poll_backoff_ticks;     // +0x14: Wave-0 Lane-0 backoff ticks
     uint     layer_id;               // +0x18: 1
-    uint     flags;                  // +0x1C: 0
+    uint     flags;                  // +0x1C: Q4EngramPollFlags
 } pc;
 
 void main() {
     if (gl_LocalInvocationIndex == 0u) {
+        uint target_seq = pc.target_engram_seq;
+        if ((pc.flags & ENGRAM_POLL_FLAG_DYNAMIC_STEP) != 0u && pc.rebar_bda != 0ul) {
+            target_seq = HostInRO(pc.rebar_bda + QWEN4_REBAR_OFF_HOST_IN).hin.engram_target_seq;
+        }
         uint polls = 0u;
         uint64_t elapsed_ticks = 0ul;
         rebar_poll_engram_l1(
             pc.rebar_bda,
-            pc.target_engram_seq,
+            target_seq,
             pc.poll_backoff_ticks,
             pc.watchdog_timeout_ticks,
             polls,

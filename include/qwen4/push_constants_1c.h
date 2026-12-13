@@ -31,8 +31,9 @@ enum Q4HcPreFlags : uint32_t {
     HC_PRE_FLAG_NORM_AND_INJ= 1u << 1, // Compute h_norm = hc_norm(X) (+1.0) & inj = 2*sigmoid((W_inj@h_norm)/4)
     HC_PRE_FLAG_COMBINE_WUP = 1u << 2, // Combine w_up_out [M,4,2048] with h_norm -> mixed_out [M,2048]
     HC_PRE_FLAG_OUT_FP16    = 1u << 3, // Write mixed_out as FP16 instead of FP32
-    HC_PRE_FLAG_NORM_W_FP16 = 1u << 4, // norm_w_addr stores FP16 weights instead of FP32
-    HC_PRE_FLAG_POLL_REBAR  = 1u << 5, // Wave-0 Lane-0 ONLY rebar_poll_cpu_moe() when prev_routing_plan.num_cpu_misses > 0
+    HC_PRE_FLAG_NORM_W_FP16     = 1u << 4, // norm_w_addr stores FP16 weights instead of FP32
+    HC_PRE_FLAG_POLL_REBAR      = 1u << 5, // Wave-0 Lane-0 ONLY rebar_poll_cpu_moe() when prev_routing_plan.num_cpu_misses > 0
+    HC_PRE_FLAG_DYNAMIC_REQ_SEQ = 1u << 6, // M1E Slice 2: target_req_seq = host_in.base_moe_req_seq + pc.target_req_seq
 };
 
 // PcHcPostMixerPreMoe::flags
@@ -47,6 +48,13 @@ enum Q4HcPostFlags : uint32_t {
     HC_POST_FLAG_NORM_W_FP16     = 1u << 6, // norm_w_addr stores FP16 weights instead of FP32
 };
 
+// PcHcWupCombineNvfp4::flags
+enum Q4HcWupCombineFlags : uint32_t {
+    HC_WUP_COMBINE_FLAG_NONE            = 0u,
+    HC_WUP_COMBINE_FLAG_OUT_FP16        = 1u << 0, // Write mixed_out as FP16 instead of FP32
+    HC_WUP_COMBINE_FLAG_MIRROR_TO_REBAR = 1u << 1, // Mirror FP32 mixed_out to rebar_mirror_addr (m_rebar.gpu_to_cpu_x)
+};
+
 // PcDenseNvfp4Gemv::act_mode
 enum Q4DenseActMode : uint32_t {
     DENSE_ACT_NONE    = 0u,
@@ -56,10 +64,12 @@ enum Q4DenseActMode : uint32_t {
 
 // PcDenseNvfp4Gemv::flags
 enum Q4DenseGemvFlags : uint32_t {
-    DENSE_FLAG_NONE         = 0u,
-    DENSE_FLAG_X_IS_FP32    = 1u << 0,
-    DENSE_FLAG_Y_IS_FP16    = 1u << 1,
-    DENSE_FLAG_ACCUMULATE_Y = 1u << 2, // y = y + out
+    DENSE_FLAG_NONE             = 0u,
+    DENSE_FLAG_X_IS_FP32        = 1u << 0,
+    DENSE_FLAG_Y_IS_FP16        = 1u << 1,
+    DENSE_FLAG_ACCUMULATE_Y     = 1u << 2, // y = y + out
+    DENSE_FLAG_ONE_ROW_PER_WG   = 1u << 3, // M1E Slice 4.5: 1 row/WG, 4-wave split-K (grid.x = n_dim)
+    DENSE_FLAG_PLE_STRIDE_10240 = 1u << 4, // M1E Slice 4.5: output stride = 10240 floats (L1 PLE [M, 10240])
 };
 
 // PcRouterFp16Gemv::flags
@@ -67,6 +77,7 @@ enum Q4RouterGemvFlags : uint32_t {
     ROUTER_GEMV_FLAG_NONE            = 0u,
     ROUTER_GEMV_FLAG_X_IS_FP32       = 1u << 0,
     ROUTER_GEMV_FLAG_SHARED_GATE_FP32 = 1u << 1, // w_shared_gate_addr stores FP32 (.q4k sub_idx 36/67)
+    ROUTER_GEMV_FLAG_ONE_ROW_PER_WG  = 1u << 2,  // M1E Slice 4.5: 1 expert/WG, 4-wave split-K (grid.x = 256)
 };
 
 // PcRouterTop8ErtDispatch::flags
@@ -74,6 +85,7 @@ enum Q4RouterDispatchFlags : uint32_t {
     ROUTER_DISP_FLAG_NONE          = 0u,
     ROUTER_DISP_FLAG_NORM_TOPK     = 1u << 0, // Renormalize Top-8 softmax probabilities
     ROUTER_DISP_FLAG_SHARED_EXPERT = 1u << 1, // Append folded shared expert into Q4RoutingPlan
+    ROUTER_DISP_FLAG_DYNAMIC_STEP  = 1u << 2, // M1E Slice 2: read token_seq, base_moe_req_seq, resskip from M_REBAR host_in
 };
 
 // PcMoeNvfp4GateUpSwiglu::flags & PcMoeNvfp4DownProj::flags
@@ -88,6 +100,7 @@ enum Q4GdnInprojFlags : uint32_t {
     GDN_INPROJ_FLAG_NONE            = 0u,
     GDN_INPROJ_FLAG_X_IS_FP32       = 1u << 0,
     GDN_INPROJ_FLAG_SEPARATE_BA_F16 = 1u << 1,
+    GDN_INPROJ_FLAG_FUSE_Z          = 1u << 2, // M1E Slice 3: fuse in_proj_z [z_n_dim, K] with independent tensor_scale_z
 };
 
 // PcGdnConv1dSiluL2norm::flags
@@ -112,8 +125,9 @@ enum Q4EngramFuseFlags : uint32_t {
 
 // PcQsaQkvIdxNvfp4::flags
 enum Q4QsaQkvIdxFlags : uint32_t {
-    QSA_QKVIDX_FLAG_NONE      = 0u,
-    QSA_QKVIDX_FLAG_X_IS_FP32 = 1u << 0,
+    QSA_QKVIDX_FLAG_NONE         = 0u,
+    QSA_QKVIDX_FLAG_X_IS_FP32    = 1u << 0,
+    QSA_QKVIDX_FLAG_MERGED_4PROJ = 1u << 1, // M1E Slice 3: merged 4-proj (Q+gate[8192], K[512], V[512], idx_qk[640]) planar-M
 };
 
 // PcQsaRopeKvNvfp4Append::flags
@@ -180,6 +194,28 @@ static_assert(sizeof(PcHcPostMixerPreMoe) <= kMaxPushConstantBytes);
 static_assert(alignof(PcHcPostMixerPreMoe) == 8u);
 static_assert(offsetof(PcHcPostMixerPreMoe, rebar_gpu_to_cpu_x_addr) == 0x38u);
 static_assert(offsetof(PcHcPostMixerPreMoe, active_m) == 0x40u);
+
+// 1.2b hc_wup_combine_nvfp4.comp (M1E Slice 3: Fused full-GPU HC W_up [8192,256] NVFP4 + Sigmoid + 4-stream COMBINE_WUP)
+// WG=(128,1,1) = 4 Wave32s/WG, grid=(512,1,1) = 1 Wave32 per hidden dim d in [0..2047], all 32 lanes active (4 streams x 8 k_blks).
+struct alignas(8) PcHcWupCombineNvfp4 {
+    uint64_t z256_addr;         // +0x00: [M, 256] FP32 hc_z256
+    uint64_t w_nib_addr;        // +0x08: [8192, 128] planar NVFP4 e2m1 nibbles (W_up)
+    uint64_t w_scl_addr;        // +0x10: [8192, 16] planar e4m3fn uint8 scales (W_up)
+    uint64_t h_norm_addr;       // +0x18: [M, 4, 2048] FP32 hc_norm(X)
+    uint64_t mixed_out_addr;    // +0x20: [M, 2048] FP32 (or FP16 if OUT_FP16)
+    uint64_t rebar_mirror_addr; // +0x28: optional m_rebar.gpu_to_cpu_x BDA (MIRROR_TO_REBAR)
+    uint32_t active_m;          // +0x30: 1..4
+    uint32_t k_dim;             // +0x34: 256
+    uint32_t hidden_dim;        // +0x38: 2048
+    float    tensor_scale;      // +0x3C: W_up Tier-1 per-tensor FP32 scale
+    uint32_t flags;             // +0x40: Q4HcWupCombineFlags
+    uint32_t pad0;              // +0x44: 0
+};
+static_assert(sizeof(PcHcWupCombineNvfp4) == 72u);
+static_assert(sizeof(PcHcWupCombineNvfp4) <= kMaxPushConstantBytes);
+static_assert(alignof(PcHcWupCombineNvfp4) == 8u);
+static_assert(offsetof(PcHcWupCombineNvfp4, active_m) == 0x30u);
+static_assert(offsetof(PcHcWupCombineNvfp4, tensor_scale) == 0x3Cu);
 
 // 1.3 dense_nvfp4_gemv.comp (full-32-CU NVFP4 GEMV: HC W_down/W_up, O_proj, W_KV_eng, W_eh)
 struct alignas(8) PcDenseNvfp4Gemv {
@@ -281,23 +317,33 @@ static_assert(offsetof(PcMoeNvfp4DownProj, active_m) == 0x28u);
 
 // 2.1 gdn_inproj_nvfp4.comp (WG=(32,1,1), full-32-CU NVFP4 GEMV, >= 200 GB/s)
 struct alignas(8) PcGdnInprojNvfp4 {
-    uint64_t x_addr;         // +0x00: [M, 2048] FP32/FP16 input
-    uint64_t w_nib_addr;     // +0x08: [N, K/2] planar NVFP4 e2m1 nibbles
-    uint64_t w_scl_addr;     // +0x10: [N, K/16] planar e4m3fn uint8 scales
-    uint64_t out_addr;       // +0x18: [M, N] FP32 (q[2048], k[2048], v[4096], z[4096], optional a[32], b[32])
-    uint64_t ba_w_fp16_addr; // +0x20: optional [64, 2048] FP16 in_proj_ba weights (0 = packed in w_nib)
-    uint64_t ba_out_addr;    // +0x28: optional [M, 64] FP32 (a_t[32], b_t[32])
-    uint32_t active_m;       // +0x30: 1..4
-    uint32_t n_dim;          // +0x34: 12288 or 12352
-    uint32_t k_dim;          // +0x38: 2048
-    float    tensor_scale;   // +0x3C: per-tensor FP32 scale
-    uint32_t flags;          // +0x40: Q4GdnInprojFlags
-    uint32_t pad0;           // +0x44: 0
+    uint64_t x_addr;                  // +0x00: [M, 2048] FP32/FP16 input
+    uint64_t w_nib_addr;              // +0x08: [N, K/2] planar NVFP4 e2m1 nibbles
+    uint64_t w_scl_addr;              // +0x10: [N, K/16] planar e4m3fn uint8 scales
+    uint64_t out_addr;                // +0x18: [M, N] FP32 (q[2048], k[2048], v[4096], z[4096], optional a[32], b[32])
+    uint64_t ba_w_fp16_addr;          // +0x20: optional [64, 2048] FP16 in_proj_ba weights (0 = packed in w_nib)
+    uint64_t ba_out_addr;             // +0x28: optional [M, 64] FP32 (a_t[32], b_t[32])
+    uint32_t active_m;                // +0x30: 1..4
+    uint32_t n_dim;                   // +0x34: 8192, 12288, or 12352
+    uint32_t k_dim;                   // +0x38: 2048
+    float    tensor_scale;            // +0x3C: per-tensor FP32 scale for QKV
+    uint32_t flags;                   // +0x40: Q4GdnInprojFlags
+    uint32_t pad0;                    // +0x44: 0
+    uint64_t w_z_nib_addr   = 0ULL;   // +0x48: optional [z_n_dim, K/2] in_proj_z NVFP4 nibbles (FUSE_Z)
+    uint64_t w_z_scl_addr   = 0ULL;   // +0x50: optional [z_n_dim, K/16] in_proj_z e4m3fn scales (FUSE_Z)
+    uint64_t z_out_addr     = 0ULL;   // +0x58: optional [M, z_n_dim] FP32 z_t output (FUSE_Z)
+    uint32_t z_n_dim        = 0u;     // +0x60: 4096 when fused, 0 = disabled
+    float    tensor_scale_z = 1.0f;   // +0x64: Tier-1 independent per-submatrix FP32 scale for in_proj_z
 };
-static_assert(sizeof(PcGdnInprojNvfp4) == 72u);
+static_assert(sizeof(PcGdnInprojNvfp4) == 104u);
 static_assert(sizeof(PcGdnInprojNvfp4) <= kMaxPushConstantBytes);
 static_assert(alignof(PcGdnInprojNvfp4) == 8u);
 static_assert(offsetof(PcGdnInprojNvfp4, active_m) == 0x30u);
+static_assert(offsetof(PcGdnInprojNvfp4, w_z_nib_addr) == 0x48u);
+static_assert(offsetof(PcGdnInprojNvfp4, w_z_scl_addr) == 0x50u);
+static_assert(offsetof(PcGdnInprojNvfp4, z_out_addr) == 0x58u);
+static_assert(offsetof(PcGdnInprojNvfp4, z_n_dim) == 0x60u);
+static_assert(offsetof(PcGdnInprojNvfp4, tensor_scale_z) == 0x64u);
 
 // 2.2 gdn_conv1d_silu_l2norm.comp (WG=(32,1,1), grid=(256,1,1) for 8,192 conv channels)
 struct alignas(8) PcGdnConv1dSiluL2norm {
@@ -367,13 +413,18 @@ static_assert(alignof(PcGatedDeltanetRollbackCommit) == 8u);
 static_assert(offsetof(PcGatedDeltanetRollbackCommit, commit_count) == 0x30u);
 
 // 2.5 engram_l1_poll_wait.comp (WG=(32,1,1), grid=(1,1,1) at L1 entry — #56, #58, #59)
+enum Q4EngramPollFlags : uint32_t {
+    ENGRAM_POLL_FLAG_NONE         = 0u,
+    ENGRAM_POLL_FLAG_DYNAMIC_STEP = 1u << 0, // M1E Slice 2: read target_engram_seq from M_REBAR host_in
+};
+
 struct alignas(8) PcEngramL1PollWait {
     uint64_t rebar_bda;              // +0x00: 2 MiB M_REBAR BDA
     uint64_t watchdog_timeout_ticks; // +0x08: 100 MHz clockRealtimeEXT() watchdog ticks
     uint32_t target_engram_seq;      // +0x10: expected engram_done_seq >= target_engram_seq
     uint32_t poll_backoff_ticks;     // +0x14: Wave-0 Lane-0 backoff ticks
     uint32_t layer_id;               // +0x18: 1
-    uint32_t flags;                  // +0x1C: 0
+    uint32_t flags;                  // +0x1C: Q4EngramPollFlags
 };
 static_assert(sizeof(PcEngramL1PollWait) == 32u);
 static_assert(sizeof(PcEngramL1PollWait) <= kMaxPushConstantBytes);
@@ -404,24 +455,46 @@ static_assert(offsetof(PcEngramL1GateConvFuse, conv_dilation) == 0x3Cu);
 // 3. SLICE B SHADERS — QSA Decode + Prefill FA-2 HD=256 (7)
 // ============================================================================
 
-// 3.1 qsa_qkv_idx_nvfp4.comp (WG=(32,1,1), full-32-CU NVFP4 GEMV, >= 200 GB/s)
+// 3.1 qsa_qkv_idx_nvfp4.comp (WG=(128,1,1), full-32-CU NVFP4 GEMV, >= 200 GB/s)
 // Output per token: [Q(4096), gate(4096), K(512), V(512), q_idx(512), k_idx(128)] = 9,856 floats.
+// Legacy mode (MERGED_4PROJ unset): single packed (w_nib_addr, w_scl_addr, tensor_scale) matrix.
+// Merged 4-proj mode (MERGED_4PROJ set, M1E Slice 3): w_nib_addr/w_scl_addr/tensor_scale = q_proj [8192],
+//   w_k_* = k_proj [512], w_v_* = v_proj [512], w_idx_* = idx_qk [640] (planar-M layout in out_addr).
 struct alignas(8) PcQsaQkvIdxNvfp4 {
-    uint64_t x_addr;       // +0x00: [M, 2048] FP32/FP16 input
-    uint64_t w_nib_addr;   // +0x08: [N, K/2] planar NVFP4 e2m1 nibbles
-    uint64_t w_scl_addr;   // +0x10: [N, K/16] planar e4m3fn uint8 scales
-    uint64_t out_addr;     // +0x18: [M, N] FP32 output (N = 9856)
-    uint32_t active_m;     // +0x20: 1..4
-    uint32_t n_dim;        // +0x24: 9856
-    uint32_t k_dim;        // +0x28: 2048
-    float    tensor_scale; // +0x2C: per-tensor FP32 scale
-    uint32_t flags;        // +0x30: Q4QsaQkvIdxFlags
-    uint32_t pad0;         // +0x34: 0
+    uint64_t x_addr;                    // +0x00: [M, 2048] FP32/FP16 input
+    uint64_t w_nib_addr;                // +0x08: [N, K/2] (or q_proj [8192, K/2] when MERGED_4PROJ)
+    uint64_t w_scl_addr;                // +0x10: [N, K/16] (or q_proj [8192, K/16] when MERGED_4PROJ)
+    uint64_t out_addr;                  // +0x18: [M, N] FP32 output (N = 9856; planar-M when MERGED_4PROJ)
+    uint32_t active_m;                  // +0x20: 1..4
+    uint32_t n_dim;                     // +0x24: 9856
+    uint32_t k_dim;                     // +0x28: 2048
+    float    tensor_scale;              // +0x2C: per-tensor FP32 scale (or q_proj scale when MERGED_4PROJ)
+    uint32_t flags;                     // +0x30: Q4QsaQkvIdxFlags
+    uint32_t pad0;                      // +0x34: 0
+    uint64_t w_k_nib_addr     = 0ULL;   // +0x38: k_proj [512, K/2] NVFP4 nibbles (MERGED_4PROJ)
+    uint64_t w_k_scl_addr     = 0ULL;   // +0x40: k_proj [512, K/16] e4m3fn scales (MERGED_4PROJ)
+    uint64_t w_v_nib_addr     = 0ULL;   // +0x48: v_proj [512, K/2] NVFP4 nibbles (MERGED_4PROJ)
+    uint64_t w_v_scl_addr     = 0ULL;   // +0x50: v_proj [512, K/16] e4m3fn scales (MERGED_4PROJ)
+    uint64_t w_idx_nib_addr   = 0ULL;   // +0x58: idx_qk [640, K/2] NVFP4 nibbles (MERGED_4PROJ)
+    uint64_t w_idx_scl_addr   = 0ULL;   // +0x60: idx_qk [640, K/16] e4m3fn scales (MERGED_4PROJ)
+    float    tensor_scale_k   = 1.0f;   // +0x68: Tier-1 independent FP32 scale for k_proj
+    float    tensor_scale_v   = 1.0f;   // +0x6C: Tier-1 independent FP32 scale for v_proj
+    float    tensor_scale_idx = 1.0f;   // +0x70: Tier-1 independent FP32 scale for idx_qk
+    uint32_t pad1             = 0u;     // +0x74: 0
 };
-static_assert(sizeof(PcQsaQkvIdxNvfp4) == 56u);
+static_assert(sizeof(PcQsaQkvIdxNvfp4) == 120u);
 static_assert(sizeof(PcQsaQkvIdxNvfp4) <= kMaxPushConstantBytes);
 static_assert(alignof(PcQsaQkvIdxNvfp4) == 8u);
 static_assert(offsetof(PcQsaQkvIdxNvfp4, active_m) == 0x20u);
+static_assert(offsetof(PcQsaQkvIdxNvfp4, w_k_nib_addr) == 0x38u);
+static_assert(offsetof(PcQsaQkvIdxNvfp4, w_k_scl_addr) == 0x40u);
+static_assert(offsetof(PcQsaQkvIdxNvfp4, w_v_nib_addr) == 0x48u);
+static_assert(offsetof(PcQsaQkvIdxNvfp4, w_v_scl_addr) == 0x50u);
+static_assert(offsetof(PcQsaQkvIdxNvfp4, w_idx_nib_addr) == 0x58u);
+static_assert(offsetof(PcQsaQkvIdxNvfp4, w_idx_scl_addr) == 0x60u);
+static_assert(offsetof(PcQsaQkvIdxNvfp4, tensor_scale_k) == 0x68u);
+static_assert(offsetof(PcQsaQkvIdxNvfp4, tensor_scale_v) == 0x6Cu);
+static_assert(offsetof(PcQsaQkvIdxNvfp4, tensor_scale_idx) == 0x70u);
 
 // 3.2 qsa_rope_kv_nvfp4_append.comp (WG=(32,1,1), grid=(21,1,1))
 // WGs 0..15: Q norm+partial RoPE(64/256); 16..17: K norm+RoPE+NVFP4; 18..19: V NVFP4;
@@ -442,65 +515,73 @@ struct alignas(8) PcQsaRopeKvNvfp4Append {
     float    rope_theta;           // +0x54: 10000000.0f
     float    norm_eps;             // +0x58: 1e-6f
     uint32_t qkv_idx_stride;       // +0x5C: 9856
-    uint32_t flags;                // +0x60: Q4QsaAppendFlags
-    uint32_t pad0;                 // +0x64: 0
+    uint32_t flags;                         // +0x60: Q4QsaAppendFlags
+    uint32_t pad0;                          // +0x64: 0
+    uint64_t runtime_state_addr = 0ULL;     // +0x68: M1E Slice 2 optional Q4HostTokenInput BDA (0 = use pc.pos_base)
 };
-static_assert(sizeof(PcQsaRopeKvNvfp4Append) == 104u);
+static_assert(sizeof(PcQsaRopeKvNvfp4Append) == 112u);
 static_assert(sizeof(PcQsaRopeKvNvfp4Append) <= kMaxPushConstantBytes);
 static_assert(alignof(PcQsaRopeKvNvfp4Append) == 8u);
 static_assert(offsetof(PcQsaRopeKvNvfp4Append, active_m) == 0x48u);
 static_assert(offsetof(PcQsaRopeKvNvfp4Append, rope_theta) == 0x54u);
+static_assert(offsetof(PcQsaRopeKvNvfp4Append, runtime_state_addr) == 0x68u);
 
 // 3.3 qsa_indexer_score_hist.comp (Exact Gate 0.8D-2 layout, >= 220 GB/s)
 struct alignas(8) PcQsaIndexerScoreHist {
-    uint64_t idx_page_bda_addr; // +0x00: [num_pages] uint64_t BDA of 65 KiB indexer pages
-    uint64_t q_idx_addr;        // +0x08: [M, H_IDX, 64] f16vec2
-    uint64_t w_idx_addr;        // +0x10: [M, H_IDX] float (1/sqrt(128) or per-head weights)
-    uint64_t scores_u32_addr;   // +0x18: [M, score_stride] uint32_t monotonic sortable scores
-    uint64_t hist_global_addr;  // +0x20: [M, 2048] uint32_t (auto-cleared by Stage 2)
-    uint32_t num_blocks;        // +0x28: ceil(seq_len / 4), up to 66,048
-    uint32_t pos_base;          // +0x2C: starting token position
-    uint32_t sink_blocks;       // +0x30: mandatory always-keep leading blocks
-    uint32_t local_blocks;      // +0x34: mandatory always-keep trailing blocks
-    uint32_t score_stride;      // +0x38: >= num_blocks
-    uint32_t pad0;              // +0x3C: 0
+    uint64_t idx_page_bda_addr;             // +0x00: [num_pages] uint64_t BDA of 65 KiB indexer pages
+    uint64_t q_idx_addr;                    // +0x08: [M, H_IDX, 64] f16vec2
+    uint64_t w_idx_addr;                    // +0x10: [M, H_IDX] float (1/sqrt(128) or per-head weights)
+    uint64_t scores_u32_addr;               // +0x18: [M, score_stride] uint32_t monotonic sortable scores
+    uint64_t hist_global_addr;              // +0x20: [M, 2048] uint32_t (auto-cleared by Stage 2)
+    uint32_t num_blocks;                    // +0x28: ceil(seq_len / 4), up to 66,048
+    uint32_t pos_base;                      // +0x2C: starting token position
+    uint32_t sink_blocks;                   // +0x30: mandatory always-keep leading blocks
+    uint32_t local_blocks;                  // +0x34: mandatory always-keep trailing blocks
+    uint32_t score_stride;                  // +0x38: >= num_blocks
+    uint32_t pad0;                          // +0x3C: 0
+    uint64_t runtime_state_addr = 0ULL;     // +0x40: M1E Slice 2 optional Q4HostTokenInput BDA (0 = use push constants)
 };
-static_assert(sizeof(PcQsaIndexerScoreHist) == 64u);
+static_assert(sizeof(PcQsaIndexerScoreHist) == 72u);
 static_assert(sizeof(PcQsaIndexerScoreHist) <= kMaxPushConstantBytes);
 static_assert(alignof(PcQsaIndexerScoreHist) == 8u);
 static_assert(offsetof(PcQsaIndexerScoreHist, num_blocks) == 0x28u);
+static_assert(offsetof(PcQsaIndexerScoreHist, runtime_state_addr) == 0x40u);
 
 // 3.4 qsa_indexer_top512_select.comp (Exact Gate 0.8D-2 layout + num_blocks % 4 != 0 fix)
 struct alignas(8) PcQsaIndexerTop512Select {
-    uint64_t scores_u32_addr;  // +0x00: [M, score_stride] uint32_t (16 B-aligned)
-    uint64_t hist_global_addr; // +0x08: [M, 2048] uint32_t (read & zero-cleared)
-    uint64_t out_blk_ids_addr; // +0x10: [M, 512] uint32_t ascending block IDs
-    uint32_t num_blocks;       // +0x18: up to 66,048
-    uint32_t score_stride;     // +0x1C: >= num_blocks
-    uint32_t k_top;            // +0x20: 512
-    uint32_t pad0;             // +0x24: 0
+    uint64_t scores_u32_addr;               // +0x00: [M, score_stride] uint32_t (16 B-aligned)
+    uint64_t hist_global_addr;              // +0x08: [M, 2048] uint32_t (read & zero-cleared)
+    uint64_t out_blk_ids_addr;              // +0x10: [M, 512] uint32_t ascending block IDs
+    uint32_t num_blocks;                    // +0x18: up to 66,048
+    uint32_t score_stride;                  // +0x1C: >= num_blocks
+    uint32_t k_top;                         // +0x20: 512
+    uint32_t pad0;                          // +0x24: 0
+    uint64_t runtime_state_addr = 0ULL;     // +0x28: M1E Slice 2 optional Q4HostTokenInput BDA (0 = use push constants)
 };
-static_assert(sizeof(PcQsaIndexerTop512Select) == 40u);
+static_assert(sizeof(PcQsaIndexerTop512Select) == 48u);
 static_assert(sizeof(PcQsaIndexerTop512Select) <= kMaxPushConstantBytes);
 static_assert(alignof(PcQsaIndexerTop512Select) == 8u);
 static_assert(offsetof(PcQsaIndexerTop512Select, num_blocks) == 0x18u);
+static_assert(offsetof(PcQsaIndexerTop512Select, runtime_state_addr) == 0x28u);
 
 // 3.5 qsa_sparse_attn_nvfp4.comp (Exact Gate 0.8D-3 layout)
 struct alignas(8) PcQsaSparseAttnNvfp4 {
-    uint64_t q_addr;           // +0x00: [M, 16, 128] f16vec2 (head_dim=256)
-    uint64_t kv_page_bda_addr; // +0x08: [num_pages] uint64_t BDA of 36 KiB KV pages
-    uint64_t sel_blk_addr;     // +0x10: [M, 512] uint32_t ascending selected block IDs
-    uint64_t o_part_addr;      // +0x18: [M, 16, S, 256] float
-    uint64_t ml_part_addr;     // +0x20: [M, 16, S] vec2 (m_i, l_i)
-    uint32_t num_sel_blocks;   // +0x28: min(ceil(seq_len/4), 512)
-    uint32_t num_splits;       // +0x2C: S (1..64)
-    uint32_t pos_base;         // +0x30: starting token position
-    float    inv_sqrt_d;       // +0x34: 1 / sqrt(256) = 0.0625f
+    uint64_t q_addr;                        // +0x00: [M, 16, 128] f16vec2 (head_dim=256)
+    uint64_t kv_page_bda_addr;              // +0x08: [num_pages] uint64_t BDA of 36 KiB KV pages
+    uint64_t sel_blk_addr;                  // +0x10: [M, 512] uint32_t ascending selected block IDs
+    uint64_t o_part_addr;                   // +0x18: [M, 16, S, 256] float
+    uint64_t ml_part_addr;                  // +0x20: [M, 16, S] vec2 (m_i, l_i)
+    uint32_t num_sel_blocks;                // +0x28: min(ceil(seq_len/4), 512)
+    uint32_t num_splits;                    // +0x2C: S (1..64)
+    uint32_t pos_base;                      // +0x30: starting token position
+    float    inv_sqrt_d;                    // +0x34: 1 / sqrt(256) = 0.0625f
+    uint64_t runtime_state_addr = 0ULL;     // +0x38: M1E Slice 2 optional Q4HostTokenInput BDA (0 = use push constants)
 };
-static_assert(sizeof(PcQsaSparseAttnNvfp4) == 56u);
+static_assert(sizeof(PcQsaSparseAttnNvfp4) == 64u);
 static_assert(sizeof(PcQsaSparseAttnNvfp4) <= kMaxPushConstantBytes);
 static_assert(alignof(PcQsaSparseAttnNvfp4) == 8u);
 static_assert(offsetof(PcQsaSparseAttnNvfp4, num_sel_blocks) == 0x28u);
+static_assert(offsetof(PcQsaSparseAttnNvfp4, runtime_state_addr) == 0x38u);
 
 // 3.6 qsa_splitk_lse_reduce.comp (Gate 0.8D-3 + 1C fused * sigmoid(gate) before O_proj)
 // Preserves exact Gate 0.8D offsets 0x00..0x1F; extends cleanly with gate_addr at +0x20..+0x2F.

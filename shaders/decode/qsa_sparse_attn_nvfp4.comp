@@ -42,15 +42,16 @@ layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Ve
 };
 
 layout(push_constant) uniform PC {
-    uint64_t q_addr;          // [M, 16, 128] f16vec2 (head_dim=256)
-    uint64_t kv_page_bda_addr;// [num_pages] uint64_t BDA of 36 KiB pages (2 KV heads x 16 blocks x 1,152 B)
-    uint64_t sel_blk_addr;    // [M, 512] uint32_t ascending selected block IDs
-    uint64_t o_part_addr;     // [M, 16, S, 256] float
-    uint64_t ml_part_addr;    // [M, 16, S] vec2 (m_i, l_i)
-    uint     num_sel_blocks;  // min(ceil(seq_len/4), 512)
-    uint     num_splits;      // S (1..64)
-    uint     pos_base;        // starting token position
-    float    inv_sqrt_d;      // 1 / sqrt(256) = 0.0625
+    uint64_t q_addr;            // [M, 16, 128] f16vec2 (head_dim=256)
+    uint64_t kv_page_bda_addr;  // [num_pages] uint64_t BDA of 36 KiB pages (2 KV heads x 16 blocks x 1,152 B)
+    uint64_t sel_blk_addr;      // [M, 512] uint32_t ascending selected block IDs
+    uint64_t o_part_addr;       // [M, 16, S, 256] float
+    uint64_t ml_part_addr;      // [M, 16, S] vec2 (m_i, l_i)
+    uint     num_sel_blocks;    // min(ceil(seq_len/4), 512)
+    uint     num_splits;        // S (1..64)
+    uint     pos_base;          // starting token position
+    float    inv_sqrt_d;        // 1 / sqrt(256) = 0.0625
+    uint64_t runtime_state_addr;// +0x38: optional Q4HostTokenInput BDA (0 = use push constants)
 } pc;
 
 #if USE_LDS_STAGE == 1
@@ -87,11 +88,21 @@ void main() {
     float m_i = -1e30;
     float l_i = 0.0;
 
-    uint blks_per_split = (pc.num_sel_blocks + pc.num_splits - 1u) / pc.num_splits;
-    uint b_beg = min(split_id * blks_per_split, pc.num_sel_blocks);
-    uint b_end = min(b_beg + blks_per_split, pc.num_sel_blocks);
+    uint dyn_pos_base       = pc.pos_base;
+    uint dyn_num_sel_blocks = pc.num_sel_blocks;
+    if (pc.runtime_state_addr != 0ul) {
+        U32RO rs = U32RO(pc.runtime_state_addr);
+        dyn_pos_base       = rs.data[1];
+        uint dyn_m         = rs.data[2];
+        uint dyn_num_blks  = (dyn_pos_base + dyn_m + 3u) >> 2;
+        dyn_num_sel_blocks = min(dyn_num_blks, 512u);
+    }
 
-    int q_pos = int(pc.pos_base + m);
+    uint blks_per_split = (dyn_num_sel_blocks + pc.num_splits - 1u) / pc.num_splits;
+    uint b_beg = min(split_id * blks_per_split, dyn_num_sel_blocks);
+    uint b_end = min(b_beg + blks_per_split, dyn_num_sel_blocks);
+
+    int q_pos = int(dyn_pos_base + m);
     const float LOG2E = 1.4426950408889634;
     float scale_log2 = pc.inv_sqrt_d * LOG2E;
     uint sel_base = m * 512u;

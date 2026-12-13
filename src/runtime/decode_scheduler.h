@@ -68,9 +68,20 @@ struct DecodeStepOutput {
     uint32_t    pos_base            = 0u;
     uint32_t    dispatches_recorded = 0u;
     double      step_ms             = 0.0;
+    double      cb_record_ms        = 0.0;
     double      max_block_ms        = 0.0;
     Q4LmHeadOut lm_out[kRebarMaxM]{};
     io::EngramFetchStats engram_stats{};
+};
+
+struct KernelProfileResult {
+    uint32_t active_m         = 1u;
+    uint32_t total_dispatches = 0u;
+    double   cb_gpu_ms        = 0.0;
+    double   gpu_spin_ms      = 0.0;
+    double   pure_gpu_ms      = 0.0;
+    std::array<double, static_cast<size_t>(Q4KernelBucket::COUNT)>   bucket_ms{};
+    std::array<uint32_t, static_cast<size_t>(Q4KernelBucket::COUNT)> bucket_count{};
 };
 
 class DecodeScheduler {
@@ -126,6 +137,13 @@ public:
                          bool auto_commit_state = true,
                          std::string* err = nullptr);
 
+    // Opt-in single-step non-static CB kernel-family GPU profiler (zero overhead when unused).
+    Q4Status profile_decode_step(const uint32_t* token_ids,
+                                 uint32_t active_m,
+                                 KernelProfileResult* out,
+                                 bool auto_commit_state = false,
+                                 std::string* err = nullptr);
+
     // Executes one 1-layer QSA MTP draft step (layer 40) from `draft_token_id` + hidden state.
     // `draft_step_idx == 0` reads `anchor_slot` (a-1) from main X_40/h_final; `draft_step_idx >= 1`
     // chains from the previous MTP draft hidden state.
@@ -178,6 +196,12 @@ public:
     // Appends committed token IDs to token_history_ and updates Engram 2-token context.
     void commit_tokens(const uint32_t* token_ids, uint32_t count) noexcept;
 
+    // Resets accumulated telemetry counters/averages (for post-warmup steady-state sweeps).
+    void reset_telemetry() noexcept;
+
+    // Accumulates per-round MTP phase timings (draft/verify/rollback) into telemetry_.
+    void record_mtp_round_timing(double draft_ms, double verify_ms, double rollback_ms) noexcept;
+
 private:
     struct VramBuf {
         VkBuffer        buf   = VK_NULL_HANDLE;
@@ -207,9 +231,12 @@ private:
                                        std::string* err,
                                        double* out_engram_ms = nullptr,
                                        double* out_cpu_ms = nullptr,
-                                       double* out_gpu_wait_ms = nullptr);
+                                       double* out_gpu_wait_ms = nullptr,
+                                       double* out_gpu_cb_ms = nullptr);
     void service_cpu_moe_request(uint32_t req_seq) noexcept;
     void update_telemetry_after_step(double step_ms,
+                                     double cb_record_ms,
+                                     double gpu_cb_ms,
                                      double max_block_ms,
                                      double engram_ms,
                                      double cpu_ms,
@@ -221,6 +248,8 @@ private:
     bool                mtp_used_since_reset_  = false;
     Q4DecodeConfig      cfg_{};
     Q4DecodeTelemetry   telemetry_{};
+    uint64_t            mtp_rounds_timed_      = 0ULL;
+    double              pending_aux_cb_rec_ms_ = 0.0;
     PreflightReport     preflight_{};
     MeminfoSnapshot     init_meminfo_{};
     uint64_t            init_majflt_ = 0ULL;
@@ -269,9 +298,24 @@ private:
     Q4DecodeRuntimeBdas rt_bdas_{};
 
     VkCommandBuffer cmd_                = VK_NULL_HANDLE;
-    VkCommandBuffer cb_headless_m1_[2]  = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    struct StaticCbSlot {
+        VkCommandBuffer cb         = VK_NULL_HANDLE;
+        uint32_t        dispatches = 0u;
+        bool            recorded   = false;
+    };
+    StaticCbSlot    cb_headless_m1_[kStaticCbPingPongCount]{};
+    StaticCbSlot    cb_headless_verify_[kStaticCbVerifyMCount][kStaticCbPingPongCount]{};
+    StaticCbSlot    cb_wayland_blocks_[kRebarMaxM][kWaylandNumBlocks][kStaticCbPingPongCount]{};
+    StaticCbSlot    cb_mtp_draft_[5u][kStaticCbPingPongCount]{}; // 0..3: d=0 anchor_slot, 4: d>=1 chain
+    StaticCbSlot    cb_gdn_rollback_[3u][2u][kStaticCbPingPongCount]{}; // [a-1][mtp_used][cur_buf]
     VkFence         fence_              = VK_NULL_HANDLE;
     VkQueryPool     ts_pool_            = VK_NULL_HANDLE;
+
+    Q4Status ensure_static_cb_recorded(StaticCbSlot& slot,
+                                       const Q4CbRecordParams& rp,
+                                       bool record_gpu_timestamps,
+                                       double* out_cb_record_ms,
+                                       uint32_t* out_dispatches);
 
     // Pre-allocated per-worker 4 KiB-aligned bounce slots for parallel honest LOC_DISK_ONLY / uniform-4.5 evaluation
     static constexpr uint32_t kDiskBounceWorkers = 5u;

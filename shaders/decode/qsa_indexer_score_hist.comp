@@ -46,6 +46,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U3
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32RW {
     uint data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32RO {
+    uint data[];
+};
 
 layout(push_constant) uniform PC {
     uint64_t idx_page_bda_addr; // [num_pages] uint64_t BDA of 65 KiB indexer pages
@@ -59,6 +62,7 @@ layout(push_constant) uniform PC {
     uint     local_blocks;      // mandatory always-keep trailing blocks
     uint     score_stride;      // >= num_blocks
     uint     pad0;
+    uint64_t runtime_state_addr;// +0x40: optional Q4HostTokenInput BDA (0 = use push constants)
 } pc;
 
 shared uint s_hist[2048]; // Exact 8,192 B LDS
@@ -191,11 +195,22 @@ void main() {
     float w2 = (2u < SPEC_H_IDX) ? ((pc.w_idx_addr != 0ul) ? w_buf.data[m * SPEC_H_IDX + 2u] : DEFAULT_IDX_W) : 0.0;
     float w3 = (3u < SPEC_H_IDX) ? ((pc.w_idx_addr != 0ul) ? w_buf.data[m * SPEC_H_IDX + 3u] : DEFAULT_IDX_W) : 0.0;
 
-    uint q_pos = pc.pos_base + m;
+    uint dyn_pos_base     = pc.pos_base;
+    uint dyn_num_blocks   = pc.num_blocks;
+    uint dyn_score_stride = pc.score_stride;
+    if (pc.runtime_state_addr != 0ul) {
+        U32RO rs = U32RO(pc.runtime_state_addr);
+        dyn_pos_base     = rs.data[1];
+        uint dyn_m       = rs.data[2];
+        dyn_num_blocks   = (dyn_pos_base + dyn_m + 3u) >> 2;
+        dyn_score_stride = (dyn_num_blocks + 3u) & ~3u;
+    }
+
+    uint q_pos = dyn_pos_base + m;
     uint max_valid_blk = q_pos >> 2;
     uint local_start_blk = (max_valid_blk >= pc.local_blocks) ? (max_valid_blk + 1u - pc.local_blocks) : 0u;
-    uint num_pages = (pc.num_blocks + 511u) >> 9;
-    uint score_base = m * pc.score_stride;
+    uint num_pages = (dyn_num_blocks + 511u) >> 9;
+    uint score_base = m * dyn_score_stride;
 
     uint bin1_cnt = 0u;
     // Each WG processes whole 512-block pages (uniform page_bda in SGPRs -> 0 v_readfirstlane!)
@@ -206,7 +221,7 @@ void main() {
         F16RO   scl_buf = F16RO(page_bda + 65536ul);
 
         uint pg_blk_base = pg * 512u;
-        uint pg_rem = (pc.num_blocks > pg_blk_base) ? min(512u, pc.num_blocks - pg_blk_base) : 0u;
+        uint pg_rem = (dyn_num_blocks > pg_blk_base) ? min(512u, dyn_num_blocks - pg_blk_base) : 0u;
 
         for (uint step = 0u; step < pg_rem; step += 64u) {
             uint b0 = step + wave_id * 4u + sub_id;

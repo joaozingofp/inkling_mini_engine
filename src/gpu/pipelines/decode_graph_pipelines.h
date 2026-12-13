@@ -25,6 +25,30 @@ namespace qwen4 {
 // exact VGPR/LDS/wave caps per §6.1).
 // ============================================================================
 
+// Milestone 1E: SPEC_M Vulkan Specialization Helper (constant_id = kSpecConstMId = 0)
+struct Q4SpecMInfo {
+    VkSpecializationMapEntry map_entry{};
+    uint32_t                 spec_m = kSpecMDefault;
+
+    VkSpecializationInfo vk_info() const noexcept {
+        VkSpecializationInfo si{};
+        si.mapEntryCount = 1u;
+        si.pMapEntries   = &map_entry;
+        si.dataSize      = sizeof(uint32_t);
+        si.pData         = &spec_m;
+        return si;
+    }
+};
+
+inline Q4SpecMInfo make_spec_m_info(uint32_t spec_m) noexcept {
+    Q4SpecMInfo out{};
+    out.spec_m = (spec_m >= 1u && spec_m <= kSpecMCount) ? spec_m : kSpecMDefault;
+    out.map_entry.constantID = kSpecConstMId;
+    out.map_entry.offset     = 0u;
+    out.map_entry.size       = sizeof(uint32_t);
+    return out;
+}
+
 // Per-layer PINNED_STATIC weight BDAs (layer_id in 0..39, Q4kLayerSubIdx 1:1)
 struct Q4LayerWeightBdas {
     // Router
@@ -302,6 +326,39 @@ struct Q4DecodeRuntimeBdas {
     uint64_t mtp_x_stream_bda = 0ULL;                // [4, 4, 2048] FP32
 };
 
+// Opt-in per-dispatch GPU timestamp profiling (OFF by default; zero static CB overhead)
+enum class Q4KernelBucket : uint32_t {
+    PREAMBLE = 0u,             // decode_indirect_setup + embed_hc_init
+    HC_PRE_MIX,                // hc_pre_mix_rebar_merge (40x, raw incl. spin)
+    HC_POST_MIXER,             // hc_post_mixer_pre_moe (40x)
+    HC_WDOWN,                  // dense_nvfp4_gemv N=256 K=8192 (81x, 91.1 MiB)
+    HC_WUP_COMBINE,            // hc_wup_combine_nvfp4 (81x, 91.1 MiB)
+    GDN_INPROJ,                // gdn_inproj_nvfp4 (30x)
+    GDN_CONV1D,                // gdn_conv1d_silu_l2norm (30x)
+    GDN_DECODE,                // gated_deltanet_decode (30x)
+    GDN_OUT_PROJ,              // dense_nvfp4_gemv GDN out_proj (30x)
+    QSA_QKV_IDX,               // qsa_qkv_idx_nvfp4 (10x)
+    QSA_ATTN_CHAIN,            // qsa_rope + indexer + sparse_attn + splitk (10x)
+    QSA_O_PROJ,                // dense_nvfp4_gemv QSA o_proj (10x)
+    ROUTER_GEMV,               // router_fp16_gemv_q4 (40x, 40 MiB)
+    ROUTER_TOP8,               // router_top8_ert_dispatch_q4 (40x)
+    MOE_GATE_UP,               // moe_nvfp4_gate_up_swiglu_q4 (40x)
+    MOE_DOWN_PROJ,             // moe_nvfp4_down_proj_q4 (40x)
+    ENGRAM_L1_PLE,             // engram_l1_poll_wait + key/val + gate_conv_fuse
+    FINAL_HC_COLLAPSE,         // final_hc_collapse_q4 (1x, raw incl. spin)
+    LM_HEAD_Q8,                // lm_head_q8_gemv_q4 (1x, 515 MiB)
+    LM_HEAD_ARGMAX,            // lm_head_argmax_topk_q4 (2x)
+    OTHER,                     // fallback (MTP / rollback)
+    COUNT
+};
+
+struct Q4DispatchProfileHook {
+    VkQueryPool                 query_pool  = VK_NULL_HANDLE;
+    uint32_t                    max_queries = 0u;
+    uint32_t                    next_query  = 0u;
+    std::vector<Q4KernelBucket> buckets;
+};
+
 // Recording parameters for pre-recorded CB templates
 struct Q4CbRecordParams {
     Q4CbTemplateId template_id           = CB_TMPL_HEADLESS_M1;
@@ -327,8 +384,10 @@ struct Q4CbRecordParams {
     bool           resskip_enabled       = false;       // Wayland opt-in ResSkip (#32)
     float          resskip_thresh        = 0.04f;       // Wayland ResSkip router weight threshold
     uint32_t       mtp_src_token_idx     = 0u;          // 0..3: token slot in x_stream_bda feeding MTP draft d=0 (a-1)
-    bool           mtp_chain_from_draft  = false;       // false for d=0 (from x_stream_bda[mtp_src_token_idx]), true for d>=1 (from mtp_x_stream_bda)
-    uint32_t       rollback_num_qsa_layers = 11u;       // 10 when MTP inactive, 11 when MTP active
+    bool           mtp_chain_from_draft       = false;       // false for d=0 (from x_stream_bda[mtp_src_token_idx]), true for d>=1 (from mtp_x_stream_bda)
+    uint32_t       rollback_num_qsa_layers    = 11u;         // 10 when MTP inactive, 11 when MTP active
+    bool           use_static_cb_runtime_state = false;      // M1E Slice 2: read per-step dynamic fields from M_REBAR host_in
+    Q4DispatchProfileHook* profile_hook        = nullptr;    // M1E Slice 4.5: opt-in per-dispatch timestamp profiler
 };
 
 class DecodeGraphPipelines {
@@ -352,7 +411,9 @@ public:
     const Q4PipelineEntry& decode_indirect_setup_q4() const noexcept { return decode_indirect_setup_q4_; }
     const Q4PipelineEntry& embed_hc_init_q4() const noexcept { return embed_hc_init_q4_; }
     const Q4PipelineEntry& final_hc_collapse_q4() const noexcept { return final_hc_collapse_q4_; }
-    const Q4PipelineEntry& lm_head_q8_gemv_q4() const noexcept { return lm_head_q8_gemv_q4_; }
+    const Q4PipelineEntry& lm_head_q8_gemv_q4(uint32_t spec_m = 0u) const noexcept {
+        return lm_head_q8_gemv_q4_[spec_m <= 3u ? spec_m : 0u];
+    }
     const Q4PipelineEntry& lm_head_argmax_topk_q4() const noexcept { return lm_head_argmax_topk_q4_; }
     const Q4PipelineEntry& mtp_fusion_norm_q4() const noexcept { return mtp_fusion_norm_q4_; }
     const Q4PipelineEntry& gdn_conv_rollback_commit() const noexcept { return gdn_conv_rollback_commit_; }
@@ -416,7 +477,8 @@ private:
                              uint32_t pc_bytes,
                              const Q4IsaAuditThresholds& thresholds,
                              Q4PipelineEntry* out_entry,
-                             const std::string& isa_dump_dir = {});
+                             const std::string& isa_dump_dir = {},
+                             const VkSpecializationInfo* spec_info = nullptr);
 
     VkDevice device_ = VK_NULL_HANDLE;
     bool initialized_ = false;
@@ -424,7 +486,7 @@ private:
     Q4PipelineEntry decode_indirect_setup_q4_{};
     Q4PipelineEntry embed_hc_init_q4_{};
     Q4PipelineEntry final_hc_collapse_q4_{};
-    Q4PipelineEntry lm_head_q8_gemv_q4_{};
+    std::array<Q4PipelineEntry, 4u> lm_head_q8_gemv_q4_{};
     Q4PipelineEntry lm_head_argmax_topk_q4_{};
     Q4PipelineEntry mtp_fusion_norm_q4_{};
     Q4PipelineEntry gdn_conv_rollback_commit_{};

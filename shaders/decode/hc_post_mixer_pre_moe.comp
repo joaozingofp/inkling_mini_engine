@@ -5,17 +5,15 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
 #include "qwen4_types.glslh"
 #include "rmsnorm_common.glslh"
 
-// Milestone 1C Shared Shader 1.2: hc_post_mixer_pre_moe.comp
-// - WG=(256,1,1), grid=(1,1,1), <= 64 B LDS.
-// - Supports composable flags:
-//     HC_POST_FLAG_ADD_MIXER       (bit 0): X[m,s,d] += inj_in[m,s] * mixer_out[m,d]
-//     HC_POST_FLAG_NORM_AND_INJ    (bit 1): h_norm = hc_norm(X) (+1.0) & inj_out = 2*sigmoid((W_inj@h_norm)/4)
-//     HC_POST_FLAG_COMBINE_WUP     (bit 2): mixed_out[m,d] = 0.25 * sum_s(w_up_out[m,s,d] * h_norm[m,s,d])
-//     HC_POST_FLAG_MIRROR_TO_REBAR (bit 5): also mirror FP32 mixed_out to m_rebar.gpu_to_cpu_x[m,d]
+// Milestone 1C Shared Shader 1.2 (M1E Slice 4.5 vectorized + multi-M grid): hc_post_mixer_pre_moe.comp
+// - ZERO ReBAR polling (DEAD_ENDS #56-safe): supports grid=(1, active_m, 1) OR legacy grid=(1, 1, 1).
+// - WG=(256,1,1), 128 B LDS, <= 64 VGPRs, 16 waves/SIMD32.
+// - Vectorized vec4 / uvec2(f16vec4) loads/stores + fused ADD_MIXER & NORM_AND_INJ (0 extra x_buf re-read).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 #define HC_POST_FLAG_ADD_MIXER       (1u << 0)
@@ -26,17 +24,23 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #define HC_POST_FLAG_MIRROR_TO_REBAR (1u << 5)
 #define HC_POST_FLAG_NORM_W_FP16     (1u << 6)
 
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4RW {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2RO {
+    uvec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2WO {
+    uvec2 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32RW {
     float data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
     float data[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16RO {
-    float16_t data[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16WO {
-    float16_t data[];
 };
 
 layout(push_constant) uniform PC {
@@ -54,20 +58,31 @@ layout(push_constant) uniform PC {
     uint     pad0;                    // +0x4C
 } pc;
 
-shared float s_wave[8];
+shared float s_wave[32];
 
-float load_norm_w(uint idx) {
-    if ((pc.flags & HC_POST_FLAG_NORM_W_FP16) != 0u) {
-        return float(F16RO(pc.norm_w_addr).data[idx]);
-    }
-    return F32RO(pc.norm_w_addr).data[idx];
+vec4 unpack_f16x4(uvec2 u) {
+    f16vec2 a = unpackFloat2x16(u.x);
+    f16vec2 b = unpackFloat2x16(u.y);
+    return vec4(float(a.x), float(a.y), float(b.x), float(b.y));
 }
 
-float load_mixer(uint idx) {
-    if ((pc.flags & HC_POST_FLAG_MIXER_FP16) != 0u) {
-        return float(F16RO(pc.mixer_out_addr).data[idx]);
+uvec2 pack_f16x4(vec4 v) {
+    return uvec2(packFloat2x16(f16vec2(float16_t(v.x), float16_t(v.y))),
+                 packFloat2x16(f16vec2(float16_t(v.z), float16_t(v.w))));
+}
+
+vec4 load_norm_w4(uint idx4) {
+    if ((pc.flags & HC_POST_FLAG_NORM_W_FP16) != 0u) {
+        return unpack_f16x4(Uvec2RO(pc.norm_w_addr).data[idx4]);
     }
-    return F32RO(pc.mixer_out_addr).data[idx];
+    return Vec4RO(pc.norm_w_addr).data[idx4];
+}
+
+vec4 load_mixer4(uint idx4) {
+    if ((pc.flags & HC_POST_FLAG_MIXER_FP16) != 0u) {
+        return unpack_f16x4(Uvec2RO(pc.mixer_out_addr).data[idx4]);
+    }
+    return Vec4RO(pc.mixer_out_addr).data[idx4];
 }
 
 float wg_reduce_sum(float val, uint wave_id, uint lane) {
@@ -84,116 +99,168 @@ float wg_reduce_sum(float val, uint wave_id, uint lane) {
     return s_wave[0];
 }
 
+float fma_dot4(vec4 a, vec4 b, float acc) {
+    acc = fma(a.x, b.x, acc);
+    acc = fma(a.y, b.y, acc);
+    acc = fma(a.z, b.z, acc);
+    acc = fma(a.w, b.w, acc);
+    return acc;
+}
+
 void main() {
     uint tid     = gl_LocalInvocationID.x;
     uint wave_id = tid >> 5;
     uint lane    = tid & 31u;
 
-    F32RW x_buf = F32RW(pc.x_addr);
+    uint m_begin = (gl_NumWorkGroups.y > 1u) ? gl_WorkGroupID.y : 0u;
+    uint m_end   = (gl_NumWorkGroups.y > 1u) ? (m_begin + 1u) : pc.active_m;
+    if (m_begin >= pc.active_m) return;
 
-    // 1. Post-mixer residual writeback: X[m,s,d] += inj_in[m,s] * mixer_out[m,d]
-    if ((pc.flags & HC_POST_FLAG_ADD_MIXER) != 0u) {
+    Vec4RW x_v4 = Vec4RW(pc.x_addr);
+    bool do_add  = (pc.flags & HC_POST_FLAG_ADD_MIXER) != 0u;
+    bool do_norm = (pc.flags & HC_POST_FLAG_NORM_AND_INJ) != 0u;
+
+    // 1. Standalone ADD_MIXER (when NORM_AND_INJ is NOT set)
+    if (do_add && !do_norm) {
         F32RO inj_ro = F32RO(pc.inj_in_addr);
-        for (uint m = 0u; m < pc.active_m; ++m) {
+        for (uint m = m_begin; m < m_end; ++m) {
             float inj0 = inj_ro.data[m * 4u + 0u];
             float inj1 = inj_ro.data[m * 4u + 1u];
             float inj2 = inj_ro.data[m * 4u + 2u];
             float inj3 = inj_ro.data[m * 4u + 3u];
-            uint mb = m * 8192u;
-            for (uint k = 0u; k < 8u; ++k) {
-                uint d = tid + k * 256u;
-                float mo = load_mixer(m * QWEN4_HIDDEN_DIM + d);
-                x_buf.data[mb + 0u * 2048u + d] = fma(inj0, mo, x_buf.data[mb + 0u * 2048u + d]);
-                x_buf.data[mb + 1u * 2048u + d] = fma(inj1, mo, x_buf.data[mb + 1u * 2048u + d]);
-                x_buf.data[mb + 2u * 2048u + d] = fma(inj2, mo, x_buf.data[mb + 2u * 2048u + d]);
-                x_buf.data[mb + 3u * 2048u + d] = fma(inj3, mo, x_buf.data[mb + 3u * 2048u + d]);
+            uint mb4 = m * 2048u; // 8192 / 4
+            [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+                uint d4 = tid + k * 256u; // 0..511 (x4 = 2048)
+                vec4 mo = load_mixer4(m * 512u + d4);
+                x_v4.data[mb4 + 0u * 512u + d4] = fma(vec4(inj0), mo, x_v4.data[mb4 + 0u * 512u + d4]);
+                x_v4.data[mb4 + 1u * 512u + d4] = fma(vec4(inj1), mo, x_v4.data[mb4 + 1u * 512u + d4]);
+                x_v4.data[mb4 + 2u * 512u + d4] = fma(vec4(inj2), mo, x_v4.data[mb4 + 2u * 512u + d4]);
+                x_v4.data[mb4 + 3u * 512u + d4] = fma(vec4(inj3), mo, x_v4.data[mb4 + 3u * 512u + d4]);
             }
         }
         barrier();
     }
 
     // 2. Group RMSNorm (+1.0) + inj_out = 2*sigmoid((W_inj @ h_norm) / 4.0)
-    if ((pc.flags & HC_POST_FLAG_NORM_AND_INJ) != 0u) {
-        F32RW hn_buf = F32RW(pc.h_norm_addr);
-        F16RO wi_ro  = F16RO(pc.w_inj_or_wup_addr);
-        F32RW io_rw  = F32RW(pc.inj_or_mixed_out_addr);
-        bool do_inj  = (pc.w_inj_or_wup_addr != 0ul) && (pc.inj_or_mixed_out_addr != 0ul);
+    //    Fuses ADD_MIXER directly into the stream loop when both flags are set (0 x_buf re-read!).
+    if (do_norm) {
+        Vec4RW  hn_v4  = Vec4RW(pc.h_norm_addr);
+        Uvec2RO wi_u2  = Uvec2RO(pc.w_inj_or_wup_addr);
+        F32RW   io_rw  = F32RW(pc.inj_or_mixed_out_addr);
+        F32RO   inj_ro = F32RO(pc.inj_in_addr);
+        bool do_inj    = (pc.w_inj_or_wup_addr != 0ul) && (pc.inj_or_mixed_out_addr != 0ul);
 
-        for (uint m = 0u; m < pc.active_m; ++m) {
+        for (uint m = m_begin; m < m_end; ++m) {
+            vec4 mo[2];
+            float inj_in[4];
+            if (do_add) {
+                inj_in[0] = inj_ro.data[m * 4u + 0u];
+                inj_in[1] = inj_ro.data[m * 4u + 1u];
+                inj_in[2] = inj_ro.data[m * 4u + 2u];
+                inj_in[3] = inj_ro.data[m * 4u + 3u];
+                mo[0] = load_mixer4(m * 512u + tid);
+                mo[1] = load_mixer4(m * 512u + tid + 256u);
+            }
+
             float dot_inj0 = 0.0;
             float dot_inj1 = 0.0;
             float dot_inj2 = 0.0;
             float dot_inj3 = 0.0;
 
             for (uint s = 0u; s < 4u; ++s) {
-                uint base = (m * 4u + s) * QWEN4_HIDDEN_DIM;
+                uint base4 = (m * 4u + s) * 512u;
                 float sq = 0.0;
-                float xv[8];
-                for (uint k = 0u; k < 8u; ++k) {
-                    uint d = tid + k * 256u;
-                    float v = x_buf.data[base + d];
+                vec4 xv[2];
+                [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+                    uint d4 = tid + k * 256u;
+                    vec4 v = x_v4.data[base4 + d4];
+                    if (do_add) {
+                        v = fma(vec4(inj_in[s]), mo[k], v);
+                        x_v4.data[base4 + d4] = v;
+                    }
                     xv[k] = v;
-                    sq = fma(v, v, sq);
+                    sq = fma(v.x, v.x, sq);
+                    sq = fma(v.y, v.y, sq);
+                    sq = fma(v.z, v.z, sq);
+                    sq = fma(v.w, v.w, sq);
                 }
                 float tot_sq = wg_reduce_sum(sq, wave_id, lane);
                 float inv_rms = qwen4_rmsnorm_inv_rms(tot_sq, 1.0 / 2048.0, pc.norm_eps);
 
-                for (uint k = 0u; k < 8u; ++k) {
-                    uint d = tid + k * 256u;
-                    uint ch = s * QWEN4_HIDDEN_DIM + d;
-                    float w = load_norm_w(ch);
-                    float hn = qwen4_rmsnorm_weight_plus_one(xv[k], inv_rms, w);
-                    hn_buf.data[base + d] = hn;
+                [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+                    uint d4 = tid + k * 256u;
+                    uint ch4 = s * 512u + d4;
+                    vec4 nw = load_norm_w4(ch4);
+                    vec4 hn = vec4(
+                        qwen4_rmsnorm_weight_plus_one(xv[k].x, inv_rms, nw.x),
+                        qwen4_rmsnorm_weight_plus_one(xv[k].y, inv_rms, nw.y),
+                        qwen4_rmsnorm_weight_plus_one(xv[k].z, inv_rms, nw.z),
+                        qwen4_rmsnorm_weight_plus_one(xv[k].w, inv_rms, nw.w)
+                    );
+                    hn_v4.data[base4 + d4] = hn;
                     if (do_inj) {
-                        dot_inj0 = fma(hn, float(wi_ro.data[0u * 8192u + ch]), dot_inj0);
-                        dot_inj1 = fma(hn, float(wi_ro.data[1u * 8192u + ch]), dot_inj1);
-                        dot_inj2 = fma(hn, float(wi_ro.data[2u * 8192u + ch]), dot_inj2);
-                        dot_inj3 = fma(hn, float(wi_ro.data[3u * 8192u + ch]), dot_inj3);
+                        dot_inj0 = fma_dot4(hn, unpack_f16x4(wi_u2.data[0u * 2048u + ch4]), dot_inj0);
+                        dot_inj1 = fma_dot4(hn, unpack_f16x4(wi_u2.data[1u * 2048u + ch4]), dot_inj1);
+                        dot_inj2 = fma_dot4(hn, unpack_f16x4(wi_u2.data[2u * 2048u + ch4]), dot_inj2);
+                        dot_inj3 = fma_dot4(hn, unpack_f16x4(wi_u2.data[3u * 2048u + ch4]), dot_inj3);
                     }
                 }
             }
 
             if (do_inj) {
-                float r0 = wg_reduce_sum(dot_inj0, wave_id, lane);
-                float r1 = wg_reduce_sum(dot_inj1, wave_id, lane);
-                float r2 = wg_reduce_sum(dot_inj2, wave_id, lane);
-                float r3 = wg_reduce_sum(dot_inj3, wave_id, lane);
-                if (tid == 0u) {
-                    io_rw.data[m * 4u + 0u] = 2.0 * qwen4_sigmoid_f32(r0 * 0.25);
-                    io_rw.data[m * 4u + 1u] = 2.0 * qwen4_sigmoid_f32(r1 * 0.25);
-                    io_rw.data[m * 4u + 2u] = 2.0 * qwen4_sigmoid_f32(r2 * 0.25);
-                    io_rw.data[m * 4u + 3u] = 2.0 * qwen4_sigmoid_f32(r3 * 0.25);
+                float w0 = subgroupAdd(dot_inj0);
+                float w1 = subgroupAdd(dot_inj1);
+                float w2 = subgroupAdd(dot_inj2);
+                float w3 = subgroupAdd(dot_inj3);
+                if (lane == 0u) {
+                    s_wave[0u  + wave_id] = w0;
+                    s_wave[8u  + wave_id] = w1;
+                    s_wave[16u + wave_id] = w2;
+                    s_wave[24u + wave_id] = w3;
                 }
                 barrier();
+                if (wave_id == 0u) {
+                    float r0 = subgroupAdd((lane < 8u) ? s_wave[0u  + lane] : 0.0);
+                    float r1 = subgroupAdd((lane < 8u) ? s_wave[8u  + lane] : 0.0);
+                    float r2 = subgroupAdd((lane < 8u) ? s_wave[16u + lane] : 0.0);
+                    float r3 = subgroupAdd((lane < 8u) ? s_wave[24u + lane] : 0.0);
+                    if (lane == 0u) {
+                        io_rw.data[m * 4u + 0u] = 2.0 * qwen4_sigmoid_f32(r0 * 0.25);
+                        io_rw.data[m * 4u + 1u] = 2.0 * qwen4_sigmoid_f32(r1 * 0.25);
+                        io_rw.data[m * 4u + 2u] = 2.0 * qwen4_sigmoid_f32(r2 * 0.25);
+                        io_rw.data[m * 4u + 3u] = 2.0 * qwen4_sigmoid_f32(r3 * 0.25);
+                    }
+                }
+                if (m + 1u < m_end) barrier();
             }
         }
     }
 
     // 3. Combine W_up output [M, 4, 2048] with h_norm -> mixed_moe [M, 2048] (+ optional M_REBAR mirror)
     if ((pc.flags & HC_POST_FLAG_COMBINE_WUP) != 0u) {
-        F32RO hn_ro  = F32RO(pc.h_norm_addr);
-        F32RO wup_ro = F32RO(pc.w_inj_or_wup_addr);
-        bool out_f16 = (pc.flags & HC_POST_FLAG_OUT_FP16) != 0u;
-        bool mirror  = ((pc.flags & HC_POST_FLAG_MIRROR_TO_REBAR) != 0u) && (pc.rebar_gpu_to_cpu_x_addr != 0ul);
+        Vec4RO hn_v4  = Vec4RO(pc.h_norm_addr);
+        Vec4RO wup_v4 = Vec4RO(pc.w_inj_or_wup_addr);
+        bool out_f16  = (pc.flags & HC_POST_FLAG_OUT_FP16) != 0u;
+        bool mirror   = ((pc.flags & HC_POST_FLAG_MIRROR_TO_REBAR) != 0u) && (pc.rebar_gpu_to_cpu_x_addr != 0ul);
 
-        for (uint m = 0u; m < pc.active_m; ++m) {
-            uint mb = m * 8192u;
-            for (uint k = 0u; k < 8u; ++k) {
-                uint d = tid + k * 256u;
-                float acc = 0.0;
-                acc = fma(wup_ro.data[mb + 0u * 2048u + d], hn_ro.data[mb + 0u * 2048u + d], acc);
-                acc = fma(wup_ro.data[mb + 1u * 2048u + d], hn_ro.data[mb + 1u * 2048u + d], acc);
-                acc = fma(wup_ro.data[mb + 2u * 2048u + d], hn_ro.data[mb + 2u * 2048u + d], acc);
-                acc = fma(wup_ro.data[mb + 3u * 2048u + d], hn_ro.data[mb + 3u * 2048u + d], acc);
-                float mixed = acc * 0.25;
-                uint out_idx = m * QWEN4_HIDDEN_DIM + d;
+        for (uint m = m_begin; m < m_end; ++m) {
+            uint mb4 = m * 2048u;
+            [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+                uint d4 = tid + k * 256u;
+                vec4 acc = vec4(0.0);
+                acc = fma(wup_v4.data[mb4 + 0u * 512u + d4], hn_v4.data[mb4 + 0u * 512u + d4], acc);
+                acc = fma(wup_v4.data[mb4 + 1u * 512u + d4], hn_v4.data[mb4 + 1u * 512u + d4], acc);
+                acc = fma(wup_v4.data[mb4 + 2u * 512u + d4], hn_v4.data[mb4 + 2u * 512u + d4], acc);
+                acc = fma(wup_v4.data[mb4 + 3u * 512u + d4], hn_v4.data[mb4 + 3u * 512u + d4], acc);
+                vec4 mixed = acc * 0.25;
+                uint out4 = m * 512u + d4;
                 if (out_f16) {
-                    F16WO(pc.inj_or_mixed_out_addr).data[out_idx] = float16_t(mixed);
+                    Uvec2WO(pc.inj_or_mixed_out_addr).data[out4] = pack_f16x4(mixed);
                 } else {
-                    F32RW(pc.inj_or_mixed_out_addr).data[out_idx] = mixed;
+                    Vec4RW(pc.inj_or_mixed_out_addr).data[out4] = mixed;
                 }
                 if (mirror) {
-                    F32RW(pc.rebar_gpu_to_cpu_x_addr).data[out_idx] = mixed;
+                    Vec4RW(pc.rebar_gpu_to_cpu_x_addr).data[out4] = mixed;
                 }
             }
         }

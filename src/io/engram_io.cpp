@@ -504,4 +504,139 @@ Q4Status EngramReader::fetch_batch(UringPool& pool,
     return Q4Status::OK;
 }
 
+Q4Status EngramReader::begin_fetch_batch(UringPool& pool,
+                                         const uint32_t* token_ids,
+                                         uint32_t batch_m,
+                                         const uint32_t prev_ctx[2],
+                                         float out_rows[kRebarMaxM][16u][128u],
+                                         EngramAsyncFetchState* state,
+                                         uint32_t out_next_ctx[2],
+                                         EngramFetchStats* out_stats,
+                                         std::string* err) {
+    if (!is_open() || !token_ids || batch_m == 0u || batch_m > kRebarMaxM || state == nullptr) {
+        return Q4Status::INVALID_ARGUMENT;
+    }
+    if (header_.row_dtype != static_cast<uint32_t>(EngramRowDtype::Q8_0_BLK32)) {
+        if (err) *err = "EngramReader::begin_fetch_batch requires Q8_0_BLK32 (default) dtype";
+        return Q4Status::INVALID_FORMAT_ID;
+    }
+
+    *state = {};
+    state->batch_m  = batch_m;
+    state->out_rows = out_rows;
+
+    uint64_t row_ids[kRebarMaxM * 16u];
+    tables_.hash_sequence(token_ids, batch_m, prev_ctx, row_ids, out_next_ctx);
+
+    uint64_t unique_page_offsets[64];
+    uint32_t num_unique_pages = 0u;
+    uint32_t num_misses       = 0u;
+    uint32_t cache_hits       = 0u;
+
+    const uint32_t rpp = header_.rows_per_4k_page;
+    for (uint32_t m = 0u; m < batch_m; ++m) {
+        for (uint32_t h = 0u; h < 16u; ++h) {
+            const uint32_t r_idx = static_cast<uint32_t>(row_ids[m * 16u + h]);
+            const uint8_t* cached = cache_.lookup(r_idx);
+            if (cached != nullptr) {
+                unpack_q8_0_blk32_row(cached, out_rows[m][h]);
+                ++cache_hits;
+            } else {
+                const uint64_t f_off = engram_page_file_offset(r_idx, rpp);
+                uint32_t found = num_unique_pages;
+                for (uint32_t u = 0u; u < num_unique_pages; ++u) {
+                    if (unique_page_offsets[u] == f_off) {
+                        found = u;
+                        break;
+                    }
+                }
+                if (found == num_unique_pages) {
+                    unique_page_offsets[num_unique_pages++] = f_off;
+                }
+                state->misses[num_misses++] = EngramAsyncFetchState::MissRef{
+                    static_cast<uint8_t>(m),
+                    static_cast<uint8_t>(h),
+                    static_cast<uint8_t>(found),
+                    static_cast<uint8_t>(r_idx % rpp),
+                    r_idx
+                };
+            }
+        }
+    }
+
+    state->num_misses       = num_misses;
+    state->num_unique_pages = num_unique_pages;
+    state->pages_completed  = 0u;
+    state->cache_hits       = cache_hits;
+
+    if (out_stats) {
+        out_stats->total_rows_requested = batch_m * 16u;
+        out_stats->cache_hits           = cache_hits;
+        out_stats->cache_misses         = num_misses;
+        out_stats->unique_pages_read    = num_unique_pages;
+    }
+
+    if (num_unique_pages > 0u) {
+        const Q4Status st = pool.submit_engram_pages_async(fd_, unique_page_offsets, num_unique_pages, err);
+        if (!is_ok(st)) {
+            return st;
+        }
+        state->in_flight = true;
+    } else {
+        state->in_flight = false;
+    }
+    return Q4Status::OK;
+}
+
+Q4Status EngramReader::poll_fetch_batch(UringPool& pool,
+                                        EngramAsyncFetchState* state,
+                                        bool* out_done,
+                                        EngramFetchStats* out_stats,
+                                        std::string* err) {
+    if (state == nullptr || out_done == nullptr) {
+        return Q4Status::INVALID_ARGUMENT;
+    }
+    if (!state->in_flight) {
+        *out_done = true;
+        return Q4Status::OK;
+    }
+
+    bool all_done = false;
+    const Q4Status st = pool.poll_engram_pages_async(
+        state->num_unique_pages, &state->pages_completed, &all_done, err);
+    if (!is_ok(st)) {
+        if (all_done) {
+            state->in_flight = false;
+            *out_done = true;
+        } else {
+            *out_done = false;
+        }
+        return st;
+    }
+
+    if (!all_done) {
+        *out_done = false;
+        return Q4Status::OK;
+    }
+
+    const auto* base = static_cast<const uint8_t*>(pool.engram_buf_ptr());
+    for (uint32_t i = 0u; i < state->num_misses; ++i) {
+        const auto& mr = state->misses[i];
+        const uint8_t* page_ptr = base + static_cast<size_t>(mr.unique_page_slot) * kPageAlignBytes;
+        const uint8_t* row_ptr  = page_ptr + static_cast<size_t>(mr.in_page_row_idx) * kEngramQ8RowStride;
+        cache_.insert(mr.row_idx, row_ptr);
+        unpack_q8_0_blk32_row(row_ptr, state->out_rows[mr.m][mr.h]);
+    }
+
+    state->in_flight = false;
+    *out_done = true;
+    if (out_stats) {
+        out_stats->total_rows_requested = state->batch_m * 16u;
+        out_stats->cache_hits           = state->cache_hits;
+        out_stats->cache_misses         = state->num_misses;
+        out_stats->unique_pages_read    = state->num_unique_pages;
+    }
+    return Q4Status::OK;
+}
+
 } // namespace qwen4::io

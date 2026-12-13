@@ -10,16 +10,16 @@
 
 #include "nvfp4_unpack.glslh"
 
-// Milestone 1C: Gated DeltaNet Fused Input Projection NVFP4 GEMV (M=1..4)
-// - WG=(32,1,1), forced Wave32, 0 B LDS, <= 64 VGPR, >= 200 GB/s on RX 7600 (gfx1102).
-// - Computes 4 output rows x M(1..4) tokens per Wave32 using dot32_pk_f16 (v_pk_fma_f16)
-//   with mandatory FP32 widening before applying block-16 e4m3fn scales.
-// - Grid: ((n_dim + 3) / 4, 1, 1) for packed NVFP4 rows, or ((n_dim + 3) / 4 + 16, 1, 1)
-//   when GDN_INPROJ_FLAG_SEPARATE_BA_F16 is set (extra 16 WGs compute 64 FP16 BA rows).
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// Milestone 1C (M1E Slice 4.5): Gated DeltaNet Fused Input Projection NVFP4 GEMV (M=1..4)
+// - WG=(128,1,1) = 4 Wave32s/WG (1 Wave32 per row, grid=((n_dim+3)/4 + (z_n_dim+3)/4 + 16, 1, 1)).
+// - 2x K-unrolled weight loads + batched load_x32 + DEAD_ENDS #18 overflow-free dot32_pk_f16 across SPEC_M in {1, 2, 3}.
+// - 0 B LDS, <= 64 VGPRs, 16 waves/SIMD32 across ALL SPEC_M in {1, 2, 3}!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_M = 0u; // 0 = dynamic pc.active_m, 1..3 = specialized Tiny-GEMM
 
 const uint GDN_INPROJ_FLAG_X_IS_FP32       = 1u << 0;
 const uint GDN_INPROJ_FLAG_SEPARATE_BA_F16 = 1u << 1;
+const uint GDN_INPROJ_FLAG_FUSE_Z          = 1u << 2;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO {
     uvec4 data[];
@@ -37,187 +37,252 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F3
     float data[];
 };
 
-// Exact byte-for-byte mirror of qwen4::PcGdnInprojNvfp4 (72 B, push_constants_1c.h)
 layout(push_constant) uniform PC {
     uint64_t x_addr;         // +0x00: [M, K] FP32/FP16 input
     uint64_t w_nib_addr;     // +0x08: [N, K/2] planar NVFP4 e2m1 nibbles
     uint64_t w_scl_addr;     // +0x10: [N, K/16] planar e4m3fn uint8 scales
-    uint64_t out_addr;       // +0x18: [M, N] FP32 (q[2048], k[2048], v[4096], z[4096], opt a[32], b[32])
+    uint64_t out_addr;       // +0x18: [M, N] FP32
     uint64_t ba_w_fp16_addr; // +0x20: optional [64, K] FP16 in_proj_ba weights
     uint64_t ba_out_addr;    // +0x28: optional [M, 64] FP32 (a_t[32], b_t[32])
     uint     active_m;       // +0x30: 1..4
-    uint     n_dim;          // +0x34: 12288 or 12352
+    uint     n_dim;          // +0x34: 8192, 12288, or 12352
     uint     k_dim;          // +0x38: 2048
     float    tensor_scale;   // +0x3C: per-tensor FP32 scale
     uint     flags;          // +0x40: Q4GdnInprojFlags
     uint     pad0;           // +0x44: 0
+    uint64_t w_z_nib_addr;   // +0x48: optional [z_n_dim, K/2] in_proj_z NVFP4 nibbles (FUSE_Z)
+    uint64_t w_z_scl_addr;   // +0x50: optional [z_n_dim, K/16] in_proj_z e4m3fn scales (FUSE_Z)
+    uint64_t z_out_addr;     // +0x58: optional [M, z_n_dim] FP32 z_t output (FUSE_Z)
+    uint     z_n_dim;        // +0x60: 4096 when fused, 0 = disabled
+    float    tensor_scale_z; // +0x64: Tier-1 independent FP32 scale for in_proj_z
 } pc;
 
-void load_x32_f16(uint m, uint k_lane, bool x_is_fp32, out f16vec2 xv[16]) {
-    if (x_is_fp32) {
-        Vec4RO x_f32 = Vec4RO(pc.x_addr);
-        uint base4 = (m * pc.k_dim + k_lane) >> 2;
-        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
-            vec4 v = x_f32.data[base4 + i];
-            xv[i * 2u + 0u] = f16vec2(float16_t(v.x), float16_t(v.y));
-            xv[i * 2u + 1u] = f16vec2(float16_t(v.z), float16_t(v.w));
+void load_x32(uint m, uint k_off, bool x_is_f32, out f16vec2 xv[16]) {
+    if (x_is_f32) {
+        Vec4RO x32 = Vec4RO(pc.x_addr);
+        uint base = (m * pc.k_dim + k_off) >> 2;
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            vec4 v = x32.data[base + j];
+            xv[j * 2u + 0u] = f16vec2(float16_t(v.x), float16_t(v.y));
+            xv[j * 2u + 1u] = f16vec2(float16_t(v.z), float16_t(v.w));
         }
     } else {
-        F16Vec2RO x_f16 = F16Vec2RO(pc.x_addr);
-        uint base2 = (m * pc.k_dim + k_lane) >> 1;
-        [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-            xv[i] = x_f16.data[base2 + i];
+        Uvec4RO x16 = Uvec4RO(pc.x_addr);
+        uint base = (m * pc.k_dim + k_off) >> 3;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uvec4 v = x16.data[base + j];
+            xv[j * 4u + 0u] = unpackFloat2x16(v.x);
+            xv[j * 4u + 1u] = unpackFloat2x16(v.y);
+            xv[j * 4u + 2u] = unpackFloat2x16(v.z);
+            xv[j * 4u + 3u] = unpackFloat2x16(v.w);
         }
     }
 }
 
-void run_separate_ba_fp16(uint ba_row_base, uint lane, bool x_is_fp32) {
-    if (ba_row_base >= 64u) return;
+void run_separate_ba_fp16(uint ba_row, uint lane, bool x_is_fp32) {
+    if (ba_row >= 64u) return;
 
-    F16Vec2RO w_ba = F16Vec2RO(pc.ba_w_fp16_addr);
-    F32WO ba_out   = F32WO(pc.ba_out_addr);
-    Vec4RO x_f32   = Vec4RO(pc.x_addr);
+    Uvec4RO w_ba  = Uvec4RO(pc.ba_w_fp16_addr);
+    F32WO   ba_out = F32WO(pc.ba_out_addr);
+    Vec4RO  x_f32  = Vec4RO(pc.x_addr);
     F16Vec2RO x_f16 = F16Vec2RO(pc.x_addr);
 
-    vec4 acc[4];
-    [[unroll]] for (uint m = 0u; m < 4u; ++m) acc[m] = vec4(0.0);
+    uint stride_v4 = pc.k_dim >> 3; // 256 uvec4 per row for K=2048
+    uint m_lim     = (SPEC_M > 0u) ? SPEC_M : pc.active_m;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
 
-    uint k_half = pc.k_dim >> 1;
-    uint r0 = ba_row_base + 0u;
-    uint r1 = ba_row_base + 1u;
-    uint r2 = ba_row_base + 2u;
-    uint r3 = ba_row_base + 3u;
+    [[dont_unroll]] for (uint k = lane; k < stride_v4; k += 32u) {
+        uvec4 w = w_ba.data[ba_row * stride_v4 + k];
+        f16vec2 w0 = unpackFloat2x16(w.x);
+        f16vec2 w1 = unpackFloat2x16(w.y);
+        f16vec2 w2 = unpackFloat2x16(w.z);
+        f16vec2 w3 = unpackFloat2x16(w.w);
+        uint k_lane = k * 8u;
 
-    // 32 lanes x 8 FP16 weights/lane = 256 K-elements per step (8 steps for K=2048)
-    for (uint k_base = 0u; k_base < pc.k_dim; k_base += 256u) {
-        uint k_lane = k_base + lane * 8u;
-        if (k_lane < pc.k_dim) {
-            uint w_off = k_lane >> 1;
-            f16vec2 w0[4], w1[4], w2[4], w3[4];
-            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                w0[j] = w_ba.data[r0 * k_half + w_off + j];
-                w1[j] = w_ba.data[r1 * k_half + w_off + j];
-                w2[j] = w_ba.data[r2 * k_half + w_off + j];
-                w3[j] = w_ba.data[r3 * k_half + w_off + j];
+        [[dont_unroll]] for (uint m = 0u; m < m_lim; ++m) {
+            vec4 xv0, xv1;
+            if (x_is_fp32) {
+                uint x_off4 = (m * pc.k_dim + k_lane) >> 2;
+                xv0 = x_f32.data[x_off4 + 0u];
+                xv1 = x_f32.data[x_off4 + 1u];
+            } else {
+                uint x_off2 = (m * pc.k_dim + k_lane) >> 1;
+                f16vec2 h0 = x_f16.data[x_off2 + 0u];
+                f16vec2 h1 = x_f16.data[x_off2 + 1u];
+                f16vec2 h2 = x_f16.data[x_off2 + 2u];
+                f16vec2 h3 = x_f16.data[x_off2 + 3u];
+                xv0 = vec4(float(h0.x), float(h0.y), float(h1.x), float(h1.y));
+                xv1 = vec4(float(h2.x), float(h2.y), float(h3.x), float(h3.y));
             }
-            for (uint m = 0u; m < pc.active_m; ++m) {
-                vec4 xv0, xv1;
-                if (x_is_fp32) {
-                    uint x_off4 = (m * pc.k_dim + k_lane) >> 2;
-                    xv0 = x_f32.data[x_off4 + 0u];
-                    xv1 = x_f32.data[x_off4 + 1u];
-                } else {
-                    uint x_off2 = (m * pc.k_dim + k_lane) >> 1;
-                    f16vec2 h0 = x_f16.data[x_off2 + 0u];
-                    f16vec2 h1 = x_f16.data[x_off2 + 1u];
-                    f16vec2 h2 = x_f16.data[x_off2 + 2u];
-                    f16vec2 h3 = x_f16.data[x_off2 + 3u];
-                    xv0 = vec4(float(h0.x), float(h0.y), float(h1.x), float(h1.y));
-                    xv1 = vec4(float(h2.x), float(h2.y), float(h3.x), float(h3.y));
-                }
-                acc[m].x = fma(float(w0[0].x), xv0.x, fma(float(w0[0].y), xv0.y,
-                           fma(float(w0[1].x), xv0.z, fma(float(w0[1].y), xv0.w,
-                           fma(float(w0[2].x), xv1.x, fma(float(w0[2].y), xv1.y,
-                           fma(float(w0[3].x), xv1.z, fma(float(w0[3].y), xv1.w, acc[m].x))))))));
-                acc[m].y = fma(float(w1[0].x), xv0.x, fma(float(w1[0].y), xv0.y,
-                           fma(float(w1[1].x), xv0.z, fma(float(w1[1].y), xv0.w,
-                           fma(float(w1[2].x), xv1.x, fma(float(w1[2].y), xv1.y,
-                           fma(float(w1[3].x), xv1.z, fma(float(w1[3].y), xv1.w, acc[m].y))))))));
-                acc[m].z = fma(float(w2[0].x), xv0.x, fma(float(w2[0].y), xv0.y,
-                           fma(float(w2[1].x), xv0.z, fma(float(w2[1].y), xv0.w,
-                           fma(float(w2[2].x), xv1.x, fma(float(w2[2].y), xv1.y,
-                           fma(float(w2[3].x), xv1.z, fma(float(w2[3].y), xv1.w, acc[m].z))))))));
-                acc[m].w = fma(float(w3[0].x), xv0.x, fma(float(w3[0].y), xv0.y,
-                           fma(float(w3[1].x), xv0.z, fma(float(w3[1].y), xv0.w,
-                           fma(float(w3[2].x), xv1.x, fma(float(w3[2].y), xv1.y,
-                           fma(float(w3[3].x), xv1.z, fma(float(w3[3].y), xv1.w, acc[m].w))))))));
-            }
+            float d = fma(float(w0.x), xv0.x, fma(float(w0.y), xv0.y,
+                      fma(float(w1.x), xv0.z, fma(float(w1.y), xv0.w,
+                      fma(float(w2.x), xv1.x, fma(float(w2.y), xv1.y,
+                      fma(float(w3.x), xv1.z, float(w3.y) * xv1.w)))))));
+            if (m == 0u) a0 += d;
+            else if (m == 1u) a1 += d;
+            else if (m == 2u) a2 += d;
+            else a3 += d;
         }
     }
 
-    for (uint m = 0u; m < pc.active_m; ++m) {
-        float y0 = subgroupAdd(acc[m].x);
-        float y1 = subgroupAdd(acc[m].y);
-        float y2 = subgroupAdd(acc[m].z);
-        float y3 = subgroupAdd(acc[m].w);
-        if (lane == 0u) {
-            uint dst = m * 64u + ba_row_base;
-            ba_out.data[dst + 0u] = y0;
-            ba_out.data[dst + 1u] = y1;
-            ba_out.data[dst + 2u] = y2;
-            ba_out.data[dst + 3u] = y3;
-        }
+    a0 = subgroupAdd(a0);
+    if (m_lim > 1u) a1 = subgroupAdd(a1);
+    if (m_lim > 2u) a2 = subgroupAdd(a2);
+    if (m_lim > 3u) a3 = subgroupAdd(a3);
+    if (lane == 0u) {
+        ba_out.data[0u * 64u + ba_row] = a0;
+        if (m_lim > 1u) ba_out.data[1u * 64u + ba_row] = a1;
+        if (m_lim > 2u) ba_out.data[2u * 64u + ba_row] = a2;
+        if (m_lim > 3u) ba_out.data[3u * 64u + ba_row] = a3;
     }
 }
 
 void main() {
-    uint lane = gl_LocalInvocationID.x;
-    uint wg_x = gl_WorkGroupID.x;
+    uint tid       = gl_LocalInvocationID.x;
+    uint wave_id   = tid >> 5;   // 0..3
+    uint lane      = tid & 31u;  // 0..31
+    uint wg_x      = gl_WorkGroupID.x;
     bool x_is_fp32 = (pc.flags & GDN_INPROJ_FLAG_X_IS_FP32) != 0u;
-    uint nvfp4_wgs = (pc.n_dim + 3u) >> 2;
+    bool fuse_z    = ((pc.flags & GDN_INPROJ_FLAG_FUSE_Z) != 0u) && (pc.z_n_dim > 0u);
+    uint qkv_wgs   = (pc.n_dim + 3u) >> 2;
+    uint z_wgs     = fuse_z ? ((pc.z_n_dim + 3u) >> 2) : 0u;
+    uint nvfp4_wgs = qkv_wgs + z_wgs;
 
     if (wg_x >= nvfp4_wgs) {
         if ((pc.flags & GDN_INPROJ_FLAG_SEPARATE_BA_F16) != 0u &&
             pc.ba_w_fp16_addr != 0ul && pc.ba_out_addr != 0ul) {
-            run_separate_ba_fp16((wg_x - nvfp4_wgs) * 4u, lane, x_is_fp32);
+            run_separate_ba_fp16((wg_x - nvfp4_wgs) * 4u + wave_id, lane, x_is_fp32);
         }
         return;
     }
 
-    uint row_base = wg_x * 4u;
-    uint r0 = min(row_base + 0u, pc.n_dim - 1u);
-    uint r1 = min(row_base + 1u, pc.n_dim - 1u);
-    uint r2 = min(row_base + 2u, pc.n_dim - 1u);
-    uint r3 = min(row_base + 3u, pc.n_dim - 1u);
+    bool     is_z      = fuse_z && (wg_x >= qkv_wgs);
+    uint64_t act_w_nib = is_z ? pc.w_z_nib_addr   : pc.w_nib_addr;
+    uint64_t act_w_scl = is_z ? pc.w_z_scl_addr   : pc.w_scl_addr;
+    uint64_t act_y_out = is_z ? pc.z_out_addr     : pc.out_addr;
+    uint     act_n_dim = is_z ? pc.z_n_dim        : pc.n_dim;
+    float    act_scale = is_z ? pc.tensor_scale_z : pc.tensor_scale;
+    uint     local_wg  = is_z ? (wg_x - qkv_wgs)  : wg_x;
 
-    Uvec4RO w_nib = Uvec4RO(pc.w_nib_addr);
-    U16RO   w_scl = U16RO(pc.w_scl_addr);
-    F32WO   y_out = F32WO(pc.out_addr);
+    uint row = local_wg * 4u + wave_id;
+    if (row >= act_n_dim) return;
 
-    uint nib_row_stride = pc.k_dim >> 5; // K / 32 uvec4 per row
-    uint scl_row_stride = pc.k_dim >> 5; // K / 32 uint16_t pairs per row
+    Uvec4RO w_nib = Uvec4RO(act_w_nib);
+    U16RO   w_scl = U16RO(act_w_scl);
+    F32WO   y_out = F32WO(act_y_out);
 
-    vec4 acc[4];
-    [[unroll]] for (uint m = 0u; m < 4u; ++m) acc[m] = vec4(0.0);
+    uint nib_stride_v4 = pc.k_dim >> 5;
+    uint wb            = row * nib_stride_v4;
+    uint k_lim         = nib_stride_v4 & ~63u;
 
-    // 32 lanes x 32 weights/lane = 1,024 K-elements per step (2 steps for K=2048)
-    for (uint k_base = 0u; k_base < pc.k_dim; k_base += 1024u) {
-        uint k_lane = k_base + lane * 32u;
-        if (k_lane < pc.k_dim) {
-            uint col_blk = k_lane >> 5;
-            // Burst-load 4 rows of NVFP4 nibbles + e4m3fn scales ONCE, reuse across M tokens
-            uvec4 p0 = w_nib.data[r0 * nib_row_stride + col_blk];
-            uvec4 p1 = w_nib.data[r1 * nib_row_stride + col_blk];
-            uvec4 p2 = w_nib.data[r2 * nib_row_stride + col_blk];
-            uvec4 p3 = w_nib.data[r3 * nib_row_stride + col_blk];
+    if (SPEC_M == 1u || (SPEC_M == 0u && pc.active_m == 1u)) {
+        float acc = 0.0;
+        for (uint k_blk = lane; k_blk < k_lim; k_blk += 64u) {
+            uvec4 p0 = w_nib.data[wb + k_blk];
+            uvec4 p1 = w_nib.data[wb + k_blk + 32u];
+            f16vec2 s0 = unpack_2_e4m3_scale_x16(uint(w_scl.data[wb + k_blk]));
+            f16vec2 s1 = unpack_2_e4m3_scale_x16(uint(w_scl.data[wb + k_blk + 32u]));
 
-            f16vec2 s0 = unpack_2_e4m3_scale_x16(uint(w_scl.data[r0 * scl_row_stride + col_blk]));
-            f16vec2 s1 = unpack_2_e4m3_scale_x16(uint(w_scl.data[r1 * scl_row_stride + col_blk]));
-            f16vec2 s2 = unpack_2_e4m3_scale_x16(uint(w_scl.data[r2 * scl_row_stride + col_blk]));
-            f16vec2 s3 = unpack_2_e4m3_scale_x16(uint(w_scl.data[r3 * scl_row_stride + col_blk]));
+            f16vec2 xv[16];
+            load_x32(0u, k_blk * 32u, x_is_fp32, xv);
+            acc += dot32_pk_f16(p0, s0, xv);
 
-            for (uint m = 0u; m < pc.active_m; ++m) {
-                f16vec2 xv[16];
-                load_x32_f16(m, k_lane, x_is_fp32, xv);
-                acc[m].x += dot32_pk_f16(p0, s0, xv);
-                acc[m].y += dot32_pk_f16(p1, s1, xv);
-                acc[m].z += dot32_pk_f16(p2, s2, xv);
-                acc[m].w += dot32_pk_f16(p3, s3, xv);
-            }
+            load_x32(0u, (k_blk + 32u) * 32u, x_is_fp32, xv);
+            acc += dot32_pk_f16(p1, s1, xv);
         }
-    }
-
-    for (uint m = 0u; m < pc.active_m; ++m) {
-        float y0 = subgroupAdd(acc[m].x) * pc.tensor_scale;
-        float y1 = subgroupAdd(acc[m].y) * pc.tensor_scale;
-        float y2 = subgroupAdd(acc[m].z) * pc.tensor_scale;
-        float y3 = subgroupAdd(acc[m].w) * pc.tensor_scale;
+        for (uint k_blk = k_lim + lane; k_blk < nib_stride_v4; k_blk += 32u) {
+            uvec4 p = w_nib.data[wb + k_blk];
+            f16vec2 s = unpack_2_e4m3_scale_x16(uint(w_scl.data[wb + k_blk]));
+            f16vec2 xv[16];
+            load_x32(0u, k_blk * 32u, x_is_fp32, xv);
+            acc += dot32_pk_f16(p, s, xv);
+        }
+        acc = subgroupAdd(acc) * act_scale;
+        if (lane == 0u) y_out.data[row] = acc;
+    } else if (SPEC_M == 2u) {
+        float m0 = 0.0, m1 = 0.0;
+        for (uint k_blk = lane; k_blk < k_lim; k_blk += 64u) {
+            uvec4 p0 = w_nib.data[wb + k_blk];
+            uvec4 p1 = w_nib.data[wb + k_blk + 32u];
+            f16vec2 s0 = unpack_2_e4m3_scale_x16(uint(w_scl.data[wb + k_blk]));
+            f16vec2 s1 = unpack_2_e4m3_scale_x16(uint(w_scl.data[wb + k_blk + 32u]));
+            f16vec2 xv[16];
+            uint ko0 = k_blk * 32u;
+            load_x32(0u, ko0, x_is_fp32, xv); m0 += dot32_pk_f16(p0, s0, xv);
+            load_x32(1u, ko0, x_is_fp32, xv); m1 += dot32_pk_f16(p0, s0, xv);
+            uint ko1 = (k_blk + 32u) * 32u;
+            load_x32(0u, ko1, x_is_fp32, xv); m0 += dot32_pk_f16(p1, s1, xv);
+            load_x32(1u, ko1, x_is_fp32, xv); m1 += dot32_pk_f16(p1, s1, xv);
+        }
+        for (uint k_blk = k_lim + lane; k_blk < nib_stride_v4; k_blk += 32u) {
+            uvec4 p = w_nib.data[wb + k_blk];
+            f16vec2 s = unpack_2_e4m3_scale_x16(uint(w_scl.data[wb + k_blk]));
+            uint ko = k_blk * 32u;
+            f16vec2 xv[16];
+            load_x32(0u, ko, x_is_fp32, xv); m0 += dot32_pk_f16(p, s, xv);
+            load_x32(1u, ko, x_is_fp32, xv); m1 += dot32_pk_f16(p, s, xv);
+        }
+        m0 = subgroupAdd(m0) * act_scale;
+        m1 = subgroupAdd(m1) * act_scale;
         if (lane == 0u) {
-            uint dst = m * pc.n_dim + row_base;
-            if (row_base + 0u < pc.n_dim) y_out.data[dst + 0u] = y0;
-            if (row_base + 1u < pc.n_dim) y_out.data[dst + 1u] = y1;
-            if (row_base + 2u < pc.n_dim) y_out.data[dst + 2u] = y2;
-            if (row_base + 3u < pc.n_dim) y_out.data[dst + 3u] = y3;
+            y_out.data[0u * act_n_dim + row] = m0;
+            y_out.data[1u * act_n_dim + row] = m1;
+        }
+    } else if (SPEC_M == 3u) {
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0;
+        for (uint k_blk = lane; k_blk < k_lim; k_blk += 64u) {
+            uvec4 p0 = w_nib.data[wb + k_blk];
+            uvec4 p1 = w_nib.data[wb + k_blk + 32u];
+            f16vec2 s0 = unpack_2_e4m3_scale_x16(uint(w_scl.data[wb + k_blk]));
+            f16vec2 s1 = unpack_2_e4m3_scale_x16(uint(w_scl.data[wb + k_blk + 32u]));
+            f16vec2 xv[16];
+            uint ko0 = k_blk * 32u;
+            load_x32(0u, ko0, x_is_fp32, xv); m0 += dot32_pk_f16(p0, s0, xv);
+            load_x32(1u, ko0, x_is_fp32, xv); m1 += dot32_pk_f16(p0, s0, xv);
+            load_x32(2u, ko0, x_is_fp32, xv); m2 += dot32_pk_f16(p0, s0, xv);
+            uint ko1 = (k_blk + 32u) * 32u;
+            load_x32(0u, ko1, x_is_fp32, xv); m0 += dot32_pk_f16(p1, s1, xv);
+            load_x32(1u, ko1, x_is_fp32, xv); m1 += dot32_pk_f16(p1, s1, xv);
+            load_x32(2u, ko1, x_is_fp32, xv); m2 += dot32_pk_f16(p1, s1, xv);
+        }
+        for (uint k_blk = k_lim + lane; k_blk < nib_stride_v4; k_blk += 32u) {
+            uvec4 p = w_nib.data[wb + k_blk];
+            f16vec2 s = unpack_2_e4m3_scale_x16(uint(w_scl.data[wb + k_blk]));
+            uint ko = k_blk * 32u;
+            f16vec2 xv[16];
+            load_x32(0u, ko, x_is_fp32, xv); m0 += dot32_pk_f16(p, s, xv);
+            load_x32(1u, ko, x_is_fp32, xv); m1 += dot32_pk_f16(p, s, xv);
+            load_x32(2u, ko, x_is_fp32, xv); m2 += dot32_pk_f16(p, s, xv);
+        }
+        m0 = subgroupAdd(m0) * act_scale;
+        m1 = subgroupAdd(m1) * act_scale;
+        m2 = subgroupAdd(m2) * act_scale;
+        if (lane == 0u) {
+            y_out.data[0u * act_n_dim + row] = m0;
+            y_out.data[1u * act_n_dim + row] = m1;
+            y_out.data[2u * act_n_dim + row] = m2;
+        }
+    } else {
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+        for (uint k_blk = lane; k_blk < nib_stride_v4; k_blk += 32u) {
+            uvec4 p = w_nib.data[wb + k_blk];
+            f16vec2 s = unpack_2_e4m3_scale_x16(uint(w_scl.data[wb + k_blk]));
+            uint k_off = k_blk * 32u;
+            f16vec2 xv[16];
+            load_x32(0u, k_off, x_is_fp32, xv); m0 += dot32_pk_f16(p, s, xv);
+            if (pc.active_m > 1u) { load_x32(1u, k_off, x_is_fp32, xv); m1 += dot32_pk_f16(p, s, xv); }
+            if (pc.active_m > 2u) { load_x32(2u, k_off, x_is_fp32, xv); m2 += dot32_pk_f16(p, s, xv); }
+            if (pc.active_m > 3u) { load_x32(3u, k_off, x_is_fp32, xv); m3 += dot32_pk_f16(p, s, xv); }
+        }
+        m0 = subgroupAdd(m0) * act_scale;
+        if (pc.active_m > 1u) m1 = subgroupAdd(m1) * act_scale;
+        if (pc.active_m > 2u) m2 = subgroupAdd(m2) * act_scale;
+        if (pc.active_m > 3u) m3 = subgroupAdd(m3) * act_scale;
+        if (lane == 0u) {
+            y_out.data[0u * act_n_dim + row] = m0;
+            if (pc.active_m > 1u) y_out.data[1u * act_n_dim + row] = m1;
+            if (pc.active_m > 2u) y_out.data[2u * act_n_dim + row] = m2;
+            if (pc.active_m > 3u) y_out.data[3u * act_n_dim + row] = m3;
         }
     }
 }

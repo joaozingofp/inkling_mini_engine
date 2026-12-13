@@ -312,4 +312,72 @@ Q4Status UringPool::read_fixed_engram_pages(int fd,
     return Q4Status::OK;
 }
 
+Q4Status UringPool::submit_engram_pages_async(int fd,
+                                              const uint64_t* page_file_offsets,
+                                              uint32_t count,
+                                              std::string* err) {
+    if (!rings_ready_ || fd < 0 || count > 64u) {
+        return Q4Status::INVALID_ARGUMENT;
+    }
+    if (count == 0u) {
+        return Q4Status::OK;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!is_aligned(page_file_offsets[i], kPageAlignBytes)) {
+            return Q4Status::ALIGNMENT_VIOLATION;
+        }
+        io_uring_sqe* sqe = io_uring_get_sqe(&ring_engram_);
+        if (!sqe) {
+            if (err) *err = "io_uring_get_sqe(engram async) returned nullptr";
+            return Q4Status::IO_URING_SUBMIT_FAILED;
+        }
+        void* dst = static_cast<uint8_t*>(engram_buf_) + static_cast<size_t>(i) * kPageAlignBytes;
+        io_uring_prep_read_fixed(sqe, fd, dst, kPageAlignBytes, page_file_offsets[i], 0);
+    }
+    const int sub = io_uring_submit(&ring_engram_);
+    if (sub < 0) {
+        if (err) *err = std::string("io_uring_submit(engram async) failed: ") + std::strerror(-sub);
+        return Q4Status::IO_URING_SUBMIT_FAILED;
+    }
+    return Q4Status::OK;
+}
+
+Q4Status UringPool::poll_engram_pages_async(uint32_t expected_count,
+                                            uint32_t* io_completed,
+                                            bool* out_all_done,
+                                            std::string* err) {
+    if (!rings_ready_ || io_completed == nullptr || out_all_done == nullptr) {
+        return Q4Status::INVALID_ARGUMENT;
+    }
+    if (*io_completed >= expected_count) {
+        *out_all_done = true;
+        return Q4Status::OK;
+    }
+
+    // Under IORING_SETUP_DEFER_TASKRUN, flush pending kernel task_work without blocking
+    // when no CQEs are visible yet.
+    if (io_uring_cq_ready(&ring_engram_) == 0u) {
+        const int gr = io_uring_get_events(&ring_engram_);
+        if (gr < 0 && gr != -EAGAIN && gr != -EINTR) {
+            if (err) *err = std::string("io_uring_get_events(engram async) failed: ") + std::strerror(-gr);
+            return Q4Status::IO_READ_FAILED;
+        }
+    }
+
+    Q4Status status = Q4Status::OK;
+    io_uring_cqe* cqe = nullptr;
+    while (*io_completed < expected_count && io_uring_peek_cqe(&ring_engram_, &cqe) == 0 && cqe != nullptr) {
+        const int res = cqe->res;
+        io_uring_cqe_seen(&ring_engram_, cqe);
+        ++(*io_completed);
+        if (res != static_cast<int>(kPageAlignBytes) && is_ok(status)) {
+            if (err) *err = "READ_FIXED(engram async) short read or error: " + std::to_string(res);
+            status = Q4Status::IO_READ_FAILED;
+        }
+    }
+
+    *out_all_done = (*io_completed >= expected_count);
+    return status;
+}
+
 } // namespace qwen4::io

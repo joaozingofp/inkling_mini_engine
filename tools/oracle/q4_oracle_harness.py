@@ -507,9 +507,14 @@ def check_preflight(
                 f"Run: echo {require_gpu_levels[0]} | sudo tee {gpu['device_path']}/power_dpm_force_performance_level"
             )
         if gpu["mclk"].get("max_mhz") and not gpu["mclk"].get("at_max"):
-            failures.append(
-                f"GPU MCLK not at max ({gpu['mclk']['active_mhz']} MHz vs max {gpu['mclk']['max_mhz']} MHz)."
-            )
+            if gpu["mclk"].get("active_mhz") is None and gpu.get("perf_level") in ("profile_peak", "high"):
+                warnings.append(
+                    f"GPU MCLK idle readout None MHz (no '*' under {gpu.get('perf_level')}; max {gpu['mclk']['max_mhz']} MHz)."
+                )
+            else:
+                failures.append(
+                    f"GPU MCLK not at max ({gpu['mclk']['active_mhz']} MHz vs max {gpu['mclk']['max_mhz']} MHz)."
+                )
         if lvl == "profile_peak" and gpu["sclk"].get("max_mhz") and not gpu["sclk"].get("at_max"):
             warnings.append(
                 f"GPU SCLK idle readout {gpu['sclk']['active_mhz']} MHz < max {gpu['sclk']['max_mhz']} MHz."

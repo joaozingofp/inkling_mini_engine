@@ -59,18 +59,23 @@ void SingleLayerPipelines::destroy() noexcept {
         return;
     }
 
+    auto destroy_family = [&](std::array<Q4PipelineEntry, 4u>& arr) {
+        for (auto& e : arr) destroy_entry(device_, e);
+    };
+
     // Shared
     destroy_entry(device_, hc_pre_mix_rebar_merge_);
     destroy_entry(device_, hc_post_mixer_pre_moe_);
-    destroy_entry(device_, dense_nvfp4_gemv_);
-    destroy_entry(device_, router_fp16_gemv_q4_);
+    destroy_family(hc_wup_combine_nvfp4_);
+    destroy_family(dense_nvfp4_gemv_);
+    destroy_family(router_fp16_gemv_q4_);
     destroy_entry(device_, router_top8_ert_dispatch_main_);
     destroy_entry(device_, router_top8_ert_dispatch_mtp_);
-    destroy_entry(device_, moe_nvfp4_gate_up_swiglu_q4_);
-    destroy_entry(device_, moe_nvfp4_down_proj_q4_);
+    destroy_family(moe_nvfp4_gate_up_swiglu_q4_);
+    destroy_family(moe_nvfp4_down_proj_q4_);
 
     // Slice A
-    destroy_entry(device_, gdn_inproj_nvfp4_);
+    destroy_family(gdn_inproj_nvfp4_);
     destroy_entry(device_, gdn_conv1d_silu_l2norm_);
     destroy_entry(device_, gated_deltanet_decode_);
     destroy_entry(device_, gated_deltanet_rollback_commit_);
@@ -78,7 +83,7 @@ void SingleLayerPipelines::destroy() noexcept {
     destroy_entry(device_, engram_l1_gate_conv_fuse_);
 
     // Slice B + Prefill
-    destroy_entry(device_, qsa_qkv_idx_nvfp4_);
+    destroy_family(qsa_qkv_idx_nvfp4_);
     destroy_entry(device_, qsa_rope_kv_nvfp4_append_);
     destroy_entry(device_, qsa_indexer_score_hist_);
     destroy_entry(device_, qsa_indexer_top512_select_);
@@ -167,10 +172,37 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
         return join_path(shader_dir, filename);
     };
 
+    // Helper: compile SPEC_M in {0=dynamic, 1, 2, 3} family for a GEMV/MoE shader
+    auto build_spec_m_family = [&](const char* spv_file,
+                                   const char* base_name,
+                                   uint32_t pc_bytes,
+                                   const Q4IsaAuditThresholds& thresh_m012,
+                                   const Q4IsaAuditThresholds& thresh_m3,
+                                   std::array<Q4PipelineEntry, 4u>& out_arr) -> Q4Status {
+        VkSpecializationMapEntry map_entry{};
+        map_entry.constantID = 0u;
+        map_entry.offset     = 0u;
+        map_entry.size       = sizeof(uint32_t);
+        for (uint32_t sm = 0u; sm <= 3u; ++sm) {
+            VkSpecializationInfo si{};
+            si.mapEntryCount = 1u;
+            si.pMapEntries   = &map_entry;
+            si.dataSize      = sizeof(uint32_t);
+            si.pData         = &sm;
+            const std::string label = (sm == 0u) ? std::string(base_name)
+                                                 : (std::string(base_name) + "_m" + std::to_string(sm));
+            const Q4IsaAuditThresholds& th = (sm == 3u) ? thresh_m3 : thresh_m012;
+            const Q4Status rc = build_bda_entry(
+                compiler, spv(spv_file), label, pc_bytes, th, &out_arr[sm], &si, isa_dump_dir);
+            if (!is_ok(rc)) return rc;
+        }
+        return Q4Status::OK;
+    };
+
     Q4Status st = Q4Status::OK;
 
     // ------------------------------------------------------------------------
-    // 1. SHARED PIPELINES (7 shaders, 8 pipelines)
+    // 1. SHARED PIPELINES (8 shaders; SPEC_M in {0,1,2,3} for GEMV/MoE)
     // ------------------------------------------------------------------------
     {
         auto t = make_base_thresholds(64u, 1024u, 8u);
@@ -190,18 +222,33 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
         auto t = make_base_thresholds(64u, 0u, 16u);
         t.min_pk_fma_f16 = 1u;
         t.min_load_b128  = 1u;
-        st = build_bda_entry(compiler, spv("dense_nvfp4_gemv.spv"),
-                             "dense_nvfp4_gemv", sizeof(PcDenseNvfp4Gemv),
-                             t, &dense_nvfp4_gemv_, nullptr, isa_dump_dir);
+        auto t3 = make_base_thresholds(96u, 0u, 8u);
+        t3.min_pk_fma_f16 = 1u;
+        t3.min_load_b128  = 1u;
+        st = build_spec_m_family("hc_wup_combine_nvfp4.spv", "hc_wup_combine_nvfp4",
+                                 sizeof(PcHcWupCombineNvfp4), t, t3, hc_wup_combine_nvfp4_);
         if (!is_ok(st)) { destroy(); return st; }
     }
     {
-        auto t = make_base_thresholds(64u, 0u, 16u);
+        auto t = make_base_thresholds(64u, 1024u, 16u);
         t.min_pk_fma_f16 = 1u;
         t.min_load_b128  = 1u;
-        st = build_bda_entry(compiler, spv("router_fp16_gemv_q4.spv"),
-                             "router_fp16_gemv_q4", sizeof(PcRouterFp16Gemv),
-                             t, &router_fp16_gemv_q4_, nullptr, isa_dump_dir);
+        auto t3 = make_base_thresholds(96u, 1024u, 8u);
+        t3.min_pk_fma_f16 = 1u;
+        t3.min_load_b128  = 1u;
+        st = build_spec_m_family("dense_nvfp4_gemv.spv", "dense_nvfp4_gemv",
+                                 sizeof(PcDenseNvfp4Gemv), t, t3, dense_nvfp4_gemv_);
+        if (!is_ok(st)) { destroy(); return st; }
+    }
+    {
+        auto t = make_base_thresholds(64u, 1024u, 16u);
+        t.min_pk_fma_f16 = 1u;
+        t.min_load_b128  = 1u;
+        auto t3 = make_base_thresholds(96u, 1024u, 8u);
+        t3.min_pk_fma_f16 = 1u;
+        t3.min_load_b128  = 1u;
+        st = build_spec_m_family("router_fp16_gemv_q4.spv", "router_fp16_gemv_q4",
+                                 sizeof(PcRouterFp16Gemv), t, t3, router_fp16_gemv_q4_);
         if (!is_ok(st)) { destroy(); return st; }
     }
     {
@@ -237,9 +284,8 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
         auto t = make_base_thresholds(96u, 0u, 8u);
         t.min_pk_fma_f16 = 1u;
         t.min_load_b128  = 1u;
-        st = build_bda_entry(compiler, spv("moe_nvfp4_gate_up_swiglu_q4.spv"),
-                             "moe_nvfp4_gate_up_swiglu_q4", sizeof(PcMoeNvfp4GateUpSwiglu),
-                             t, &moe_nvfp4_gate_up_swiglu_q4_, nullptr, isa_dump_dir);
+        st = build_spec_m_family("moe_nvfp4_gate_up_swiglu_q4.spv", "moe_nvfp4_gate_up_swiglu_q4",
+                                 sizeof(PcMoeNvfp4GateUpSwiglu), t, t, moe_nvfp4_gate_up_swiglu_q4_);
         if (!is_ok(st)) { destroy(); return st; }
     }
     {
@@ -247,9 +293,12 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
         t.min_pk_fma_f16       = 1u;
         t.min_load_b128        = 1u;
         t.forbid_global_atomic = true;
-        st = build_bda_entry(compiler, spv("moe_nvfp4_down_proj_q4.spv"),
-                             "moe_nvfp4_down_proj_q4", sizeof(PcMoeNvfp4DownProj),
-                             t, &moe_nvfp4_down_proj_q4_, nullptr, isa_dump_dir);
+        auto t3 = make_base_thresholds(96u, 0u, 8u);
+        t3.min_pk_fma_f16       = 1u;
+        t3.min_load_b128        = 1u;
+        t3.forbid_global_atomic = true;
+        st = build_spec_m_family("moe_nvfp4_down_proj_q4.spv", "moe_nvfp4_down_proj_q4",
+                                 sizeof(PcMoeNvfp4DownProj), t, t3, moe_nvfp4_down_proj_q4_);
         if (!is_ok(st)) { destroy(); return st; }
     }
 
@@ -260,9 +309,8 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
         auto t = make_base_thresholds(96u, 0u, 8u);
         t.min_pk_fma_f16 = 1u;
         t.min_load_b128  = 1u;
-        st = build_bda_entry(compiler, spv("gdn_inproj_nvfp4.spv"),
-                             "gdn_inproj_nvfp4", sizeof(PcGdnInprojNvfp4),
-                             t, &gdn_inproj_nvfp4_, nullptr, isa_dump_dir);
+        st = build_spec_m_family("gdn_inproj_nvfp4.spv", "gdn_inproj_nvfp4",
+                                 sizeof(PcGdnInprojNvfp4), t, t, gdn_inproj_nvfp4_);
         if (!is_ok(st)) { destroy(); return st; }
     }
     {
@@ -314,9 +362,11 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
         auto t = make_base_thresholds(64u, 0u, 16u);
         t.min_pk_fma_f16 = 1u;
         t.min_load_b128  = 1u;
-        st = build_bda_entry(compiler, spv("qsa_qkv_idx_nvfp4.spv"),
-                             "qsa_qkv_idx_nvfp4", sizeof(PcQsaQkvIdxNvfp4),
-                             t, &qsa_qkv_idx_nvfp4_, nullptr, isa_dump_dir);
+        auto t3 = make_base_thresholds(96u, 0u, 8u);
+        t3.min_pk_fma_f16 = 1u;
+        t3.min_load_b128  = 1u;
+        st = build_spec_m_family("qsa_qkv_idx_nvfp4.spv", "qsa_qkv_idx_nvfp4",
+                                 sizeof(PcQsaQkvIdxNvfp4), t, t3, qsa_qkv_idx_nvfp4_);
         if (!is_ok(st)) { destroy(); return st; }
     }
     {

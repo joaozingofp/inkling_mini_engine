@@ -138,6 +138,26 @@ struct EngramFetchStats {
     uint32_t unique_pages_read    = 0; // <= 16 (M=1), <= 48 (M=3), <= 64 (M=4)
 };
 
+// M1E Slice 2: Non-blocking async Engram fetch state (overlapped with Layer 0 GPU compute)
+struct EngramAsyncFetchState {
+    struct MissRef {
+        uint8_t  m;
+        uint8_t  h;
+        uint8_t  unique_page_slot;
+        uint8_t  in_page_row_idx;
+        uint32_t row_idx;
+    };
+
+    MissRef  misses[64]{};
+    uint32_t num_misses       = 0u;
+    uint32_t num_unique_pages = 0u;
+    uint32_t pages_completed  = 0u;
+    uint32_t cache_hits       = 0u;
+    uint32_t batch_m          = 0u;
+    bool     in_flight        = false;
+    float    (*out_rows)[16u][128u] = nullptr;
+};
+
 class EngramReader {
 public:
     EngramReader() noexcept = default;
@@ -171,6 +191,26 @@ public:
                          uint32_t out_next_ctx[2] = nullptr,
                          EngramFetchStats* out_stats = nullptr,
                          std::string* err = nullptr);
+
+    // M1E Slice 2: Non-blocking split of fetch_batch() for Core-0 GPU Layer-0 overlap.
+    // begin_fetch_batch() serves all CLOCK hits immediately and submits READ_FIXED SQEs without blocking.
+    // If state->in_flight == false on return, all rows are already unpacked in out_rows!
+    Q4Status begin_fetch_batch(UringPool& pool,
+                               const uint32_t* token_ids,
+                               uint32_t batch_m,
+                               const uint32_t prev_ctx[2],
+                               float out_rows[kRebarMaxM][16u][128u],
+                               EngramAsyncFetchState* state,
+                               uint32_t out_next_ctx[2] = nullptr,
+                               EngramFetchStats* out_stats = nullptr,
+                               std::string* err = nullptr);
+
+    // Non-blocking poll of in-flight READ_FIXED pages; unpacks & inserts into CLOCK cache once complete.
+    Q4Status poll_fetch_batch(UringPool& pool,
+                              EngramAsyncFetchState* state,
+                              bool* out_done,
+                              EngramFetchStats* out_stats = nullptr,
+                              std::string* err = nullptr);
 
 private:
     int fd_ = -1;

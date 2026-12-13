@@ -78,4 +78,39 @@ float dot32_pk_f16(uvec4 p, f16vec2 scl_x16, f16vec2 xv[16]) {
     return fma(float(b1.x) + float(b1.y), float(scl_x16.y), acc);
 }
 
+// Fast DenormPreserve-16 raw bit-placed e2m1 pair (value * 2^-14, zero multiply).
+// Caller pre-scales xv by 64.0 (2^6) and widens final FP32 dot by 16.0 (2^4) with scl_x16 (2^4)
+// -> total factor 2^6 * 2^4 * 2^4 = 2^14 exact, 0-ULP safe for |x| <= 1023 & e4m3 <= 448.
+f16vec2 unpack_2_e2m1_raw(uint b) {
+    uint h = ((b & 0x07u) << 9) | ((b & 0x08u) << 12) | ((b & 0x70u) << 21) | ((b & 0x80u) << 24);
+    return unpackFloat2x16(h);
+}
+
+// Fast 32-weight NVFP4 dot: xv pre-scaled by 64.0 (2^6), scl_x16 = scale*16 (2^4), * 16.0 (2^4) in FP32.
+float dot32_pk_f16_fast(uvec4 p, uint scl_u16, f16vec2 xv[16]) {
+    f16vec2 b0 = f16vec2(float16_t(0.0));
+    f16vec2 b1 = f16vec2(float16_t(0.0));
+    b0 = fma(unpack_2_e2m1_raw(p.x),        xv[0],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.x >> 8),   xv[1],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.x >> 16),  xv[2],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.x >> 24),  xv[3],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.y),        xv[4],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.y >> 8),   xv[5],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.y >> 16),  xv[6],  b0);
+    b0 = fma(unpack_2_e2m1_raw(p.y >> 24),  xv[7],  b0);
+
+    b1 = fma(unpack_2_e2m1_raw(p.z),        xv[8],  b1);
+    b1 = fma(unpack_2_e2m1_raw(p.z >> 8),   xv[9],  b1);
+    b1 = fma(unpack_2_e2m1_raw(p.z >> 16),  xv[10], b1);
+    b1 = fma(unpack_2_e2m1_raw(p.z >> 24),  xv[11], b1);
+    b1 = fma(unpack_2_e2m1_raw(p.w),        xv[12], b1);
+    b1 = fma(unpack_2_e2m1_raw(p.w >> 8),   xv[13], b1);
+    b1 = fma(unpack_2_e2m1_raw(p.w >> 16),  xv[14], b1);
+    b1 = fma(unpack_2_e2m1_raw(p.w >> 24),  xv[15], b1);
+
+    f16vec2 scl_x16 = unpack_2_e4m3_scale_x16(scl_u16);
+    float acc = (float(b0.x) + float(b0.y)) * float(scl_x16.x);
+    return fma(float(b1.x) + float(b1.y), float(scl_x16.y), acc) * 16.0;
+}
+
 #endif

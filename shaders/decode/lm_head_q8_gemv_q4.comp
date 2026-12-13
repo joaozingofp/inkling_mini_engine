@@ -6,13 +6,14 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Milestone 1D Shader 3.4: lm_head_q8_gemv_q4.comp
+// Milestone 1D/1E Shader 3.4: lm_head_q8_gemv_q4.comp
 // - Planar Q8_0_BLK32 LM Head GEMV for V=248,320, H=2,048 (515.3 MiB).
-// - WG=(128,1,1) = 4 Wave32s/WG (1 Wave32 per vocab row -> 4 rows/WG, grid=(62080, M, 1)).
-// - 0 B LDS, <= 48 VGPRs, 16 waves/SIMD32, >= 200 GB/s cold GDDR6 roofline!
-// - For H=2048 (64 blocks of 32 int8s), each of the 32 lanes handles exactly 2 Q8_0 blocks
-//   (4x global_load_b128 + 2x FP16 scales) completely unrolled with zero loop overhead.
+// - WG=(128,1,1) = 4 Wave32s/WG (1 Wave32 per vocab row -> 4 rows/WG).
+// - SPEC_M in {1,2,3}: grid=(62080, 1, 1) reads the 515 MiB Q8_0 matrix ONCE across all SPEC_M tokens!
+// - SPEC_M == 0: dynamic fallback grid=(62080, M, 1) for M=4 / legacy callers.
+// - 0 B LDS, <= 64 VGPRs, 16 waves/SIMD32, >= 200 GB/s cold GDDR6 roofline!
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_M = 0u;
 
 #define LM_HEAD_FLAG_X_IS_FP16 (1u << 0)
 
@@ -79,9 +80,6 @@ void main() {
     uint wave_id = tid >> 5;   // 0..3
     uint lane    = tid & 31u;  // 0..31
     uint row     = gl_WorkGroupID.x * 4u + wave_id;
-    uint m       = gl_WorkGroupID.y;
-
-    if (row >= pc.vocab_size || m >= pc.active_m) return;
 
     uint num_blocks   = pc.hidden_dim >> 5; // 64 for H=2048
     uint w_row_u4     = row * (pc.hidden_dim >> 4); // row * 128 uvec4
@@ -90,6 +88,106 @@ void main() {
     Uvec4RO w_q8  = Uvec4RO(pc.w_q8_addr);
     F16RO   w_scl = F16RO(pc.w_scl_fp16_addr);
     bool    x_f16 = (pc.flags & LM_HEAD_FLAG_X_IS_FP16) != 0u;
+
+    if (SPEC_M >= 2u) {
+        if (row >= pc.vocab_size) return;
+        const uint M_CNT = (SPEC_M == 2u) ? 2u : 3u;
+        float acc[M_CNT];
+        [[unroll]] for (uint m = 0u; m < M_CNT; ++m) acc[m] = 0.0;
+
+        if (num_blocks == 64u) {
+            uint b0 = lane;
+            uint b1 = lane + 32u;
+
+            // Block b0: load 32 int8 weights + FP16 scale ONCE, reuse across all SPEC_M tokens
+            uvec4 w0_lo = w_q8.data[w_row_u4 + b0 * 2u + 0u];
+            uvec4 w0_hi = w_q8.data[w_row_u4 + b0 * 2u + 1u];
+            float s0    = float(w_scl.data[scl_row_base + b0]);
+
+            if (!x_f16) {
+                Vec4RO x32 = Vec4RO(pc.x_addr);
+                uint x_stride_v4 = pc.hidden_dim >> 2;
+                [[unroll]] for (uint m = 0u; m < M_CNT; ++m) {
+                    uint x_row_v4 = m * x_stride_v4;
+                    float d0 = dot16_i8_x_f32(w0_lo, x32, x_row_v4 + b0 * 8u + 0u)
+                             + dot16_i8_x_f32(w0_hi, x32, x_row_v4 + b0 * 8u + 4u);
+                    acc[m] = d0 * s0;
+                }
+            } else {
+                Uvec4RO x16 = Uvec4RO(pc.x_addr);
+                uint x_stride_u4 = pc.hidden_dim >> 3;
+                [[unroll]] for (uint m = 0u; m < M_CNT; ++m) {
+                    uint x_row_u4 = m * x_stride_u4;
+                    float d0 = dot16_i8_x_f16(w0_lo, x16, x_row_u4 + b0 * 4u + 0u)
+                             + dot16_i8_x_f16(w0_hi, x16, x_row_u4 + b0 * 4u + 2u);
+                    acc[m] = d0 * s0;
+                }
+            }
+
+            // Block b1: load 32 int8 weights + FP16 scale ONCE, reuse across all SPEC_M tokens (0-ULP fma!)
+            uvec4 w1_lo = w_q8.data[w_row_u4 + b1 * 2u + 0u];
+            uvec4 w1_hi = w_q8.data[w_row_u4 + b1 * 2u + 1u];
+            float s1    = float(w_scl.data[scl_row_base + b1]);
+
+            if (!x_f16) {
+                Vec4RO x32 = Vec4RO(pc.x_addr);
+                uint x_stride_v4 = pc.hidden_dim >> 2;
+                [[unroll]] for (uint m = 0u; m < M_CNT; ++m) {
+                    uint x_row_v4 = m * x_stride_v4;
+                    float d1 = dot16_i8_x_f32(w1_lo, x32, x_row_v4 + b1 * 8u + 0u)
+                             + dot16_i8_x_f32(w1_hi, x32, x_row_v4 + b1 * 8u + 4u);
+                    acc[m] = fma(d1, s1, acc[m]);
+                }
+            } else {
+                Uvec4RO x16 = Uvec4RO(pc.x_addr);
+                uint x_stride_u4 = pc.hidden_dim >> 3;
+                [[unroll]] for (uint m = 0u; m < M_CNT; ++m) {
+                    uint x_row_u4 = m * x_stride_u4;
+                    float d1 = dot16_i8_x_f16(w1_lo, x16, x_row_u4 + b1 * 4u + 0u)
+                             + dot16_i8_x_f16(w1_hi, x16, x_row_u4 + b1 * 4u + 2u);
+                    acc[m] = fma(d1, s1, acc[m]);
+                }
+            }
+        } else {
+            for (uint b = lane; b < num_blocks; b += 32u) {
+                uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+                uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+                float sc   = float(w_scl.data[scl_row_base + b]);
+                if (!x_f16) {
+                    Vec4RO x32 = Vec4RO(pc.x_addr);
+                    uint x_stride_v4 = pc.hidden_dim >> 2;
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) {
+                        uint x_row_v4 = m * x_stride_v4;
+                        float d = dot16_i8_x_f32(w_lo, x32, x_row_v4 + b * 8u + 0u)
+                                + dot16_i8_x_f32(w_hi, x32, x_row_v4 + b * 8u + 4u);
+                        acc[m] = fma(d, sc, acc[m]);
+                    }
+                } else {
+                    Uvec4RO x16 = Uvec4RO(pc.x_addr);
+                    uint x_stride_u4 = pc.hidden_dim >> 3;
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) {
+                        uint x_row_u4 = m * x_stride_u4;
+                        float d = dot16_i8_x_f16(w_lo, x16, x_row_u4 + b * 4u + 0u)
+                                + dot16_i8_x_f16(w_hi, x16, x_row_u4 + b * 4u + 2u);
+                        acc[m] = fma(d, sc, acc[m]);
+                    }
+                }
+            }
+        }
+
+        F32WO logits_wo = F32WO(pc.logits_out_addr);
+        [[unroll]] for (uint m = 0u; m < M_CNT; ++m) {
+            float logit = subgroupAdd(acc[m]);
+            if (lane == 0u) {
+                logits_wo.data[m * pc.vocab_size + row] = logit;
+            }
+        }
+        return;
+    }
+
+    // SPEC_M == 1 (exact M=1 hot path) or SPEC_M == 0 (dynamic grid.y = active_m for M=4 / legacy)
+    uint m = (SPEC_M == 1u) ? 0u : gl_WorkGroupID.y;
+    if (row >= pc.vocab_size || (SPEC_M == 0u && m >= pc.active_m)) return;
 
     float acc = 0.0;
 

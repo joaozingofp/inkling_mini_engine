@@ -1,0 +1,134 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "nvfp4_unpack.glslh"
+
+// Milestone 1E Slice 4.5: Fused Full-GPU HC W_up [8192, 256] NVFP4 + Sigmoid + 4-Stream COMBINE_WUP
+// - WG=(128,1,1) = 4 Wave32s/WG, grid=(256,1,1) = 2 hidden dims (d0, d1) per Wave32 (1024 waves = 16 waves/SIMD32!).
+// - Reuses z256 across both d0 and d1 (2x less z256 traffic) + 2x W_up DRAM MLP, 0 B LDS, <= 64 VGPR, 16 waves!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_M = 0u; // 0 = dynamic pc.active_m, 1..3 = specialized Tiny-GEMM
+
+#define HC_WUP_COMBINE_FLAG_OUT_FP16        (1u << 0)
+#define HC_WUP_COMBINE_FLAG_MIRROR_TO_REBAR (1u << 1)
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO {
+    uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16RO {
+    uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16WO {
+    float16_t data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t z256_addr;         // +0x00: [M, 256] FP32 hc_z256
+    uint64_t w_nib_addr;        // +0x08: [8192, 128] planar NVFP4 e2m1 nibbles (W_up)
+    uint64_t w_scl_addr;        // +0x10: [8192, 16] planar e4m3fn uint8 scales (W_up)
+    uint64_t h_norm_addr;       // +0x18: [M, 4, 2048] FP32 hc_norm(X)
+    uint64_t mixed_out_addr;    // +0x20: [M, 2048] FP32 (or FP16 if OUT_FP16)
+    uint64_t rebar_mirror_addr; // +0x28: optional m_rebar.gpu_to_cpu_x BDA (MIRROR_TO_REBAR)
+    uint     active_m;          // +0x30: 1..4
+    uint     k_dim;             // +0x34: 256
+    uint     hidden_dim;        // +0x38: 2048
+    float    tensor_scale;      // +0x3C: W_up Tier-1 FP32 scale
+    uint     flags;             // +0x40: Q4HcWupCombineFlags
+    uint     pad0;              // +0x44: 0
+} pc;
+
+void load_z32_x64(uint m, uint k_off, out f16vec2 xv[16]) {
+    Vec4RO z32 = Vec4RO(pc.z256_addr);
+    uint base = (m * pc.k_dim + k_off) >> 2;
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        vec4 v = z32.data[base + j] * 64.0;
+        xv[j * 2u + 0u] = f16vec2(float16_t(v.x), float16_t(v.y));
+        xv[j * 2u + 1u] = f16vec2(float16_t(v.z), float16_t(v.w));
+    }
+}
+
+void finish_combine_store(uint m, uint d, uint lane, float acc,
+                          F32RO hn_ro, bool out_f16, bool mirror) {
+    acc += subgroupShuffleXor(acc, 1u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 4u);
+
+    float wup = 1.0 / (1.0 + exp(-(acc * pc.tensor_scale)));
+    float w0 = subgroupShuffle(wup, 0u);
+    float w1 = subgroupShuffle(wup, 8u);
+    float w2 = subgroupShuffle(wup, 16u);
+    float w3 = subgroupShuffle(wup, 24u);
+
+    if (lane == 0u) {
+        uint mb = m * (4u * pc.hidden_dim);
+        float c = 0.0;
+        c = fma(w0, hn_ro.data[mb + 0u * pc.hidden_dim + d], c);
+        c = fma(w1, hn_ro.data[mb + 1u * pc.hidden_dim + d], c);
+        c = fma(w2, hn_ro.data[mb + 2u * pc.hidden_dim + d], c);
+        c = fma(w3, hn_ro.data[mb + 3u * pc.hidden_dim + d], c);
+        float mixed = c * 0.25;
+
+        uint out_idx = m * pc.hidden_dim + d;
+        if (out_f16) {
+            F16WO(pc.mixed_out_addr).data[out_idx] = float16_t(mixed);
+        } else {
+            F32WO(pc.mixed_out_addr).data[out_idx] = mixed;
+        }
+        if (mirror) {
+            F32WO(pc.rebar_mirror_addr).data[out_idx] = mixed;
+        }
+    }
+}
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5;   // 0..3
+    uint lane    = tid & 31u;  // 0..31
+    uint d0      = (gl_WorkGroupID.x * 4u + wave_id) * 2u;
+    uint d1      = d0 + 1u;
+    if (d0 >= pc.hidden_dim) return;
+
+    uint s      = lane >> 3;    // 0..3 (HC stream)
+    uint k_blk  = lane & 7u;    // 0..7 (8 x 32 = 256 K-elements)
+    uint k_v4   = pc.k_dim >> 5;
+    uint wb0    = (s * pc.hidden_dim + d0) * k_v4 + k_blk;
+    uint wb1    = (s * pc.hidden_dim + d1) * k_v4 + k_blk;
+
+    // Issue BOTH d0 and d1 W_up loads back-to-back (2x DRAM MLP!)
+    uvec4 p0 = Uvec4RO(pc.w_nib_addr).data[wb0];
+    uint  r0 = uint(U16RO(pc.w_scl_addr).data[wb0]);
+    uvec4 p1 = Uvec4RO(pc.w_nib_addr).data[wb1];
+    uint  r1 = uint(U16RO(pc.w_scl_addr).data[wb1]);
+
+    F32RO hn_ro  = F32RO(pc.h_norm_addr);
+    bool out_f16 = (pc.flags & HC_WUP_COMBINE_FLAG_OUT_FP16) != 0u;
+    bool mirror  = ((pc.flags & HC_WUP_COMBINE_FLAG_MIRROR_TO_REBAR) != 0u) && (pc.rebar_mirror_addr != 0ul);
+    uint k_off   = k_blk * 32u;
+
+    uint m_limit = (SPEC_M > 0u) ? SPEC_M : pc.active_m;
+    for (uint m = 0u; m < m_limit; ++m) {
+        f16vec2 xv[16];
+        load_z32_x64(m, k_off, xv);
+        float a0 = dot32_pk_f16_fast(p0, r0, xv);
+        float a1 = dot32_pk_f16_fast(p1, r1, xv);
+        finish_combine_store(m, d0, lane, a0, hn_ro, out_f16, mirror);
+        finish_combine_store(m, d1, lane, a1, hn_ro, out_f16, mirror);
+    }
+}
