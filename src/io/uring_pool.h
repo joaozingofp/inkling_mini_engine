@@ -30,10 +30,22 @@ enum class MemlockMode : uint8_t {
 
 struct UringPoolConfig {
     uint32_t num_slices = 1u;
-    size_t   slice_bytes = 64ULL * 1024ULL * 1024ULL; // <= 1 GiB each
+    size_t   slice_bytes = 64ULL * 1024ULL * 1024ULL; // <= 1 GiB each (single-format mode)
     Q4ExpertFormatId slot_format = Q4ExpertFormatId::Q3_SYM_E4M3;
     bool     prefer_hugetlb = true;
     bool     init_rings = true;
+    // Milestone 1F: Dual-format RAM pool (4.5-bpw + 3.5-bpw)
+    bool     dual_format   = false;
+    uint32_t num_slots_4p5 = 0u; // kSlot4p5Bytes = 1,773,568 B (<= 605 slots / 1 GiB slice)
+    uint32_t num_slots_3p5 = 0u; // kSlot3p5Bytes = 1,384,448 B (<= 775 slots / 1 GiB slice)
+};
+
+struct UringPoolSlicePlan {
+    Q4ExpertFormatId format         = Q4ExpertFormatId::Q3_SYM_E4M3;
+    uint32_t         slot_bytes     = kSlot3p5Bytes;
+    uint32_t         capacity_slots = 0u;
+    size_t           alloc_bytes    = 0u; // align_up(capacity_slots * slot_bytes, 2 MiB), <= 1 GiB
+    uint32_t         first_slot_idx = 0u;
 };
 
 struct UringPoolSlice {
@@ -41,6 +53,9 @@ struct UringPoolSlice {
     size_t bytes = 0;
     bool   is_hugetlb = false; // true = mmap(MAP_HUGETLB), false = posix_memalign(2 MiB)+MADV_HUGEPAGE
     uint32_t capacity_slots = 0;
+    Q4ExpertFormatId format = Q4ExpertFormatId::Q3_SYM_E4M3;
+    uint32_t slot_bytes     = kSlot3p5Bytes;
+    uint32_t first_slot_idx = 0u;
 };
 
 // 1 GiB-sliced MAP_HUGETLB (with non-mlock THP fallback) + dual SQPOLL=off io_uring rings.
@@ -57,17 +72,38 @@ public:
     void shutdown() noexcept;
 
     bool is_initialized() const noexcept { return initialized_; }
+    bool is_dual_format() const noexcept { return dual_format_; }
     MemlockMode memlock_mode() const noexcept { return memlock_mode_; }
     uint64_t rlimit_memlock_bytes() const noexcept { return rlimit_memlock_bytes_; }
     uint32_t num_slices() const noexcept { return static_cast<uint32_t>(slices_.size()); }
     uint32_t total_slot_capacity() const noexcept { return total_slots_; }
+    uint32_t num_slots_4p5() const noexcept { return num_slots_4p5_; }
+    uint32_t num_slots_3p5() const noexcept { return num_slots_3p5_; }
+    uint64_t total_pool_bytes() const noexcept { return total_pool_bytes_; }
     uint32_t slots_per_full_slice() const noexcept {
         return (slot_format_ == Q4ExpertFormatId::NVFP4_4_5BPW) ? kSlots4p5Per1GiBSlice : kSlots3p5Per1GiBSlice;
     }
 
-    // O(1) slot pointer resolution across 1 GiB slices (returns nullptr if out of bounds).
-    void* slot_ptr(uint32_t global_slot_idx) const noexcept;
+    // Plans tightly-sized <= 1 GiB slices for dual-format (4.5-bpw + 3.5-bpw) RAM pools.
+    static std::vector<UringPoolSlicePlan> plan_dual_format_slices(uint32_t num_slots_4p5,
+                                                                   uint32_t num_slots_3p5) noexcept;
+
+    // O(1) slot pointer resolution across 1 GiB slices (works for both single- and dual-format).
+    void* slot_ptr(uint32_t ram_slot_idx) const noexcept;
+    Q4ExpertFormatId slot_format_of(uint32_t ram_slot_idx) const noexcept;
+    uint32_t slot_bytes_of(uint32_t ram_slot_idx) const noexcept;
+    bool resolve_slot_location(uint32_t ram_slot_idx,
+                               uint32_t* out_slice_idx,
+                               size_t* out_slice_offset,
+                               uint32_t* out_slot_bytes) const noexcept;
     const UringPoolSlice& slice(uint32_t idx) const noexcept { return slices_[idx]; }
+
+    // Synchronous READ_FIXED helper directly into a pool slot (uses registered slice iovec under
+    // FULL_SLICES, or bounces via bulk stage 0 under STOCK_8MIB).
+    Q4Status read_slot_fixed(int fd,
+                             uint64_t file_offset,
+                             uint32_t ram_slot_idx,
+                             std::string* err = nullptr);
 
     // Dual io_uring rings (SQPOLL=off, SINGLE_ISSUER | DEFER_TASKRUN per DEAD_ENDS #27).
     bool rings_initialized() const noexcept { return rings_ready_; }
@@ -105,12 +141,16 @@ public:
 
 private:
     bool initialized_ = false;
+    bool dual_format_ = false;
     bool rings_ready_ = false;
     MemlockMode memlock_mode_ = MemlockMode::STOCK_8MIB;
     uint64_t rlimit_memlock_bytes_ = 0;
     Q4ExpertFormatId slot_format_ = Q4ExpertFormatId::Q3_SYM_E4M3;
     uint32_t slot_bytes_ = kSlot3p5Bytes;
     uint32_t total_slots_ = 0;
+    uint32_t num_slots_4p5_ = 0;
+    uint32_t num_slots_3p5_ = 0;
+    uint64_t total_pool_bytes_ = 0;
 
     std::vector<UringPoolSlice> slices_;
 

@@ -48,7 +48,16 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
-
+from probe_int_hybrid_kld import (
+    ClipDiagnostics,
+    HybridRecipe,
+    PRESET_RECIPES,
+    compute_weight_budget,
+    fake_quant_activation,
+    load_hot_experts,
+    print_clip_diagnostics,
+    quantize_layer_tensors,
+)
 import numpy as np
 
 # ---------------------------------------------------------------------------
@@ -1317,6 +1326,45 @@ def _materialize_nonpersistent_buffers(mod, config_candidates: Sequence[Any], de
                 mod.register_buffer(bname, fresh_bufs[bname].to(device), persistent=False)
 
 
+def _attach_layer_act_quant_hooks(layer, recipe: Optional[HybridRecipe]) -> List[Any]:
+    """Attach temporary activation fake-quant pre-hooks on a single resident layer."""
+    if recipe is None or (recipe.act_quant == "none" and recipe.expert_act_quant == "none"):
+        return []
+    import torch  # type: ignore
+    import torch.nn as nn  # type: ignore
+
+    handles: List[Any] = []
+    for sub_name, sub_mod in layer.named_modules():
+        low = sub_name.lower()
+        if isinstance(sub_mod, nn.Linear):
+            is_routed = ("expert" in low) and ("shared" not in low)
+            fmt = recipe.expert_act_quant if (is_routed and recipe.expert_act_quant != "none") else recipe.act_quant
+            if fmt and fmt != "none":
+                def _make_lin_hook(act_fmt: str):
+                    def _pre(_m, inp):
+                        if not inp or not torch.is_tensor(inp[0]):
+                            return inp
+                        return (fake_quant_activation(inp[0], act_fmt),) + inp[1:]
+                    return _pre
+                handles.append(sub_mod.register_forward_pre_hook(_make_lin_hook(fmt)))
+        else:
+            fused_3d = any(
+                p.ndim == 3 and any(k in pn.lower() for k in ("gate_up", "down", "w1", "w2", "w3"))
+                for pn, p in sub_mod.named_parameters(recurse=False)
+            )
+            if fused_3d:
+                fmt = recipe.expert_act_quant if recipe.expert_act_quant != "none" else recipe.act_quant
+                if fmt and fmt != "none":
+                    def _make_moe_hook(act_fmt: str):
+                        def _pre(_m, inp):
+                            if not inp or not torch.is_tensor(inp[0]):
+                                return inp
+                            return (fake_quant_activation(inp[0], act_fmt),) + inp[1:]
+                        return _pre
+                    handles.append(sub_mod.register_forward_pre_hook(_make_moe_hook(fmt)))
+    return handles
+
+
 def _load_module_weights_from_store(
     mod,
     mod_prefix: str,
@@ -1329,6 +1377,10 @@ def _load_module_weights_from_store(
     fake_quant_mode: str = "none",
     nvfp4_two_level: bool = True,
     fq_stats: Optional[Dict[str, Tuple[int, int]]] = None,
+    int_hybrid_recipe: Optional[HybridRecipe] = None,
+    hot_expert_set: Optional[Set[Tuple[int, int]]] = None,
+    clip_diags: Optional[Dict[str, ClipDiagnostics]] = None,
+    hybrid_fmt_params: Optional[Dict[str, int]] = None,
 ) -> Tuple[Set[Path], int]:
     """
     Loads all parameters and persistent buffers of `mod` from `store` using `get_slice`,
@@ -1365,23 +1417,47 @@ def _load_module_weights_from_store(
     loaded, touched_shards = store.load_tensors(needed_keys, cast_dtype=compute_dtype)
 
     state_dict = {}
-    for local_name, fkey in local_to_full.items():
-        if fkey in loaded:
-            t = loaded.pop(fkey)
-            action = classify_tensor_for_fake_quant(fkey, t, fake_quant_mode)
-            if action in ("nvfp4_routed", "nvfp4_hc", "nvfp4_dense"):
-                t = fake_quant_nvfp4_tensor(t, two_level=nvfp4_two_level)
-                if fq_stats is not None:
-                    cnt, ne = fq_stats.get(action, (0, 0))
-                    fq_stats[action] = (cnt + 1, ne + int(t.numel()))
-            elif action == "q8_0_lm_head":
-                t = fake_quant_q8_0_blk32_tensor(t)
-                if fq_stats is not None:
-                    cnt, ne = fq_stats.get(action, (0, 0))
-                    fq_stats[action] = (cnt + 1, ne + int(t.numel()))
-            if run_device.type != "cpu":
-                t = t.to(run_device, non_blocking=False)
-            state_dict[local_name] = t
+    if int_hybrid_recipe is not None:
+        raw_tensors: Dict[str, Any] = {}
+        for local_name, fkey in local_to_full.items():
+            if fkey in loaded:
+                raw_tensors[fkey] = loaded.pop(fkey)
+        q_tensors, fmt_params = quantize_layer_tensors(
+            layer_id=layer_idx if layer_idx is not None else -1,
+            tensors=raw_tensors,
+            recipe=int_hybrid_recipe,
+            hot_expert_set=hot_expert_set,
+            clip_diags=clip_diags,
+            strict_coverage=True,
+        )
+        if hybrid_fmt_params is not None:
+            for fn, cnt in fmt_params.items():
+                hybrid_fmt_params[fn] = hybrid_fmt_params.get(fn, 0) + cnt
+        for local_name, fkey in local_to_full.items():
+            if fkey in q_tensors:
+                t = q_tensors.pop(fkey)
+                if run_device.type != "cpu":
+                    t = t.to(run_device, non_blocking=False)
+                state_dict[local_name] = t
+        del raw_tensors, q_tensors
+    else:
+        for local_name, fkey in local_to_full.items():
+            if fkey in loaded:
+                t = loaded.pop(fkey)
+                action = classify_tensor_for_fake_quant(fkey, t, fake_quant_mode)
+                if action in ("nvfp4_routed", "nvfp4_hc", "nvfp4_dense"):
+                    t = fake_quant_nvfp4_tensor(t, two_level=nvfp4_two_level)
+                    if fq_stats is not None:
+                        cnt, ne = fq_stats.get(action, (0, 0))
+                        fq_stats[action] = (cnt + 1, ne + int(t.numel()))
+                elif action == "q8_0_lm_head":
+                    t = fake_quant_q8_0_blk32_tensor(t)
+                    if fq_stats is not None:
+                        cnt, ne = fq_stats.get(action, (0, 0))
+                        fq_stats[action] = (cnt + 1, ne + int(t.numel()))
+                if run_device.type != "cpu":
+                    t = t.to(run_device, non_blocking=False)
+                state_dict[local_name] = t
 
     mod.load_state_dict(state_dict, strict=False, assign=True)
     del state_dict, loaded
@@ -1474,6 +1550,8 @@ def _stream_layer_major_bf16(
     only_slice: Optional[str] = None,
     fake_quant_mode: str = "none",
     nvfp4_scale_mode: str = "two-level",
+    int_hybrid_recipe: Optional[HybridRecipe] = None,
+    hot_expert_set: Optional[Set[Tuple[int, int]]] = None,
 ) -> None:
     """
     Core Layer-Major Safetensors BF16 Streamer.
@@ -1498,6 +1576,8 @@ def _stream_layer_major_bf16(
     out_np_dtype = np.float16 if dtype_code == DTYPE_FP16 else np.float32
     nvfp4_two_level = (nvfp4_scale_mode == "two-level")
     fq_stats: Dict[str, Tuple[int, int]] = {}
+    clip_diags: Dict[str, ClipDiagnostics] = {}
+    hybrid_fmt_params: Dict[str, int] = {}
 
     lang_prefix, lang_model, lm_head_prefix, lm_head, final_mods = _locate_model_components(model)
     layers = lang_model.layers
@@ -1505,7 +1585,10 @@ def _stream_layer_major_bf16(
 
     m0 = read_linux_mem_mib()
     sl_desc = ",".join(sl["name"] for sl in slices_info) if only_slice else f"ALL({len(slices_info)})"
-    fq_desc = f"{fake_quant_mode}({nvfp4_scale_mode})" if fake_quant_mode != "none" else "none"
+    if int_hybrid_recipe is not None:
+        fq_desc = f"int_hybrid:{int_hybrid_recipe.name}"
+    else:
+        fq_desc = f"{fake_quant_mode}({nvfp4_scale_mode})" if fake_quant_mode != "none" else "none"
     print(
         f"[bf16-stream] Model skeleton ready: {num_layers} layers | prefix={lang_prefix!r} | "
         f"slices={sl_desc} ({num_eval} pos) | fake_quant={fq_desc} | "
@@ -1748,21 +1831,30 @@ def _stream_layer_major_bf16(
             fake_quant_mode=fake_quant_mode,
             nvfp4_two_level=nvfp4_two_level,
             fq_stats=fq_stats,
+            int_hybrid_recipe=int_hybrid_recipe,
+            hot_expert_set=hot_expert_set,
+            clip_diags=clip_diags,
+            hybrid_fmt_params=hybrid_fmt_params,
         )
 
         # Execute ALL slices through Layer L while it is resident
-        with torch.no_grad():
-            for s_idx in range(len(slice_hidden)):
-                r_args, a_kw = slice_layer_aux[s_idx][li]
-                h_in = slice_hidden[s_idx].to(run_device, dtype=compute_dtype)
-                r_args_d = _move_tree(r_args, run_device)
-                a_kw_d = _move_tree(a_kw, run_device)
-                out = layer(h_in, *r_args_d, **a_kw_d)
-                h_out = out[0] if isinstance(out, tuple) else out
-                slice_hidden[s_idx] = h_out.detach().to("cpu")
-                # Free per-slice layer aux immediately once consumed
-                slice_layer_aux[s_idx][li] = ((), {})
-                del h_in, r_args_d, a_kw_d, out, h_out
+        act_hooks = _attach_layer_act_quant_hooks(layer, int_hybrid_recipe)
+        try:
+            with torch.no_grad():
+                for s_idx in range(len(slice_hidden)):
+                    r_args, a_kw = slice_layer_aux[s_idx][li]
+                    h_in = slice_hidden[s_idx].to(run_device, dtype=compute_dtype)
+                    r_args_d = _move_tree(r_args, run_device)
+                    a_kw_d = _move_tree(a_kw, run_device)
+                    out = layer(h_in, *r_args_d, **a_kw_d)
+                    h_out = out[0] if isinstance(out, tuple) else out
+                    slice_hidden[s_idx] = h_out.detach().to("cpu")
+                    # Free per-slice layer aux immediately once consumed
+                    slice_layer_aux[s_idx][li] = ((), {})
+                    del h_in, r_args_d, a_kw_d, out, h_out
+        finally:
+            for h in act_hooks:
+                h.remove()
 
         # Record any sliced Engram fetches for logging
         engram_note = ""
@@ -1806,6 +1898,10 @@ def _stream_layer_major_bf16(
             fake_quant_mode=fake_quant_mode,
             nvfp4_two_level=nvfp4_two_level,
             fq_stats=fq_stats,
+            int_hybrid_recipe=int_hybrid_recipe,
+            hot_expert_set=hot_expert_set,
+            clip_diags=clip_diags,
+            hybrid_fmt_params=hybrid_fmt_params,
         )
         with torch.no_grad():
             for s_idx in range(len(slice_hidden)):
@@ -1829,6 +1925,10 @@ def _stream_layer_major_bf16(
         fake_quant_mode=fake_quant_mode,
         nvfp4_two_level=nvfp4_two_level,
         fq_stats=fq_stats,
+        int_hybrid_recipe=int_hybrid_recipe,
+        hot_expert_set=hot_expert_set,
+        clip_diags=clip_diags,
+        hybrid_fmt_params=hybrid_fmt_params,
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1885,6 +1985,11 @@ def _stream_layer_major_bf16(
             f"{k}:{cnt}t/{ne/1e6:.1f}M" for k, (cnt, ne) in sorted(fq_stats.items())
         )
         print(f"[bf16-stream] Fake-quant summary ({fq_desc}): {stat_str}", flush=True)
+    if hybrid_fmt_params:
+        h_str = ", ".join(f"{k}:{v/1e6:.1f}M" for k, v in sorted(hybrid_fmt_params.items()))
+        print(f"[bf16-stream] INT-hybrid format params ({fq_desc}): {h_str}", flush=True)
+        if clip_diags:
+            print_clip_diagnostics(clip_diags)
     print(
         f"[bf16-stream] DONE -> {out_path} ({done} pos) | "
         f"Peak RSS (VmHWM)={mf['hwm_mib']:.1f} MiB | SwapDelta={swap_delta:+.1f} MiB",
@@ -1910,6 +2015,8 @@ def _dump_hf_bf16_layer_major(
     only_slice: Optional[str] = None,
     fake_quant_mode: str = "none",
     nvfp4_scale_mode: str = "two-level",
+    int_hybrid_recipe: Optional[HybridRecipe] = None,
+    hot_expert_set: Optional[Set[Tuple[int, int]]] = None,
 ) -> None:
     """
     Entrypoint for `--backend hf`: instantiates the Hugging Face Qwen4 skeleton on
@@ -1966,6 +2073,8 @@ def _dump_hf_bf16_layer_major(
         only_slice=only_slice,
         fake_quant_mode=fake_quant_mode,
         nvfp4_scale_mode=nvfp4_scale_mode,
+        int_hybrid_recipe=int_hybrid_recipe,
+        hot_expert_set=hot_expert_set,
     )
 
 
@@ -2183,7 +2292,14 @@ def cmd_dump_bf16(args: argparse.Namespace) -> None:
     manifest, tokens, _ = load_bundle(Path(args.bundle))
     dtype_code = DTYPE_FP32 if args.fp32 else DTYPE_FP16
     out_path = Path(args.out)
-
+    int_hybrid_recipe: Optional[HybridRecipe] = None
+    hot_expert_set: Optional[Set[Tuple[int, int]]] = None
+    if args.int_hybrid_json:
+        int_hybrid_recipe = HybridRecipe(**json.loads(Path(args.int_hybrid_json).read_text(encoding="utf-8")))
+    elif args.int_hybrid_recipe:
+        int_hybrid_recipe = PRESET_RECIPES[args.int_hybrid_recipe]
+    if args.expert_rank:
+        hot_expert_set = load_hot_experts(args.expert_rank, args.hot_expert_k)
     if args.backend == "hf":
         if args.device_map:
             print(
@@ -2208,6 +2324,8 @@ def cmd_dump_bf16(args: argparse.Namespace) -> None:
             only_slice=args.only_slice,
             fake_quant_mode=args.fake_quant,
             nvfp4_scale_mode=args.nvfp4_scale_mode,
+            int_hybrid_recipe=int_hybrid_recipe,
+            hot_expert_set=hot_expert_set,
         )
     elif args.backend == "gguf":
         _dump_llama_cpp_python(
@@ -3047,6 +3165,31 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["two-level", "unscaled"],
         default="two-level",
         help="NVFP4 block scale mode: two-level (per-tensor scale + e4m3fn) or unscaled (tensor_scale=1.0)",
+    )
+    p_ref.add_argument(
+        "--int-hybrid-recipe",
+        type=str,
+        default=None,
+        choices=sorted(PRESET_RECIPES.keys()),
+        help="Run layer-major INT8/INT4/INT2 hybrid fake-quant instead of raw BF16",
+    )
+    p_ref.add_argument(
+        "--int-hybrid-json",
+        type=str,
+        default=None,
+        help="Path to a single HybridRecipe JSON dict (overrides --int-hybrid-recipe)",
+    )
+    p_ref.add_argument(
+        "--expert-rank",
+        type=str,
+        default=None,
+        help="Optional ert_manifest_option_c_hq3.json or sensitivity ranking JSON",
+    )
+    p_ref.add_argument(
+        "--hot-expert-k",
+        type=int,
+        default=2304,
+        help="Interior hot expert count when --expert-rank is used (e.g. 3696 for Option C-HQ3)",
     )
     p_ref.add_argument("--device-map", default=None, help="Deprecated no-op (kept for CLI backward compatibility)")
     p_ref.add_argument("--n-ctx", type=int, default=2048)

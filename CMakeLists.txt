@@ -271,6 +271,7 @@ set(_qwen4_runtime_sources
     src/runtime/vram_arena.cpp
     src/runtime/staging_ring.cpp
     src/runtime/rebar_mailbox.cpp
+    src/runtime/ert_manifest.cpp
     src/runtime/ert_table.cpp
     src/runtime/layer_executor.cpp
     src/runtime/decode_scheduler.cpp
@@ -485,6 +486,36 @@ if(BUILD_TESTING)
             )
             add_test(NAME "${_tname}" COMMAND "${_tname}")
             set_tests_properties("${_tname}" PROPERTIES LABELS "1E")
+        endif()
+    endforeach()
+
+    # ========================================================================
+    # Milestone 1F: Option C-HQ3 Manifest, Dual-Format UringPool & ERT Tests (-L 1F)
+    # ========================================================================
+    set(_qwen4_1f_tests
+        test_1f_abi_and_pool
+        test_1f_allocator_and_50tps_gate
+    )
+    foreach(_tname IN LISTS _qwen4_1f_tests)
+        set(_tsrc "${CMAKE_SOURCE_DIR}/tests/parity/${_tname}.cpp")
+        if(EXISTS "${_tsrc}" AND TARGET qwen4_runtime)
+            add_executable("${_tname}" "${_tsrc}")
+            target_include_directories("${_tname}" PRIVATE
+                "${CMAKE_SOURCE_DIR}/tests/parity"
+                "${CMAKE_SOURCE_DIR}/src"
+            )
+            target_link_libraries("${_tname}" PRIVATE qwen4_runtime)
+            if(TARGET qwen4_shaders_1b)
+                add_dependencies("${_tname}" qwen4_shaders_1b)
+            endif()
+            if(TARGET qwen4_shaders_1c)
+                add_dependencies("${_tname}" qwen4_shaders_1c)
+            endif()
+            if(TARGET qwen4_shaders_1d)
+                add_dependencies("${_tname}" qwen4_shaders_1d)
+            endif()
+            add_test(NAME "${_tname}" COMMAND "${_tname}")
+            set_tests_properties("${_tname}" PROPERTIES LABELS "1F")
         endif()
     endforeach()
 endif()

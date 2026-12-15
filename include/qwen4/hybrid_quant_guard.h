@@ -107,11 +107,23 @@ constexpr bool is_valid_format_id(uint8_t fmt) noexcept {
 
 // Boundary layers are L0, L1, L38, L39 for the 40-layer Qwen4-35B-A3B model.
 // For synthetic models with num_layers <= 4, all layers are boundary-sealed.
-constexpr bool is_boundary_layer(uint32_t layer_id, uint32_t num_layers = kNumLayers) noexcept {
+constexpr bool is_entry_boundary_layer(uint32_t layer_id, uint32_t num_layers = kNumLayers) noexcept {
     if (num_layers <= 4u) {
         return layer_id < num_layers;
     }
-    return layer_id < 2u || (layer_id >= (num_layers - 2u) && layer_id < num_layers);
+    return layer_id < 2u;
+}
+
+constexpr bool is_exit_boundary_layer(uint32_t layer_id, uint32_t num_layers = kNumLayers) noexcept {
+    if (num_layers <= 4u) {
+        return false;
+    }
+    return layer_id >= (num_layers - 2u) && layer_id < num_layers;
+}
+
+constexpr bool is_boundary_layer(uint32_t layer_id, uint32_t num_layers = kNumLayers) noexcept {
+    return is_entry_boundary_layer(layer_id, num_layers) ||
+           is_exit_boundary_layer(layer_id, num_layers);
 }
 
 constexpr uint32_t expected_slab_3p5_expert_count(uint32_t num_layers = kNumLayers,
@@ -175,21 +187,28 @@ constexpr Q4Error validate_hq2_vram_promotion(uint8_t src_format_id) noexcept {
     return Q4Error::OK;
 }
 
-// HQ-3: Boundary layers (L0, L1, L38, L39) must be LOC_VRAM_SLOT + NVFP4_4_5BPW
+// HQ-3: Boundary layers (L0, L1, L38, L39) must be LOC_VRAM_SLOT + NVFP4_4_5BPW.
+// Under Option C-HQ3 (allow_exit_boundary_ram4p5 == true), cold exit-boundary
+// layers L38-L39 are also legal in LOC_RAM_SLOT strictly with NVFP4_4_5BPW (0).
 constexpr Q4Error validate_hq3_boundary_residency(uint32_t layer_id,
                                                   Q4ExpertTier tier,
                                                   uint8_t format_id,
-                                                  uint32_t num_layers = kNumLayers) noexcept {
+                                                  uint32_t num_layers = kNumLayers,
+                                                  bool allow_exit_boundary_ram4p5 = false) noexcept {
     const Q4Error hq2 = validate_hq2_vram_residency(tier, format_id);
     if (hq2 != Q4Error::OK) {
         return hq2;
     }
     if (is_boundary_layer(layer_id, num_layers)) {
-        if (tier != Q4ExpertTier::LOC_VRAM_SLOT) {
-            return Q4Error::BOUNDARY_RESIDENCY_VIOLATION;
-        }
         if (format_id != static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW)) {
             return Q4Error::BOUNDARY_FORMAT_VIOLATION;
+        }
+        const bool exit_ram4p5_ok =
+            allow_exit_boundary_ram4p5 &&
+            is_exit_boundary_layer(layer_id, num_layers) &&
+            tier == Q4ExpertTier::LOC_RAM_SLOT;
+        if (tier != Q4ExpertTier::LOC_VRAM_SLOT && !exit_ram4p5_ok) {
+            return Q4Error::BOUNDARY_RESIDENCY_VIOLATION;
         }
     }
     return Q4Error::OK;

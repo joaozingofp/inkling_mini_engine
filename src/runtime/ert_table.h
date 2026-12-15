@@ -18,6 +18,11 @@ public:
 
     void reset() noexcept;
 
+    // Option C-HQ3 policy toggle (default false = legacy strict mode where L0/L1/L38/L39 must be VRAM).
+    // When true, cold L38-L39 exit-boundary experts are legal in LOC_RAM_SLOT strictly with NVFP4_4_5BPW.
+    void set_allow_exit_boundary_ram4p5(bool allow) noexcept { allow_exit_boundary_ram4p5_ = allow; }
+    bool allow_exit_boundary_ram4p5() const noexcept { return allow_exit_boundary_ram4p5_; }
+
     // Initializes ERT seals and initial tiers from .q4k slot index (boundary layers sealed 4.5-bpw).
     Q4Error init_from_q4k_index(const std::vector<Q4kExpertSlotEntry>& index,
                                 uint32_t num_layers = kNumLayers) noexcept;
@@ -49,8 +54,21 @@ public:
                                      uint32_t new_vram_slot_idx,
                                      uint32_t num_layers = kNumLayers) noexcept;
 
-    // Validates HQ-1..HQ-3 across all active entries (num_layers * 256).
+    // Atomically (host-side, at submit boundary) exchanges vram_slot_idx and (ram_slot_idx, ram_ptr)
+    // between an UNLOCKED 4.5-bpw VRAM victim (forbidding PINNED / L00-L01 eviction) and a
+    // LOC_RAM_SLOT 4.5-bpw candidate (rejecting Q3_SYM_E4M3 with Q4Error::INVALID_PROMO_FORMAT).
+    Q4Error swap_vram_and_ram4p5(uint32_t vram_layer,
+                                 uint32_t vram_expert,
+                                 uint32_t ram_layer,
+                                 uint32_t ram_expert,
+                                 uint32_t num_layers = kNumLayers) noexcept;
+
+    // Validates HQ-1..HQ-3 across all active entries (num_layers * 256) using current table policy.
     Q4Error validate_all(uint32_t num_layers = kNumLayers) const noexcept;
+
+    // Validates HQ-1..HQ-3 across all active entries with an explicit exit-boundary RAM 4.5-bpw policy.
+    Q4Error verify_ert_hybrid_invariants(uint32_t num_layers,
+                                         bool allow_exit_boundary_ram4p5) const noexcept;
 
     const Q4ErtTable& raw_table() const noexcept { return table_; }
     const Q4ErtEntry& entry(uint32_t layer_id, uint32_t expert_id) const noexcept {
@@ -61,6 +79,7 @@ public:
     }
 
 private:
+    bool allow_exit_boundary_ram4p5_ = false;
     Q4ErtTable table_{};
     alignas(64) std::array<void*, kErtEntryCount> ram_ptrs_{};
 };

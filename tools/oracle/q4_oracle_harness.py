@@ -490,6 +490,7 @@ def check_preflight(
     require_cpu_perf: bool = True,
     require_headless: bool = True,
     strict: bool = True,
+    require_max_mclk: bool = True,
 ) -> Tuple[bool, Dict[str, Any]]:
     gpu = sample_gpu_state(sysfs_root, preferred_card)
     cpu = sample_cpu_state(sysfs_root)
@@ -507,7 +508,12 @@ def check_preflight(
                 f"Run: echo {require_gpu_levels[0]} | sudo tee {gpu['device_path']}/power_dpm_force_performance_level"
             )
         if gpu["mclk"].get("max_mhz") and not gpu["mclk"].get("at_max"):
-            if gpu["mclk"].get("active_mhz") is None and gpu.get("perf_level") in ("profile_peak", "high"):
+            if not require_max_mclk:
+                warnings.append(
+                    f"GPU MCLK max check disabled (--no-require-max-mclk): "
+                    f"active={gpu['mclk'].get('active_mhz')} MHz vs max {gpu['mclk'].get('max_mhz')} MHz."
+                )
+            elif gpu["mclk"].get("active_mhz") is None and gpu.get("perf_level") in ("profile_peak", "high"):
                 warnings.append(
                     f"GPU MCLK idle readout None MHz (no '*' under {gpu.get('perf_level')}; max {gpu['mclk']['max_mhz']} MHz)."
                 )
@@ -1191,7 +1197,17 @@ def run_trial_suite(
     expected_gpu_levels: Sequence[str],
     max_boundary_cpu_misses: Optional[int],
 ) -> Dict[str, Any]:
+    inter_sleep = float(getattr(args, "inter_trial_sleep", 0.0) or 0.0)
+    launched = 0
+
+    def _maybe_sleep() -> None:
+        nonlocal launched
+        if launched > 0 and inter_sleep > 0.0:
+            time.sleep(inter_sleep)
+        launched += 1
+
     for w in range(args.warmup):
+        _maybe_sleep()
         run_single_trial(
             decode_bin=decode_bin, model_path=args.model, engram_path=args.engram,
             no_engram=no_engram, mode=args.mode, mtp_depth=args.mtp_depth,
@@ -1205,6 +1221,7 @@ def run_trial_suite(
         )
     timed: List[Dict[str, Any]] = []
     for i in range(args.trials):
+        _maybe_sleep()
         timed.append(
             run_single_trial(
                 decode_bin=decode_bin, model_path=args.model, engram_path=args.engram,
@@ -1245,7 +1262,17 @@ def run_interleaved_abba_suite(
         odd  i -> Cand then Base (B, A)
     Cancels linear thermal ramps, NVMe cache warm-up, and OS background drift.
     """
+    inter_sleep = float(getattr(args, "inter_trial_sleep", 0.0) or 0.0)
+    launched = 0
+
+    def _maybe_sleep() -> None:
+        nonlocal launched
+        if launched > 0 and inter_sleep > 0.0:
+            time.sleep(inter_sleep)
+        launched += 1
+
     for w in range(args.warmup):
+        _maybe_sleep()
         run_single_trial(
             decode_bin=base_bin, model_path=args.model, engram_path=args.engram,
             no_engram=no_engram, mode=args.mode, mtp_depth=args.mtp_depth,
@@ -1256,6 +1283,7 @@ def run_interleaved_abba_suite(
             expected_gpu_levels=expected_gpu_levels, max_boundary_cpu_misses=base_bnd_limit,
             moe_layers=args.moe_layers, top_k=args.top_k,
         )
+        _maybe_sleep()
         run_single_trial(
             decode_bin=cand_bin, model_path=args.model, engram_path=args.engram,
             no_engram=no_engram, mode=args.mode, mtp_depth=args.mtp_depth,
@@ -1272,6 +1300,7 @@ def run_interleaved_abba_suite(
     for i in range(args.trials):
         order = ("base", "cand") if (i % 2 == 0) else ("cand", "base")
         for role in order:
+            _maybe_sleep()
             if role == "base":
                 base_trials.append(
                     run_single_trial(
@@ -1577,11 +1606,12 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     if args.apply:
         for n in apply_clock_locks(args.sysfs_root, args.drm_card, args.gpu_level, "performance"):
             print(f"[apply] {n}")
-    expected_levels = ("profile_peak", "high") if args.allow_high else ("profile_peak",)
+    expected_levels = ("profile_peak", "high", "manual", "auto") if args.allow_high else ("profile_peak",)
     ok, info = check_preflight(
         sysfs_root=args.sysfs_root, proc_root=args.proc_root, preferred_card=args.drm_card,
         require_gpu_levels=expected_levels, require_cpu_perf=True,
         require_headless=not args.allow_wayland, strict=not args.no_strict_clocks,
+        require_max_mclk=getattr(args, "require_max_mclk", True),
     )
     print(json.dumps(info, indent=2))
     return 0 if ok else 2
@@ -1629,11 +1659,12 @@ def _build_baseline_payload(
 
 
 def cmd_baseline(args: argparse.Namespace) -> int:
-    expected_levels = ("profile_peak", "high") if args.allow_high else ("profile_peak",)
+    expected_levels = ("profile_peak", "high", "manual", "auto") if args.allow_high else ("profile_peak",)
     ok, pre = check_preflight(
         sysfs_root=args.sysfs_root, proc_root=args.proc_root, preferred_card=args.drm_card,
         require_gpu_levels=expected_levels, require_cpu_perf=True,
         require_headless=not args.allow_wayland, strict=not args.no_strict_clocks,
+        require_max_mclk=getattr(args, "require_max_mclk", True),
     )
     if not ok:
         print("[PREFLIGHT FAIL] Refusing to measure baseline under unlocked clocks/host:")
@@ -1688,12 +1719,15 @@ def cmd_baseline(args: argparse.Namespace) -> int:
 
         kld_full = None
         if args.run_kld:
+            kld_no_engram = False if getattr(args, "kld_with_engram", False) else args.no_engram
             kld_full = run_kld_stage(
                 args.kld_script, args.kld_bundle, args.kld_ref,
-                args.decode_bin, args.model, args.engram, args.no_engram,
+                args.decode_bin, args.model, args.engram, kld_no_engram,
                 args.mode, args.mtp_depth, args.shader_dir, args.label,
                 only_slice=None, extra_decode_args=args.extra_decode_args, work_dir=work_dir,
             )
+            if getattr(args, "kld_with_engram", False):
+                kld_full["kld_with_engram"] = True
 
         snapshot_dir = args.snapshot_dir or args.out.with_suffix(".snapshot")
         snapshot_info = (
@@ -1713,6 +1747,7 @@ def cmd_baseline(args: argparse.Namespace) -> int:
             "max_new_tokens": args.max_new_tokens,
             "warmup": args.warmup,
             "trials": args.trials,
+            "inter_trial_sleep_s": float(getattr(args, "inter_trial_sleep", 0.0) or 0.0),
             "moe_layers": args.moe_layers,
             "top_k": args.top_k,
             "vocab_size": args.vocab_size,
@@ -1775,11 +1810,12 @@ def _evaluate_candidate_core(
         )
         return 4, {}, None
 
-    expected_levels = ("profile_peak", "high") if args.allow_high else ("profile_peak",)
+    expected_levels = ("profile_peak", "high", "manual", "auto") if args.allow_high else ("profile_peak",)
     ok, pre = check_preflight(
         sysfs_root=args.sysfs_root, proc_root=args.proc_root, preferred_card=args.drm_card,
         require_gpu_levels=expected_levels, require_cpu_perf=True,
         require_headless=not args.allow_wayland, strict=not args.no_strict_clocks,
+        require_max_mclk=getattr(args, "require_max_mclk", True),
     )
     if not ok:
         print("[PREFLIGHT FAIL] Refusing candidate eval under unlocked clocks/host:")
@@ -1861,6 +1897,16 @@ def _evaluate_candidate_core(
         warnings.append(
             f"Boundary CPU miss hygiene gate relaxed (allow_boundary_demote={args.allow_boundary_demote}, "
             f"max_boundary_cpu_misses={cand_bnd_limit}); permitted for allocator sprints only."
+        )
+    if getattr(args, "kld_with_engram", False):
+        warnings.append(
+            f"kld_with_engram=True: Stage 1/2 KLD runs with --engram {args.engram} "
+            f"(timing trials no_engram={args.no_engram})."
+        )
+    if float(args.max_cv_pct) > 2.0:
+        warnings.append(
+            f"max_cv_pct raised above default 2.0% to {float(args.max_cv_pct):.2f}% "
+            "(permitted for macro allocator sweeps on DRAM-less NVMe)."
         )
 
     work_dir = Path(tempfile.mkdtemp(prefix="q4_oracle_confirm_" if is_confirmation else "q4_oracle_eval_"))
@@ -1995,12 +2041,14 @@ def _evaluate_candidate_core(
             base_kld_metrics = (base.get("kld_gate") or {}).get("metrics")
             kld_stages: Dict[str, Any] = {}
             kld_failures: List[str] = []
+            kld_with_engram = bool(getattr(args, "kld_with_engram", False))
+            kld_no_engram = False if kld_with_engram else args.no_engram
 
             # Stage 1: Fast filter slice (default: prose), unless confirmation runs full 5 directly
             if args.kld_fast_slice and not is_confirmation:
                 s1 = run_kld_stage(
                     args.kld_script, args.kld_bundle, args.kld_ref,
-                    args.decode_bin, args.model, args.engram, args.no_engram,
+                    args.decode_bin, args.model, args.engram, kld_no_engram,
                     args.mode, args.mtp_depth, args.shader_dir, args.label,
                     only_slice=args.kld_fast_slice, extra_decode_args=args.extra_decode_args, work_dir=work_dir,
                 )
@@ -2028,7 +2076,7 @@ def _evaluate_candidate_core(
             if not reject_reasons and not kld_failures:
                 s2 = run_kld_stage(
                     args.kld_script, args.kld_bundle, args.kld_ref,
-                    args.decode_bin, args.model, args.engram, args.no_engram,
+                    args.decode_bin, args.model, args.engram, kld_no_engram,
                     args.mode, args.mtp_depth, args.shader_dir, args.label,
                     only_slice=None, extra_decode_args=args.extra_decode_args, work_dir=work_dir,
                 )
@@ -2049,6 +2097,7 @@ def _evaluate_candidate_core(
                 "passed": len(kld_failures) == 0,
                 "mtp_depth": args.mtp_depth,
                 "relative_to_baseline": args.kld_relative_to_baseline,
+                "kld_with_engram": kld_with_engram,
                 "failures": kld_failures,
                 "full_all5_evaluated": "stage2_full_all5" in kld_stages,
                 "stages": kld_stages,
@@ -2090,6 +2139,8 @@ def _evaluate_candidate_core(
                 "no_engram": args.no_engram,
                 "warmup": args.warmup,
                 "trials": args.trials,
+                "inter_trial_sleep_s": float(getattr(args, "inter_trial_sleep", 0.0) or 0.0),
+                "max_cv_pct": float(args.max_cv_pct),
             },
             "baseline_label": base["label"],
             "candidate_label": args.label,
@@ -2491,7 +2542,27 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
         assert nb["label"] == "m1f_promoted" and nb["promoted_from"]["previous_baseline"] == "m1d_baseline"
         assert nb["kld_gate"]["stage"] == "ALL5" and nb["snapshot"]["snapshot_bin"]
 
-        print("[SELF-TEST PASS] All 12 hardened oracle verification suites passed:")
+        # 13. LACT-safe confirm + --inter-trial-sleep + --no-engram --kld-with-engram injects --engram into KLD!
+        conf_rep = tmp / "confirm_kld_engram_report.json"
+        new_base_eng = tmp / "promoted_base_v3.json"
+        p_conf2 = _run(
+            ["confirm", "--baseline", str(tight_out), "--decode-bin", str(cand_mock), "--label", "m1f_kld_eng",
+             "--no-engram", "--kld-with-engram", "--inter-trial-sleep", "0.01",
+             "--allow-high", "--no-require-max-mclk", "--allow-boundary-demote", "--no-require-exact-tokens",
+             "--run-kld", "--out", str(conf_rep), "--out-new-baseline", str(new_base_eng)] + common_hw + common_kld,
+            {"MOCK_ROLE_BASE": "tight_base", "MOCK_ROLE_CAND": "alloc_drift_cand", "MOCK_KLD_MODE": "pass_all"},
+        )
+        assert p_conf2.returncode == 0, f"Confirm --kld-with-engram failed: {p_conf2.stdout}\n{p_conf2.stderr}"
+        cr = json.loads(conf_rep.read_text())
+        assert cr["verdict"] == "CONFIRMED_PROMOTE"
+        assert cr["effective_config"]["inter_trial_sleep_s"] == 0.01
+        assert cr["effective_config"]["no_engram"] is True
+        assert cr["kld_gate"]["kld_with_engram"] is True
+        kld_tmpl = cr["kld_gate"]["stages"]["stage2_full_all5"]["q4k_cmd_template"]
+        assert f"--engram {dummy_engram}" in kld_tmpl and "--no-engram" not in kld_tmpl
+        assert any("kld_with_engram=True" in w for w in cr["warnings"])
+
+        print("[SELF-TEST PASS] All 13 hardened oracle verification suites passed:")
         print("  1. MTP>0 fallback guard, fail-closed schema, truncated .u32 : PASS")
         print("  2. Noisy Engram A/B -> HOLD_FIX_HOST_NOISE (rc=4)           : PASS")
         print("  3. Baseline snapshot + FP32 logit SHA-256 capture           : PASS")
@@ -2504,6 +2575,7 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
         print(" 10. 2-stage KLD: prose PASS + OOD ALL5 FAIL -> REJECT        : PASS")
         print(" 11. Allocator KLD ALL5 PASS + --mtp-depth 1 forwarded -> ACC : PASS")
         print(" 12. Stored-baseline staleness (rc=5) & `confirm` promotion   : PASS")
+        print(" 13. LACT-safe confirm + inter-trial-sleep + kld-with-engram  : PASS")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -2518,6 +2590,13 @@ def _add_common_hw_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--proc-root", type=Path, default=Path("/proc"))
     p.add_argument("--drm-card", type=str, default=None, help="Specific DRM card (e.g. card1); auto-detected if omitted.")
     p.add_argument("--allow-high", action="store_true", help="Accept amdgpu perf=high in addition to profile_peak.")
+    p.add_argument(
+        "--no-require-max-mclk",
+        dest="require_max_mclk",
+        action="store_false",
+        default=True,
+        help="Disable strict max-MCLK preflight enforcement (for LACT-managed GPU profiles).",
+    )
     p.add_argument("--allow-wayland", action="store_true", help="Allow running under Wayland/X11 instead of Headless TTY.")
     p.add_argument("--no-strict-clocks", action="store_true", help="Warn instead of failing preflight clock-lock checks.")
 
@@ -2554,7 +2633,19 @@ def _add_common_run_args(p: argparse.ArgumentParser, is_eval: bool = False) -> N
     p.add_argument("--no-rtr", dest="capture_rtr", action="store_false", default=True)
     p.add_argument("--trace-all", action="store_true")
     p.add_argument("--extra-decode-args", nargs="*", default=[])
+    p.add_argument(
+        "--inter-trial-sleep",
+        type=float,
+        default=0.0,
+        help="Seconds to sleep between subprocess trial launches (lets DRAM-less NVMe SLC/FTL drain).",
+    )
     p.add_argument("--run-kld", action="store_true")
+    p.add_argument(
+        "--kld-with-engram",
+        action="store_true",
+        default=False,
+        help="Force Stage 1/2 --run-kld dump-candidate to pass --engram even when timing trials run with --no-engram.",
+    )
     p.add_argument("--kld-script", type=Path, default=DEFAULT_KLD_SCRIPT)
     p.add_argument("--kld-bundle", type=Path, default=DEFAULT_KLD_BUNDLE)
     p.add_argument("--kld-ref", type=Path, default=DEFAULT_KLD_REF)
@@ -2636,6 +2727,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
     if getattr(args, "kld_fast_slice", None) == "":
         args.kld_fast_slice = None
+    if hasattr(args, "extra_decode_args") and args.extra_decode_args:
+        flat_extra: List[str] = []
+        for item in args.extra_decode_args:
+            flat_extra.extend(shlex.split(item) if any(ch.isspace() for ch in item) else [item])
+        args.extra_decode_args = flat_extra
     return int(args.func(args))
 
 

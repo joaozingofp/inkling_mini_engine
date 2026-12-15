@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 #include "qwen4/hybrid_quant_guard.h"
 #include "qwen4/push_constants_1c.h"
@@ -425,6 +426,13 @@ struct Q4DecodeConfig {
     uint64_t         moe_watchdog_us    = 200000ULL; // 200 ms Headless / 100 ms Wayland
     uint64_t         engram_watchdog_us = 50000ULL;  // 50 ms Headless / 20 ms Wayland
     bool             record_routing_trace = false;
+    // Milestone 1F: Option C-HQ3 ERT manifest & dual-format RAM / TinyLFU policy
+    std::string      ert_manifest_path;                          // Empty = unranked legacy mode
+    uint32_t         ram_4p5_budget                     = 2000u; // Headless default when manifest supplied
+    bool             unpin_cold_exit_boundary_to_ram4p5 = true;  // Effective only when !ert_manifest_path.empty()
+    bool             enable_headless_lfu_promo          = false;
+    uint32_t         lfu_promo_cadence                  = 16u;   // Committed-token cadence for Slice 3
+    bool             allow_nvme_promo_headless          = false; // Headless defaults to zero-NVMe RAM-DMA swap only
 };
 
 struct Q4DecodeTelemetry {
@@ -467,6 +475,14 @@ struct Q4DecodeTelemetry {
     double   mtp_draft_ms           = 0.0;   // Per-round MTP draft phase
     double   mtp_verify_ms          = 0.0;   // Per-round MTP verify phase
     double   mtp_rollback_ms        = 0.0;   // Per-round MTP rollback phase
+    // Milestone 1F: ERT hit-rate, promotion & Option C-HQ3 boundary telemetry
+    double   l2_l39_vram_hit_rate       = 0.0;  // VRAM hit ratio across L02..L39
+    double   promo_ms                   = 0.0;  // Cumulative or per-step average promotion time
+    uint64_t promo_ram_dma_count        = 0ULL;
+    uint64_t promo_nvme_count           = 0ULL;
+    uint32_t ram_4p5_active_slots       = 0u;
+    uint64_t entry_boundary_cpu_misses  = 0ULL; // Strict L00..L01 CPU misses (gate == 0)
+    uint64_t exit_boundary_ram4p5_hits  = 0ULL; // Cold L38..L39 4.5-bpw RAM hits under Option C-HQ3
 };
 
 } // namespace qwen4

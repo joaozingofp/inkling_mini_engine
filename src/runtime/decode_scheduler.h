@@ -54,7 +54,15 @@ struct DecodeSchedulerInitParams {
     bool           load_engram            = true;
     bool           force_uniform_4p5_cpu  = false; // HQ-3 KLD ref: eval non-VRAM interior experts via slab_4p5 bounce
     uint32_t       max_vram_slots_override = 0u;   // 0 = auto from VRAM arena budget
+    // Milestone 1F boot-time mirror of Option C-HQ3 ERT & TinyLFU policy
+    std::string    ert_manifest_path;
+    uint32_t       ram_4p5_budget                     = 2000u;
+    bool           unpin_cold_exit_boundary_to_ram4p5 = true;
+    bool           enable_headless_lfu_promo          = false;
+    uint32_t       lfu_promo_cadence                  = 16u;
+    bool           allow_nvme_promo_headless          = false;
 };
+using Q4DecodeInitParams = DecodeSchedulerInitParams;
 
 struct GpuDpmStatus {
     std::string drm_device_path;
@@ -194,7 +202,22 @@ public:
     Q4Status export_q4rtr_trace(const std::string& path, std::string* err = nullptr) const;
 
     // Appends committed token IDs to token_history_ and updates Engram 2-token context.
+    // When Headless TinyLFU is enabled, feeds committed-prefix routing into TinyLFU and executes
+    // batched zero-NVMe RAM(4.5-bpw) <-> VRAM(4.5-bpw) swaps at the quiescent submit boundary (#21, #53, #64).
     void commit_tokens(const uint32_t* token_ids, uint32_t count) noexcept;
+
+    using SwapPair = HeadlessSwapPair;
+
+    // Batched Zero-NVMe VRAM[v] <-> RAM[r] 4.5-bpw PCIe DMA swap (K <= 4, 0 dynamic Vulkan allocs).
+    // Strictly enforces HQ-2 (blocks Q3_SYM_E4M3 with INVALID_PROMO_FORMAT) and HQ-3 (never evicts PINNED).
+    Q4Status execute_ram4p5_vram_swaps(const std::vector<SwapPair>& swaps,
+                                       std::string* err = nullptr);
+
+    double avg_lfu_observe_ms() const noexcept {
+        return (lfu_observe_calls_ > 0ULL)
+                   ? (lfu_observe_ms_total_ / static_cast<double>(lfu_observe_calls_))
+                   : 0.0;
+    }
 
     // Resets accumulated telemetry counters/averages (for post-warmup steady-state sweeps).
     void reset_telemetry() noexcept;
@@ -248,6 +271,8 @@ private:
     bool                mtp_used_since_reset_  = false;
     Q4DecodeConfig      cfg_{};
     Q4DecodeTelemetry   telemetry_{};
+    uint64_t            l2_l39_vram_hits_      = 0ULL;
+    uint64_t            l2_l39_cpu_misses_     = 0ULL;
     uint64_t            mtp_rounds_timed_      = 0ULL;
     double              pending_aux_cb_rec_ms_ = 0.0;
     PreflightReport     preflight_{};
@@ -323,12 +348,16 @@ private:
     Q4Cold3p5ExpertSlot* disk_bounce_3p5_[kDiskBounceWorkers]{};
 
     // Sequence & monotonic doorbell tracking
-    uint32_t seq_len_           = 0u;
-    uint32_t gdn_state_buf_idx_ = 0u;
-    uint32_t token_seq_         = 1u;
-    uint32_t next_engram_seq_   = 1u;
-    uint32_t engram_ctx_[2]     = {kEosTokenId, kEosTokenId};
-    std::vector<uint32_t> token_history_;
+    uint32_t seq_len_               = 0u;
+    uint32_t gdn_state_buf_idx_     = 0u;
+    uint32_t token_seq_             = 1u;
+    uint32_t next_engram_seq_       = 1u;
+    uint32_t staged_route_active_m_ = 0u;
+    uint32_t engram_ctx_[2]         = {kEosTokenId, kEosTokenId};
+    std::vector<uint32_t>         token_history_;
+    std::vector<HeadlessSwapPair> headless_lfu_swaps_;
+    double                        lfu_observe_ms_total_ = 0.0;
+    uint64_t                      lfu_observe_calls_    = 0ULL;
 
     // Optional .q4rtr trace buffers
     std::vector<Q4rtrLayerRecord> trace_records_;

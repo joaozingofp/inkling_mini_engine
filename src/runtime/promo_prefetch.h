@@ -37,13 +37,26 @@ inline constexpr uint32_t kResSkipWarmupTokens       = 32u;   // #32: 32-tok k=8
 inline constexpr float    kEwmaPrefetchMinAccuracy   = 0.85f; // #55: EWMA >= 85% gate
 inline constexpr float    kEwmaAlpha                 = 0.125f;
 
+// Milestone 1F Slice 3: Headless Submit-Boundary HQ-2 TinyLFU (Zero-NVMe RAM<->VRAM 4.5-bpw Swap)
+inline constexpr uint32_t kHeadlessLfuDefaultCadence   = 16u;
+inline constexpr uint32_t kHeadlessLfuMaxSwapsPerStep  = 4u;
+inline constexpr uint32_t kHeadlessLfuDefaultAgePeriod = 128u;
+inline constexpr uint16_t kHeadlessLfuDefaultBootPrior = 2u;
+
 struct PromoPrefetchConfig {
-    bool     wayland_mode          = false; // Promotions & ResSkip are Wayland-only (Headless has 0 disk experts)
-    bool     resskip_enabled       = false; // Opt-in (#32)
-    float    resskip_thresh        = 0.04f; // 0.04 Coding / 0.07 Prose
-    uint32_t max_promos_per_block  = kMaxPromosPerWaylandBlock;
-    uint32_t resskip_warmup_tokens = kResSkipWarmupTokens;
-    uint32_t num_layers            = kNumLayers;
+    bool     wayland_mode              = false; // Wayland block-boundary NVMe promo & ResSkip
+    bool     resskip_enabled           = false; // Opt-in (#32)
+    float    resskip_thresh            = 0.04f; // 0.04 Coding / 0.07 Prose
+    uint32_t max_promos_per_block      = kMaxPromosPerWaylandBlock;
+    uint32_t resskip_warmup_tokens     = kResSkipWarmupTokens;
+    uint32_t num_layers                = kNumLayers;
+    // Milestone 1F Slice 3: Headless TinyLFU RAM<->VRAM 4.5-bpw Swap Policy
+    bool     headless_lfu_enabled      = false;
+    uint32_t headless_lfu_cadence      = kHeadlessLfuDefaultCadence;
+    uint32_t headless_lfu_max_swaps    = kHeadlessLfuMaxSwapsPerStep;
+    uint32_t headless_lfu_age_period   = kHeadlessLfuDefaultAgePeriod;
+    uint16_t headless_lfu_boot_prior   = kHeadlessLfuDefaultBootPrior;
+    bool     allow_nvme_promo_headless = false;
 };
 
 struct PromoPrefetchStats {
@@ -64,6 +77,15 @@ struct PromoCandidate {
     uint32_t score     = 0;
 };
 
+struct HeadlessSwapPair {
+    uint32_t vram_layer  = 0u;
+    uint32_t vram_expert = 0u;
+    uint32_t ram_layer   = 0u;
+    uint32_t ram_expert  = 0u;
+    uint16_t cand_heat   = 0u;
+    uint16_t victim_heat = 0u;
+};
+
 class PromoPrefetchController {
 public:
     PromoPrefetchController() noexcept = default;
@@ -71,13 +93,54 @@ public:
     void init(const PromoPrefetchConfig& cfg, uint32_t total_vram_hot_slots) noexcept;
     void reset_stats() noexcept;
     void clear_pending_promos() noexcept { pending_promos_.clear(); }
-    void reset_all() noexcept {
-        pending_promos_.clear();
-        reset_stats();
-    }
+    void reset_all() noexcept;
 
     const PromoPrefetchConfig& config() const noexcept { return cfg_; }
     const PromoPrefetchStats& stats() const noexcept { return stats_; }
+
+    // Headless TinyLFU (M1F Slice 3): active only in Headless mode when explicitly enabled.
+    bool headless_lfu_active() const noexcept {
+        return !cfg_.wayland_mode && cfg_.headless_lfu_enabled;
+    }
+
+    // Seeds boot-ranked UNLOCKED L02..L39 VRAM slots with a gentle initial prior so cold
+    // boot-ranked experts are not prematurely churned before real traffic accumulates.
+    void seed_headless_vram_prior(const ErtTable& ert) noexcept;
+
+    // Feeds committed-token routed experts (L02..L39) into the TinyLFU frequency table.
+    // MUST be called strictly for committed tokens (never speculative rejected drafts).
+    void observe_committed_layer_routing(uint32_t layer_id,
+                                         const uint8_t* topk_experts,
+                                         uint32_t count) noexcept;
+
+    // Advances committed token count and returns true if a cadence window has elapsed.
+    bool advance_headless_committed_tokens(uint32_t count) noexcept;
+
+    // Selects up to cfg_.headless_lfu_max_swaps (<= 4) deterministic RAM(4.5-bpw) <-> VRAM(4.5-bpw)
+    // swap pairs satisfying HQ-2 (NVFP4_4_5BPW only), HQ-3 (never PINNED / L00-L01),
+    // 2-hit minimum (cand_heat >= 2), and >= 1.25x hysteresis (cand_heat * 4 >= victim_heat * 5).
+    void select_headless_lfu_swaps(const ErtTable& ert,
+                                   std::vector<HeadlessSwapPair>* out_swaps) const noexcept;
+
+    // Applies periodic TinyLFU halving/aging once committed tokens cross headless_lfu_age_period.
+    void maybe_age_headless_heat() noexcept;
+
+    void record_hq2_violation() noexcept { ++stats_.hq2_violations_blocked; }
+    uint16_t expert_heat(uint32_t layer_id, uint32_t expert_id) const noexcept {
+        if (layer_id >= cfg_.num_layers || expert_id >= kExpertsPerLayer) return 0u;
+        return heat_[ert_flat_index(layer_id, expert_id)];
+    }
+    uint64_t headless_committed_tokens() const noexcept { return headless_committed_tokens_; }
+
+    // Returns committed tokens remaining until the next Headless TinyLFU swap cadence boundary
+    // (0 when Headless TinyLFU is inactive). Used by MtpOrchestrator so no verify batch straddles
+    // a cadence swap boundary, guaranteeing 100% 0-ULP M=2/M=3 == M=1 parity under LFU ON.
+    uint32_t tokens_until_next_headless_swap() const noexcept {
+        if (!headless_lfu_active()) return 0u;
+        if (headless_next_swap_token_ <= headless_committed_tokens_) return 1u;
+        const uint64_t diff = headless_next_swap_token_ - headless_committed_tokens_;
+        return (diff > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(diff);
+    }
 
     // Records observed routing hits/misses for a layer (updates heat & EWMA prefetch tracking).
     void observe_layer_routing(uint32_t layer_id,
@@ -133,10 +196,13 @@ private:
 
     PromoPrefetchConfig cfg_{};
     PromoPrefetchStats  stats_{};
-    uint32_t            total_vram_hot_slots_ = 0u;
-    uint32_t            epoch_                = 0u;
+    uint32_t            total_vram_hot_slots_      = 0u;
+    uint32_t            epoch_                     = 0u;
+    uint64_t            headless_committed_tokens_ = 0ULL;
+    uint64_t            headless_next_swap_token_  = kHeadlessLfuDefaultCadence;
+    uint64_t            headless_next_age_token_   = kHeadlessLfuDefaultAgePeriod;
 
-    std::array<uint32_t, kErtEntryCount> heat_{};
+    std::array<uint16_t, kErtEntryCount> heat_{};
     std::vector<PromoCandidate>          pending_promos_;
 
     // 24-slot Slice-0 quarantine ring tracking prefetched flat expert indices

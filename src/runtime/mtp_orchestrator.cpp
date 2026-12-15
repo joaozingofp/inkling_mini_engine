@@ -146,12 +146,21 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
     const auto t0 = std::chrono::steady_clock::now();
     *out_result = {};
 
-    const uint32_t pos_base  = scheduler_->seq_len();
-    const uint32_t initial_m = 1u + mtp_depth_;
+    const uint32_t pos_base = scheduler_->seq_len();
+    uint32_t eff_depth      = mtp_depth_;
+    // Under Headless TinyLFU, clamp eff_depth so a verify step never straddles a swap cadence
+    // boundary — every token sees the exact same ERT as M=1 (guarantees 100% M=2/M=3 == M=1 parity).
+    if (eff_depth > 0u && scheduler_->promo_controller().headless_lfu_active()) {
+        const uint32_t rem = scheduler_->promo_controller().tokens_until_next_headless_swap();
+        if (rem > 0u && (1u + eff_depth) > rem) {
+            eff_depth = rem - 1u;
+        }
+    }
+    const uint32_t initial_m = 1u + eff_depth;
     out_result->initial_m    = initial_m;
 
-    // Fast path: depth == 0 (M = 1)
-    if (mtp_depth_ == 0u) {
+    // Fast path: eff_depth == 0 (M = 1)
+    if (eff_depth == 0u) {
         const auto v_t0 = std::chrono::steady_clock::now();
         DecodeStepOutput step_out{};
         const Q4Status st = scheduler_->step_decode(&current_token_id, 1u, &step_out, true, err);
@@ -165,6 +174,7 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
         out_result->accepted_count = 1u;
         out_result->rolled_back    = false;
         out_result->emitted_tokens = {next_tok};
+        anchor_slot_               = 0u;
 
         const auto t1 = std::chrono::steady_clock::now();
         out_result->step_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -174,14 +184,14 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
         return Q4Status::OK;
     }
 
-    // 1. Draft `mtp_depth_` speculative tokens using 1-layer QSA MTP head (layer 40)
+    // 1. Draft `eff_depth` speculative tokens using 1-layer QSA MTP head (layer 40)
     const auto d_t0 = std::chrono::steady_clock::now();
     uint32_t verify_tokens[kRebarMaxM]{};
     verify_tokens[0] = current_token_id;
     float draft_probs[kRebarMaxM]{};
 
     uint32_t draft_in_tok = current_token_id;
-    for (uint32_t d = 0u; d < mtp_depth_; ++d) {
+    for (uint32_t d = 0u; d < eff_depth; ++d) {
         Q4LmHeadOut draft_lm{};
         const Q4Status dst = scheduler_->run_mtp_draft_step(
             draft_in_tok, pos_base + d, &draft_lm, err, d, anchor_slot_);
@@ -197,7 +207,7 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
     const auto d_t1 = std::chrono::steady_clock::now();
     const double draft_ms = std::chrono::duration<double, std::milli>(d_t1 - d_t0).count();
 
-    // 2. Parallel 40-layer verification for M = 1 + mtp_depth_ tokens (auto_commit_state = false)
+    // 2. Parallel 40-layer verification for M = 1 + eff_depth tokens (auto_commit_state = false)
     const auto v_t0 = std::chrono::steady_clock::now();
     DecodeStepOutput verify_out{};
     const Q4Status vst = scheduler_->step_decode(verify_tokens, initial_m, &verify_out, false, err);
@@ -210,7 +220,7 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
     std::vector<uint32_t> emitted;
     emitted.reserve(initial_m);
 
-    for (uint32_t d = 0u; d < mtp_depth_; ++d) {
+    for (uint32_t d = 0u; d < eff_depth; ++d) {
         const uint32_t proposed = verify_tokens[d + 1u];
         if (greedy_ || temperature_ <= 1e-6f) {
             const uint32_t target = verify_out.lm_out[d].argmax_id;
@@ -239,10 +249,10 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
     }
 
     // If all drafts accepted, emit bonus token from the last verified position
-    if (accepted_drafts == mtp_depth_) {
+    if (accepted_drafts == eff_depth) {
         const uint32_t bonus = sample_token_from_lm_out(
-            verify_out.lm_out[mtp_depth_], greedy_, temperature_, top_k_,
-            philox_seed_, pos_base + mtp_depth_);
+            verify_out.lm_out[eff_depth], greedy_, temperature_, top_k_,
+            philox_seed_, pos_base + eff_depth);
         emitted.push_back(bonus);
     }
 
@@ -272,7 +282,7 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
     const auto t1 = std::chrono::steady_clock::now();
 
     ++stats_.verify_steps;
-    stats_.draft_tokens    += mtp_depth_;
+    stats_.draft_tokens    += eff_depth;
     stats_.accepted_drafts += accepted_drafts;
     stats_.total_emitted   += accepted_count;
 

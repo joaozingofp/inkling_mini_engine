@@ -14,6 +14,8 @@
 | **Milestone 1B** | Model-Agnostic Vulkan 1.4 / `io_uring` / ReBAR / 5c AVX2 Runtime | **PASSED & SIGNED OFF** (2026-12-06) | `@silicon-redteamer` **PASS** (0 P0/P1) |
 | **Milestone 1C** | Dual Single-Layer End-to-End Parity Slices (Slice A GDN+Engram, Slice B QSA) | **PASSED & SIGNED OFF** (2026-12-06) | `@silicon-redteamer` **PASS** (0 P0/P1) |
 | **Milestone 1D** | Full 40-Layer Headless 32k/264k + Wayland 32k + `.kvc` v2 + MTP Bring-Up | **PASSED & SIGNED OFF** (2026-12-07) | `@silicon-redteamer` **PASS** (0 P0/P1) |
+| **Milestone 1E** | Static CB Replay, Async Engram, 601-Dispatch Collapse, `SPEC_M` Tiny-GEMM, Slice 4.5 GPU Pass | **PASSED & SIGNED OFF** (`m1e-passed`) | `40.50 tok/s` HL 264k M=2 (`CV=0.26%`) |
+| **Milestone 1F** | Option C-HQ3 Manifest, Dual-Format `11.09 GiB` `UringPool`, Wayland Ranked RAM, Zero-NVMe TinyLFU, `-L 1F` `>= 50 tok/s` Gate | **IN VERIFICATION (SLICE 1–4 CODE COMPLETE; PENDING HEADLESS TTY CONFIRM & TAG `m1f-passed`)** | Pending Headless TTY `confirm` |
 
 ---
 
@@ -137,3 +139,33 @@
   3. `test_wayland_resskip_and_trace` (**6,853/6,853 PASS**, `18.30s`):
      - HQ-2 negative guard & `B0` Engram pause PASS; honest parallel 5-worker `LOC_DISK_ONLY` evaluation (`0` silent skips, `first_tok = 11751` `" Paris"`, `resskip_skipped = 395`, `disk_miss = 840`); **`steady_med_block = 9.09 ms`, `steady_peak_block = 10.11 ms` (`<= 12.0 ms` PASS)**, **`16.82 tok/s`**, `hq2_viol = 0`, `vm_swap = 0 KiB`, `.q4rtr` v1 trace valid (`65,408 B`, `CRC32C = 0xcf114ade`).
 - **Adversarial Read-Only Audit (`@silicon-redteamer`, #58):** Verified clean build, zero file overlap, 29/29 live ACO ISA, C++ ↔ GLSL ABI parity, real 4-slice HQ-3 KLD, 0-ULP `M>1==M=1` / rollback / `.kvc` v2, honest Wayland `LOC_DISK_ONLY` + `<= 12.0 ms/block` cadence, and intact `/home/marcos/Downloads/qwen4_store/`. Formal verdict: **PASS (0 P0 / 0 P1 findings)**.
+
+---
+
+## Milestone 1F Summary (Slices 1–4 Code Complete — Pending Headless TTY Confirm & `m1f-passed`)
+
+### 1. Scope & Guardrail Compliance
+- **Zero GPU Shader or Pipeline Edits:** `git diff m1e-passed -- shaders/ src/gpu/pipelines/` is **completely empty**.
+- **Thermal / LACT Safety:** All verification runs keep `lactd` active (`--allow-high --no-require-max-mclk`, `45–56 °C` junction); `profile_peak` without `lactd` is permanently banned.
+
+### 2. Deliverables (Slices 1–4)
+- **Slice 1 (Option C-HQ3 Manifest & Dual-Format `UringPool`):** Implemented `src/runtime/ert_manifest.{h,cpp}` (`option_c_hq3_v1` strict validator), `11.09 GiB` 12-slice dual-format `UringPool` (`2,000` `4.5-bpw` + `6,032` `3.5-bpw` RAM slots, `0` disk experts), and HQ-3 exit-boundary (`L38–L39`) `4.5-bpw` RAM residency invariants in `ErtTable::verify_ert_hybrid_invariants()`.
+- **Slice 2 (Dual-Format CPU MoE Dispatch & Wayland Ranked RAM):** Wired dual-format `NVFP4_4_5BPW` / `Q3_SYM_E4M3` AVX2 CPU MoE dispatch in `DecodeScheduler`, `ert_manifest_option_c_hq3.json` boot allocation across `HEADLESS_32K`, `HEADLESS_264K`, and `WAYLAND_32K` (`512/512` `L38–L39` resident at `4.5-bpw`, `1.77%` Wayland disk miss rate vs `~45%` unranked).
+- **Slice 3 (Submit-Boundary Zero-NVMe RAM↔VRAM TinyLFU Swap):** Implemented deterministic commit-prefix TinyLFU tracking + cadence-clamped `MtpOrchestrator` batching + zero-NVMe `RAM(4.5-bpw) <-> VRAM(4.5-bpw)` PCIe DMA swaps (`K <= 4`, `0` dynamic Vulkan allocs, strict HQ-2/HQ-3 guards, `0-ULP` rollback & `M=2/M=3 == M=1` parity).
+- **Slice 4 (`-L 1F` Isolated A/B `>= 50 tok/s` Gate & Oracle Harness Hardening):** Added `tests/parity/test_1f_allocator_and_50tps_gate.cpp` (registered under CTest `-L 1F`), hardened `tools/oracle/q4_oracle_harness.py` with `--inter-trial-sleep` and `--kld-with-engram` (plus expanded 13-suite `self-test`), and updated docs.
+
+### 3. Verified Live Headless `264k` `M=2` & Full 5-Slice `ALL5` KLD Results
+- **Baseline (`m1e_passed`, `oracle_baseline_m1e_m2.json`, LACT-cooled):** `40.50 tok/s` (`CV = 0.26%`, `READY_FOR_SWARM`), `avg_step_ms = 38.71 ms`, `pure_gpu_ms = 15.70 ms`, `gpu_wait_ms = 22.85 ms`, `interior_vram_hit = 12.17%`.
+- **Option C-HQ3 Static (`ert_manifest_option_c_hq3.json`, `ram_4p5_budget = 2000`, `11.09 GiB` RAM pool):**
+  - Headless `264k` `M=2` median **`57.15 tok/s`** (`57.42` peak, **`+41.1%`** vs `m1e_passed`), `gpu_wait_ms = 9.11 ms` (`-13.74 ms`), `interior_vram_hit = 58.95%`, `0` disk misses, `0` swap, `hygiene_all_ok = true`.
+- **Full 5-Slice `ALL5` KLD (`N = 1,213`, Engram ON, vs `bf16_ref.q4logits`):**
+
+| Config | Mean KLD (`± 95% CI`) | `p99` KLD | `max` KLD | `Top-1%` | `in_dist` KLD | `ood` KLD |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `m1e_passed` (Unranked) | `0.15298` | `1.367` | `3.354` | `85.16%` | — | — |
+| **Option C-HQ3 Static** | **`0.12885 ± 0.00703`** (`-15.8%`) | **`1.18571`** (`-0.181`) | **`3.0650`** (`-0.289`) | **`86.73%`** (`+1.57 pp`) | **`0.0929`** | **`0.1551`** |
+
+### 4. `[PENDING HEADLESS TTY CONFIRM]`
+- **Final `LFU ON` Headless `264k` `M=2` `tok/s`:** `[PENDING HEADLESS TTY CONFIRM]`
+- **Direct `D_KL(Uniform_4p5 || Hybrid_OptC_HQ3)` (`<= 0.015` gate):** `[PENDING HEADLESS TTY CONFIRM]`
+- **`oracle_baseline_m1f_m2.json` `CONFIRMED_PROMOTE` SHA-256 & git tag `m1f-passed`:** `[PENDING HEADLESS TTY CONFIRM]`

@@ -97,39 +97,116 @@ void UringPool::shutdown() noexcept {
         free_slice_mem(s);
     }
     slices_.clear();
+    dual_format_ = false;
     total_slots_ = 0;
+    num_slots_4p5_ = 0;
+    num_slots_3p5_ = 0;
+    total_pool_bytes_ = 0;
     rings_ready_ = false;
     initialized_ = false;
 }
 
+std::vector<UringPoolSlicePlan> UringPool::plan_dual_format_slices(uint32_t num_slots_4p5,
+                                                                   uint32_t num_slots_3p5) noexcept {
+    std::vector<UringPoolSlicePlan> plans;
+    uint32_t next_slot = 0u;
+
+    auto append_region = [&](uint32_t count, Q4ExpertFormatId fmt, uint32_t slot_sz, uint32_t max_per_slice) {
+        uint32_t rem = count;
+        while (rem > 0u) {
+            const uint32_t take = (rem > max_per_slice) ? max_per_slice : rem;
+            const size_t raw_bytes = static_cast<size_t>(take) * static_cast<size_t>(slot_sz);
+            const size_t alloc_bytes = static_cast<size_t>(align_up(raw_bytes, kHugePage2MiB));
+            UringPoolSlicePlan p{};
+            p.format = fmt;
+            p.slot_bytes = slot_sz;
+            p.capacity_slots = take;
+            p.alloc_bytes = alloc_bytes;
+            p.first_slot_idx = next_slot;
+            plans.push_back(p);
+            next_slot += take;
+            rem -= take;
+        }
+    };
+
+    append_region(num_slots_4p5, Q4ExpertFormatId::NVFP4_4_5BPW, kSlot4p5Bytes, kSlots4p5Per1GiBSlice);
+    append_region(num_slots_3p5, Q4ExpertFormatId::Q3_SYM_E4M3,  kSlot3p5Bytes, kSlots3p5Per1GiBSlice);
+    return plans;
+}
+
 Q4Status UringPool::init(const UringPoolConfig& cfg, std::string* err) {
     shutdown();
-
-    if (cfg.slice_bytes == 0 || cfg.slice_bytes > kUringSliceMaxBytes) {
-        if (err) *err = "UringPool slice_bytes must be in (0, 1 GiB] (DEAD_ENDS #27)";
-        return Q4Status::INVALID_ARGUMENT;
-    }
 
     rlimit_memlock_bytes_ = query_rlimit_memlock_bytes();
     memlock_mode_ = (rlimit_memlock_bytes_ >= kFullMemlockThreshold)
                         ? MemlockMode::FULL_SLICES
                         : MemlockMode::STOCK_8MIB;
 
-    slot_format_ = cfg.slot_format;
-    slot_bytes_ = (slot_format_ == Q4ExpertFormatId::NVFP4_4_5BPW) ? kSlot4p5Bytes : kSlot3p5Bytes;
+    dual_format_ = cfg.dual_format;
+    total_slots_ = 0u;
+    num_slots_4p5_ = 0u;
+    num_slots_3p5_ = 0u;
+    total_pool_bytes_ = 0ULL;
 
-    slices_.reserve(cfg.num_slices);
-    total_slots_ = 0;
-    for (uint32_t i = 0; i < cfg.num_slices; ++i) {
-        UringPoolSlice s{};
-        if (!allocate_slice_mem(cfg.slice_bytes, cfg.prefer_hugetlb, &s)) {
-            if (err) *err = "Failed to allocate UringPool slice";
-            shutdown();
-            return Q4Status::OUT_OF_MEMORY;
+    if (cfg.dual_format) {
+        const auto plans = plan_dual_format_slices(cfg.num_slots_4p5, cfg.num_slots_3p5);
+        slices_.reserve(plans.size());
+        for (const auto& plan : plans) {
+            if (plan.alloc_bytes == 0 || plan.alloc_bytes > kUringSliceMaxBytes) {
+                if (err) *err = "Dual-format UringPool slice exceeds 1 GiB limit (DEAD_ENDS #27)";
+                shutdown();
+                return Q4Status::INVALID_ARGUMENT;
+            }
+            UringPoolSlice s{};
+            if (!allocate_slice_mem(plan.alloc_bytes, cfg.prefer_hugetlb, &s)) {
+                if (err) *err = "Failed to allocate dual-format UringPool slice";
+                shutdown();
+                return Q4Status::OUT_OF_MEMORY;
+            }
+            s.capacity_slots = plan.capacity_slots;
+            s.format         = plan.format;
+            s.slot_bytes     = plan.slot_bytes;
+            s.first_slot_idx = plan.first_slot_idx;
+            total_slots_ += s.capacity_slots;
+            total_pool_bytes_ += static_cast<uint64_t>(s.bytes);
+            slices_.push_back(s);
         }
-        s.capacity_slots = static_cast<uint32_t>(s.bytes / slot_bytes_);
-        total_slots_ += s.capacity_slots;
-        slices_.push_back(s);
+        num_slots_4p5_ = cfg.num_slots_4p5;
+        num_slots_3p5_ = cfg.num_slots_3p5;
+        slot_format_ = (num_slots_4p5_ > 0u) ? Q4ExpertFormatId::NVFP4_4_5BPW : Q4ExpertFormatId::Q3_SYM_E4M3;
+        slot_bytes_  = (slot_format_ == Q4ExpertFormatId::NVFP4_4_5BPW) ? kSlot4p5Bytes : kSlot3p5Bytes;
+    } else {
+        if (cfg.slice_bytes == 0 || cfg.slice_bytes > kUringSliceMaxBytes) {
+            if (err) *err = "UringPool slice_bytes must be in (0, 1 GiB] (DEAD_ENDS #27)";
+            return Q4Status::INVALID_ARGUMENT;
+        }
+
+        slot_format_ = cfg.slot_format;
+        slot_bytes_ = (slot_format_ == Q4ExpertFormatId::NVFP4_4_5BPW) ? kSlot4p5Bytes : kSlot3p5Bytes;
+
+        slices_.reserve(cfg.num_slices);
+        for (uint32_t i = 0; i < cfg.num_slices; ++i) {
+            UringPoolSlice s{};
+            if (!allocate_slice_mem(cfg.slice_bytes, cfg.prefer_hugetlb, &s)) {
+                if (err) *err = "Failed to allocate UringPool slice";
+                shutdown();
+                return Q4Status::OUT_OF_MEMORY;
+            }
+            s.capacity_slots = static_cast<uint32_t>(s.bytes / slot_bytes_);
+            s.format         = slot_format_;
+            s.slot_bytes     = slot_bytes_;
+            s.first_slot_idx = total_slots_;
+            total_slots_ += s.capacity_slots;
+            total_pool_bytes_ += static_cast<uint64_t>(s.bytes);
+            slices_.push_back(s);
+        }
+        if (slot_format_ == Q4ExpertFormatId::NVFP4_4_5BPW) {
+            num_slots_4p5_ = total_slots_;
+            num_slots_3p5_ = 0u;
+        } else {
+            num_slots_4p5_ = 0u;
+            num_slots_3p5_ = total_slots_;
+        }
     }
 
     if (cfg.init_rings) {
@@ -212,15 +289,103 @@ Q4Status UringPool::init(const UringPoolConfig& cfg, std::string* err) {
     return Q4Status::OK;
 }
 
-void* UringPool::slot_ptr(uint32_t global_slot_idx) const noexcept {
-    uint32_t rem = global_slot_idx;
-    for (const auto& s : slices_) {
-        if (rem < s.capacity_slots) {
-            return static_cast<uint8_t*>(s.base) + static_cast<size_t>(rem) * slot_bytes_;
-        }
-        rem -= s.capacity_slots;
+bool UringPool::resolve_slot_location(uint32_t ram_slot_idx,
+                                      uint32_t* out_slice_idx,
+                                      size_t* out_slice_offset,
+                                      uint32_t* out_slot_bytes) const noexcept {
+    if (ram_slot_idx >= total_slots_) {
+        return false;
     }
-    return nullptr;
+    for (uint32_t idx = 0u; idx < static_cast<uint32_t>(slices_.size()); ++idx) {
+        const auto& s = slices_[idx];
+        if (ram_slot_idx >= s.first_slot_idx && ram_slot_idx < s.first_slot_idx + s.capacity_slots) {
+            const uint32_t local_idx = ram_slot_idx - s.first_slot_idx;
+            const size_t offset = static_cast<size_t>(local_idx) * static_cast<size_t>(s.slot_bytes);
+            if (offset + static_cast<size_t>(s.slot_bytes) > s.bytes) {
+                return false;
+            }
+            if (out_slice_idx)    *out_slice_idx    = idx;
+            if (out_slice_offset) *out_slice_offset = offset;
+            if (out_slot_bytes)   *out_slot_bytes   = s.slot_bytes;
+            return true;
+        }
+    }
+    return false;
+}
+
+void* UringPool::slot_ptr(uint32_t ram_slot_idx) const noexcept {
+    uint32_t slice_idx = 0u;
+    size_t slice_off = 0u;
+    uint32_t sb = 0u;
+    if (!resolve_slot_location(ram_slot_idx, &slice_idx, &slice_off, &sb)) {
+        return nullptr;
+    }
+    return static_cast<uint8_t*>(slices_[slice_idx].base) + slice_off;
+}
+
+Q4ExpertFormatId UringPool::slot_format_of(uint32_t ram_slot_idx) const noexcept {
+    if (dual_format_) {
+        return (ram_slot_idx < num_slots_4p5_)
+                   ? Q4ExpertFormatId::NVFP4_4_5BPW
+                   : Q4ExpertFormatId::Q3_SYM_E4M3;
+    }
+    return slot_format_;
+}
+
+uint32_t UringPool::slot_bytes_of(uint32_t ram_slot_idx) const noexcept {
+    return (slot_format_of(ram_slot_idx) == Q4ExpertFormatId::NVFP4_4_5BPW)
+               ? kSlot4p5Bytes
+               : kSlot3p5Bytes;
+}
+
+Q4Status UringPool::read_slot_fixed(int fd,
+                                    uint64_t file_offset,
+                                    uint32_t ram_slot_idx,
+                                    std::string* err) {
+    uint32_t slice_idx = 0u;
+    size_t slice_off = 0u;
+    uint32_t slot_sz = 0u;
+    if (!rings_ready_ || fd < 0 || !resolve_slot_location(ram_slot_idx, &slice_idx, &slice_off, &slot_sz)) {
+        return Q4Status::INVALID_ARGUMENT;
+    }
+    if (!is_aligned(file_offset, kPageAlignBytes) || !is_aligned(slot_sz, kPageAlignBytes)) {
+        return Q4Status::ALIGNMENT_VIOLATION;
+    }
+    void* dst = static_cast<uint8_t*>(slices_[slice_idx].base) + slice_off;
+    if (memlock_mode_ == MemlockMode::FULL_SLICES) {
+        io_uring_sqe* sqe = io_uring_get_sqe(&ring_bulk_);
+        if (!sqe) {
+            if (err) *err = "io_uring_get_sqe(bulk slot) returned nullptr";
+            return Q4Status::IO_URING_SUBMIT_FAILED;
+        }
+        const int buf_idx = static_cast<int>(kBulkBounceStages + slice_idx);
+        io_uring_prep_read_fixed(sqe, fd, dst, slot_sz, file_offset, buf_idx);
+        const int sub = io_uring_submit_and_wait(&ring_bulk_, 1);
+        if (sub < 0) {
+            if (err) *err = std::string("io_uring_submit_and_wait(bulk slot) failed: ") + std::strerror(-sub);
+            return Q4Status::IO_URING_SUBMIT_FAILED;
+        }
+        io_uring_cqe* cqe = nullptr;
+        const int wr = io_uring_wait_cqe(&ring_bulk_, &cqe);
+        if (wr < 0 || !cqe) {
+            if (err) *err = "io_uring_wait_cqe(bulk slot) failed";
+            return Q4Status::IO_READ_FAILED;
+        }
+        const int res = cqe->res;
+        io_uring_cqe_seen(&ring_bulk_, cqe);
+        if (res != static_cast<int>(slot_sz)) {
+            if (err) *err = "READ_FIXED(bulk slot) short read or error: " + std::to_string(res);
+            return Q4Status::IO_READ_FAILED;
+        }
+        return Q4Status::OK;
+    }
+    // STOCK_8MIB: bounce through stage 0 (2 MiB >= max slot size 1,773,568 B).
+    const Q4Status st = read_fixed_bulk(fd, file_offset, slot_sz, 0u, err);
+    if (!is_ok(st)) {
+        return st;
+    }
+    std::memcpy(dst, bulk_stage_ptr(0u), slot_sz);
+    return Q4Status::OK;
 }
 
 void* UringPool::bulk_stage_ptr(uint32_t stage_idx) const noexcept {

@@ -134,7 +134,8 @@ constexpr uint8_t ert_get_last_epoch(const Q4ErtEntry& e) noexcept {
 // Validates HQ-1, HQ-2, and HQ-3 invariants on an ERT entry
 constexpr Q4Error validate_ert_entry(uint32_t layer_id,
                                      const Q4ErtEntry& e,
-                                     uint32_t num_layers = kNumLayers) noexcept {
+                                     uint32_t num_layers = kNumLayers,
+                                     bool allow_exit_boundary_ram4p5 = false) noexcept {
     const Q4ExpertTier tier = ert_get_tier(e);
     const uint8_t fmt       = ert_get_format_id(e);
     const bool sealed       = ert_is_boundary_sealed(e);
@@ -143,9 +144,15 @@ constexpr Q4Error validate_ert_entry(uint32_t layer_id,
     if (hq1 != Q4Error::OK) {
         return hq1;
     }
-    const Q4Error hq3 = validate_hq3_boundary_residency(layer_id, tier, fmt, num_layers);
+    const Q4Error hq3 = validate_hq3_boundary_residency(
+        layer_id, tier, fmt, num_layers, allow_exit_boundary_ram4p5);
     if (hq3 != Q4Error::OK) {
         return hq3;
+    }
+    if (allow_exit_boundary_ram4p5 &&
+        is_entry_boundary_layer(layer_id, num_layers) &&
+        ert_get_lock_state(e) != Q4ErtLockState::PINNED) {
+        return Q4Error::BOUNDARY_RESIDENCY_VIOLATION;
     }
     return Q4Error::OK;
 }

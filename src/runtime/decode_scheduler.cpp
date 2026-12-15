@@ -1,4 +1,5 @@
 #include "runtime/decode_scheduler.h"
+#include "runtime/ert_manifest.h"
 
 #include <immintrin.h>
 #include <sys/resource.h>
@@ -148,6 +149,8 @@ void DecodeScheduler::shutdown() noexcept {
     weights_               = {};
     rt_bdas_               = {};
     telemetry_             = {};
+    l2_l39_vram_hits_      = 0ULL;
+    l2_l39_cpu_misses_     = 0ULL;
     mtp_rounds_timed_      = 0ULL;
     pending_aux_cb_rec_ms_ = 0.0;
     seq_len_               = 0u;
@@ -253,6 +256,23 @@ Q4Status DecodeScheduler::init(const DecodeSchedulerInitParams& params, std::str
     shutdown();
 
     cfg_                   = params.config;
+    if (!params.ert_manifest_path.empty()) {
+        cfg_.ert_manifest_path                  = params.ert_manifest_path;
+        cfg_.ram_4p5_budget                     = params.ram_4p5_budget;
+        cfg_.unpin_cold_exit_boundary_to_ram4p5 = params.unpin_cold_exit_boundary_to_ram4p5;
+    }
+    if (params.enable_headless_lfu_promo) {
+        cfg_.enable_headless_lfu_promo = true;
+    }
+    if (params.lfu_promo_cadence != 16u && cfg_.lfu_promo_cadence == 16u) {
+        cfg_.lfu_promo_cadence = params.lfu_promo_cadence;
+    }
+    if (params.allow_nvme_promo_headless) {
+        cfg_.allow_nvme_promo_headless = true;
+    }
+    if (cfg_.lfu_promo_cadence == 0u) {
+        cfg_.lfu_promo_cadence = 16u;
+    }
     force_uniform_4p5_cpu_ = params.force_uniform_4p5_cpu;
     if (force_uniform_4p5_cpu_) {
         // Honest NVMe O_DIRECT reads under --uniform-4p5: 400 ms/layer ceiling keeps any 10-layer block <= 4.0s
@@ -484,13 +504,24 @@ Q4Status DecodeScheduler::init(const DecodeSchedulerInitParams& params, std::str
     st = load_experts_into_vram_and_ram(params, err);
     if (!is_ok(st)) { shutdown(); return st; }
 
-    // 4. Initialize Wayland PromoPrefetchController
+    // 4. Initialize Wayland PromoPrefetchController & Headless TinyLFU Controller
     PromoPrefetchConfig pcfg{};
-    pcfg.wayland_mode    = is_wayland;
-    pcfg.resskip_enabled = cfg_.resskip_enabled;
-    pcfg.resskip_thresh  = cfg_.resskip_thresh;
-    pcfg.num_layers      = q4k_.header().num_layers;
+    pcfg.wayland_mode              = is_wayland;
+    pcfg.resskip_enabled           = cfg_.resskip_enabled;
+    pcfg.resskip_thresh            = cfg_.resskip_thresh;
+    pcfg.num_layers                = q4k_.header().num_layers;
+    pcfg.headless_lfu_enabled      = !is_wayland && cfg_.enable_headless_lfu_promo && !force_uniform_4p5_cpu_;
+    pcfg.headless_lfu_cadence      = cfg_.lfu_promo_cadence;
+    pcfg.headless_lfu_max_swaps    = kHeadlessLfuMaxSwapsPerStep;
+    pcfg.headless_lfu_age_period   = kHeadlessLfuDefaultAgePeriod;
+    pcfg.headless_lfu_boot_prior   = kHeadlessLfuDefaultBootPrior;
+    pcfg.allow_nvme_promo_headless = cfg_.allow_nvme_promo_headless;
     promo_.init(pcfg, arena_.hot_expert_slot_count());
+    headless_lfu_swaps_.clear();
+    headless_lfu_swaps_.reserve(kHeadlessLfuMaxSwapsPerStep);
+    staged_route_active_m_ = 0u;
+    lfu_observe_ms_total_  = 0.0;
+    lfu_observe_calls_     = 0ULL;
 
     rebar_.set_watchdog_timeout_us(cfg_.moe_watchdog_us);
     initialized_ = true;
@@ -1176,6 +1207,276 @@ Q4Status DecodeScheduler::load_experts_into_vram_and_ram(const DecodeSchedulerIn
         return to_q4_status(einit);
     }
 
+    const std::string& manifest_path =
+        !params.ert_manifest_path.empty() ? params.ert_manifest_path : cfg_.ert_manifest_path;
+    const uint32_t req_ram_4p5_budget =
+        !params.ert_manifest_path.empty() ? params.ram_4p5_budget : cfg_.ram_4p5_budget;
+    const bool unpin_exit_bnd =
+        !params.ert_manifest_path.empty() ? params.unpin_cold_exit_boundary_to_ram4p5
+                                          : cfg_.unpin_cold_exit_boundary_to_ram4p5;
+
+    // Milestone 1F Slice 2: Option C-HQ3 Ranked Boot Placement (only when manifest supplied & not uniform-4.5)
+    if (!manifest_path.empty() && !force_uniform_4p5_cpu_) {
+        Q4ErtManifest manifest{};
+        Q4Status st = load_ert_manifest_json(manifest_path, &manifest, err);
+        if (!is_ok(st)) return st;
+
+        ert_.set_allow_exit_boundary_ram4p5(unpin_exit_bnd);
+
+        std::array<bool, kTotalRoutedExperts> in_vram{};
+        std::array<bool, kTotalRoutedExperts> in_ram4p5{};
+
+        struct VramAssign {
+            uint32_t       flat_idx;
+            Q4ErtLockState lock_state;
+            bool           is_bnd;
+        };
+        std::vector<VramAssign> vram_list;
+        vram_list.reserve(hot_cap);
+
+        // 1. Entry boundary L00..L01 (512 experts): ALWAYS VRAM PINNED (HQ-3 / Engram window).
+        uint32_t entry_bnd_count = 0u;
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(sindex.size()); ++i) {
+            if (is_entry_boundary_layer(sindex[i].layer_id, num_l)) {
+                vram_list.push_back(VramAssign{i, Q4ErtLockState::PINNED, true});
+                in_vram[i] = true;
+                ++entry_bnd_count;
+            }
+        }
+        if (entry_bnd_count > hot_cap) {
+            if (err) *err = "HQ-3 violation: VramArena hot slots < L00-L01 entry boundary count";
+            return Q4Status::BOUNDARY_RESIDENCY_VIOLATION;
+        }
+
+        // 2. Exit boundary L38..L39 pinning (if !unpin_exit_bnd) + L02..L39 priority VRAM fill.
+        if (!unpin_exit_bnd) {
+            for (uint32_t i = 0u; i < static_cast<uint32_t>(sindex.size()); ++i) {
+                if (is_exit_boundary_layer(sindex[i].layer_id, num_l)) {
+                    vram_list.push_back(VramAssign{i, Q4ErtLockState::PINNED, true});
+                    in_vram[i] = true;
+                }
+            }
+            if (vram_list.size() > hot_cap) {
+                if (err) *err = "HQ-3 violation: VramArena hot slots < full boundary expert count";
+                return Q4Status::BOUNDARY_RESIDENCY_VIOLATION;
+            }
+        }
+
+        for (uint32_t flat : manifest.vram_l2_l39_priority) {
+            if (vram_list.size() >= hot_cap) break;
+            if (flat >= sindex.size() || in_vram[flat]) continue;
+            const bool is_bnd = is_boundary_layer(sindex[flat].layer_id, num_l);
+            vram_list.push_back(VramAssign{flat, Q4ErtLockState::UNLOCKED, is_bnd});
+            in_vram[flat] = true;
+        }
+
+        const uint32_t vram_l2_l39_count = static_cast<uint32_t>(vram_list.size()) - entry_bnd_count;
+
+        // Count cold exit-boundary (L38..L39) experts not placed in VRAM (must ALL go to RAM 4.5-bpw!).
+        uint32_t cold_exit_bnd_count = 0u;
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(sindex.size()); ++i) {
+            if (is_exit_boundary_layer(sindex[i].layer_id, num_l) && !in_vram[i]) {
+                ++cold_exit_bnd_count;
+            }
+        }
+
+        const uint32_t remaining_experts = static_cast<uint32_t>(sindex.size()) - static_cast<uint32_t>(vram_list.size());
+        const bool is_wayland = (cfg_.profile == Q4RuntimeProfile::WAYLAND_32K);
+
+        std::vector<uint32_t> ram_4p5_list;
+        std::vector<uint32_t> ram_3p5_list;
+
+        if (!is_wayland) {
+            // Headless (32k / 264k): 0 disk experts!
+            // Guarantee HQ-3 safety floor: all non-VRAM L38..L39 experts MUST be in ram_4p5_list.
+            const uint32_t eff_4p5_budget =
+                std::min<uint32_t>(std::max<uint32_t>(req_ram_4p5_budget, cold_exit_bnd_count),
+                                   remaining_experts);
+            ram_4p5_list.reserve(eff_4p5_budget);
+            for (uint32_t flat : manifest.ram_4p5_priority) {
+                if (ram_4p5_list.size() >= eff_4p5_budget) break;
+                if (flat >= sindex.size() || in_vram[flat]) continue;
+                ram_4p5_list.push_back(flat);
+                in_ram4p5[flat] = true;
+            }
+            ram_3p5_list.reserve(remaining_experts - ram_4p5_list.size());
+            for (uint32_t flat : manifest.vram_l2_l39_priority) {
+                if (flat >= sindex.size() || in_vram[flat] || in_ram4p5[flat]) continue;
+                ram_3p5_list.push_back(flat);
+            }
+        } else {
+            // Wayland 32k: respect live MemAvailable minus >= 2.5 GiB desktop headroom (capped at 7,200 * 3.5-bpw bytes).
+            const MeminfoSnapshot live_mi = sample_meminfo();
+            const uint64_t avail_bytes    = live_mi.mem_available_kib * 1024ULL;
+            const uint64_t reserve_bytes  = 2560ULL * kMiB;
+            uint64_t wl_ram_budget_bytes  = 4189ULL * static_cast<uint64_t>(kSlot3p5Bytes);
+            if (avail_bytes > reserve_bytes) {
+                wl_ram_budget_bytes = std::min<uint64_t>(
+                    avail_bytes - reserve_bytes,
+                    7200ULL * static_cast<uint64_t>(kSlot3p5Bytes));
+            }
+            const uint32_t max_4p5_by_ram = static_cast<uint32_t>(wl_ram_budget_bytes / kSlot4p5Bytes);
+            if (max_4p5_by_ram < cold_exit_bnd_count) {
+                if (err) *err = "HQ-3 violation: Wayland RAM budget cannot fit cold L38-L39 4.5-bpw experts";
+                return Q4Status::OUT_OF_MEMORY;
+            }
+            const uint32_t target_4p5 = std::min<uint32_t>(
+                std::max<uint32_t>(req_ram_4p5_budget, cold_exit_bnd_count),
+                std::min<uint32_t>(max_4p5_by_ram, remaining_experts));
+
+            ram_4p5_list.reserve(target_4p5);
+            for (uint32_t flat : manifest.ram_4p5_priority) {
+                if (ram_4p5_list.size() >= target_4p5) break;
+                if (flat >= sindex.size() || in_vram[flat]) continue;
+                ram_4p5_list.push_back(flat);
+                in_ram4p5[flat] = true;
+            }
+
+            const uint64_t used_4p5_bytes = static_cast<uint64_t>(ram_4p5_list.size()) * kSlot4p5Bytes;
+            const uint64_t rem_bytes_for_3p5 =
+                (wl_ram_budget_bytes > used_4p5_bytes) ? (wl_ram_budget_bytes - used_4p5_bytes) : 0ULL;
+            const uint32_t max_3p5 = static_cast<uint32_t>(rem_bytes_for_3p5 / kSlot3p5Bytes);
+
+            ram_3p5_list.reserve(std::min<uint32_t>(max_3p5, remaining_experts - static_cast<uint32_t>(ram_4p5_list.size())));
+            for (uint32_t flat : manifest.vram_l2_l39_priority) {
+                if (ram_3p5_list.size() >= max_3p5) break;
+                if (flat >= sindex.size() || in_vram[flat] || in_ram4p5[flat]) continue;
+                ram_3p5_list.push_back(flat);
+            }
+        }
+
+        // Strict HQ-3 safety check: zero non-VRAM L38..L39 experts may escape ram_4p5_list.
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(sindex.size()); ++i) {
+            if (is_exit_boundary_layer(sindex[i].layer_id, num_l) && !in_vram[i] && !in_ram4p5[i]) {
+                if (err) *err = "HQ-3 violation: cold L38-L39 expert missing from ram_4p5_list";
+                return Q4Status::BOUNDARY_RESIDENCY_VIOLATION;
+            }
+        }
+
+        // Initialize dual-format UringPool (4.5-bpw region [0..num_4p5), 3.5-bpw region [num_4p5..total)).
+        io::UringPoolConfig ucfg{};
+        ucfg.dual_format    = true;
+        ucfg.num_slots_4p5  = static_cast<uint32_t>(ram_4p5_list.size());
+        ucfg.num_slots_3p5  = static_cast<uint32_t>(ram_3p5_list.size());
+        ucfg.prefer_hugetlb = true;
+        ucfg.init_rings     = true;
+        st = uring_pool_.init(ucfg, err);
+        if (!is_ok(st)) return st;
+
+        // Upload Hot 4.5-bpw VRAM experts
+        void* raw_4p5 = nullptr;
+        if (posix_memalign(&raw_4p5, kPageAlignBytes, kSlot4p5Bytes) != 0 || raw_4p5 == nullptr) {
+            return Q4Status::OUT_OF_MEMORY;
+        }
+        auto* slot_4p5 = reinterpret_cast<Q4Nvfp4ExpertSlot*>(raw_4p5);
+
+        uint32_t next_vram_slot = 0u;
+        for (const auto& va : vram_list) {
+            const auto& se = sindex[va.flat_idx];
+            st = q4k_.read_slot_4p5(va.flat_idx, slot_4p5, false, err);
+            if (!is_ok(st)) { std::free(raw_4p5); return st; }
+            const uint64_t dst_off = arena_.expert_slot_offset(next_vram_slot);
+            st = upload_to_vram(slot_4p5, kSlot4p5Bytes, arena_.buffer(), dst_off, err);
+            if (!is_ok(st)) { std::free(raw_4p5); return st; }
+
+            const Q4Error ee = ert_.set_entry(
+                se.layer_id, se.expert_id,
+                Q4ExpertTier::LOC_VRAM_SLOT,
+                va.lock_state,
+                static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW),
+                va.is_bnd,
+                next_vram_slot,
+                kErtInvalidRamSlot,
+                nullptr,
+                num_l);
+            if (ee != Q4Error::OK) { std::free(raw_4p5); return to_q4_status(ee); }
+            ++next_vram_slot;
+        }
+        std::free(raw_4p5);
+
+        // Load Tier-2A RAM 4.5-bpw experts into UringPool [0 .. num_slots_4p5)
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(ram_4p5_list.size()); ++i) {
+            const uint32_t flat = ram_4p5_list[i];
+            const auto& se = sindex[flat];
+            void* ram_ptr = uring_pool_.slot_ptr(i);
+            if (ram_ptr == nullptr) {
+                if (err) *err = "Dual-format UringPool returned null ptr for 4.5-bpw slot";
+                return Q4Status::OUT_OF_MEMORY;
+            }
+            st = q4k_.read_slot_4p5(flat, reinterpret_cast<Q4Nvfp4ExpertSlot*>(ram_ptr), false, err);
+            if (!is_ok(st)) return st;
+
+            const bool is_bnd = is_boundary_layer(se.layer_id, num_l);
+            const Q4Error ee = ert_.set_entry(
+                se.layer_id, se.expert_id,
+                Q4ExpertTier::LOC_RAM_SLOT,
+                Q4ErtLockState::UNLOCKED,
+                static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW),
+                is_bnd,
+                kErtInvalidVramSlot,
+                i,
+                ram_ptr,
+                num_l);
+            if (ee != Q4Error::OK) return to_q4_status(ee);
+        }
+
+        // Load Tier-2B RAM 3.5-bpw experts into UringPool [num_slots_4p5 .. total)
+        const uint32_t base_3p5 = static_cast<uint32_t>(ram_4p5_list.size());
+        for (uint32_t j = 0u; j < static_cast<uint32_t>(ram_3p5_list.size()); ++j) {
+            const uint32_t flat = ram_3p5_list[j];
+            const auto& se = sindex[flat];
+            const uint32_t ram_slot = base_3p5 + j;
+            void* ram_ptr = uring_pool_.slot_ptr(ram_slot);
+            if (ram_ptr == nullptr) {
+                if (err) *err = "Dual-format UringPool returned null ptr for 3.5-bpw slot";
+                return Q4Status::OUT_OF_MEMORY;
+            }
+            st = q4k_.read_slot_3p5(flat, reinterpret_cast<Q4Cold3p5ExpertSlot*>(ram_ptr), false, err);
+            if (!is_ok(st)) return st;
+
+            const Q4Error ee = ert_.set_entry(
+                se.layer_id, se.expert_id,
+                Q4ExpertTier::LOC_RAM_SLOT,
+                Q4ErtLockState::UNLOCKED,
+                static_cast<uint8_t>(Q4ExpertFormatId::Q3_SYM_E4M3),
+                false,
+                kErtInvalidVramSlot,
+                ram_slot,
+                ram_ptr,
+                num_l);
+            if (ee != Q4Error::OK) return to_q4_status(ee);
+        }
+
+        // Verify HQ-1..HQ-3 across all 10,240 entries BEFORE syncing ERT mirror to GPU!
+        const Q4Error inv_err = ert_.verify_ert_hybrid_invariants(num_l, unpin_exit_bnd);
+        if (inv_err != Q4Error::OK) {
+            if (err) {
+                *err = std::string("verify_ert_hybrid_invariants failed after Option C-HQ3 boot: ") +
+                       q4_error_name(inv_err);
+            }
+            return to_q4_status(inv_err);
+        }
+
+        telemetry_.ram_4p5_active_slots = static_cast<uint32_t>(ram_4p5_list.size());
+        const uint32_t disk_count = remaining_experts -
+                                    static_cast<uint32_t>(ram_4p5_list.size()) -
+                                    static_cast<uint32_t>(ram_3p5_list.size());
+        const double ram_gib = static_cast<double>(uring_pool_.total_pool_bytes()) /
+                               (1024.0 * 1024.0 * 1024.0);
+        std::fprintf(stderr,
+                     "[qwen4_ert] Option C-HQ3 boot: vram_l0_l1=%u vram_l2_l39=%u "
+                     "ram_4p5=%zu (exit_l38_l39=%u) ram_3p5=%zu disk=%u ram_pool=%.4f GiB\n",
+                     entry_bnd_count,
+                     vram_l2_l39_count,
+                     ram_4p5_list.size(),
+                     cold_exit_bnd_count,
+                     ram_3p5_list.size(),
+                     disk_count,
+                     ram_gib);
+
+        return sync_ert_to_gpu(err);
+    }
+
     // Partition experts: boundary (L0,L1,L38,L39) MUST be VRAM PINNED (HQ-3);
     // interior experts sorted by imatrix_priority fill remaining VRAM hot slots,
     // then remaining interior experts go to 3.5-bpw Cold RAM (0 disk experts in Headless!).
@@ -1314,6 +1615,235 @@ Q4Status DecodeScheduler::sync_ert_to_gpu(std::string* err) {
     return upload_to_vram(&ert_.raw_table(), kErtTableBytes, scratch_buf_.buf, off_ert_mirror_, err);
 }
 
+Q4Status DecodeScheduler::execute_ram4p5_vram_swaps(const std::vector<SwapPair>& swaps,
+                                                    std::string* err) {
+    if (!initialized_) {
+        if (err) *err = "execute_ram4p5_vram_swaps: scheduler not initialized";
+        return Q4Status::INVALID_ARGUMENT;
+    }
+    if (swaps.empty()) return Q4Status::OK;
+
+    const uint32_t num_l   = q4k_.header().num_layers;
+    const uint32_t hot_cap = arena_.hot_expert_slot_count();
+
+    struct ValidatedSwap {
+        SwapPair pair{};
+        uint32_t vram_flat = 0u;
+        uint32_t ram_flat  = 0u;
+        uint32_t vram_slot = 0u;
+        void*    ram_ptr   = nullptr;
+    };
+
+    ValidatedSwap batch[kHeadlessLfuMaxSwapsPerStep]{};
+    uint32_t batch_count = 0u;
+    bool saw_hq2_violation = false;
+
+    for (const SwapPair& sp : swaps) {
+        if (batch_count >= kHeadlessLfuMaxSwapsPerStep) break;
+        if (sp.vram_layer >= num_l || sp.ram_layer >= num_l ||
+            sp.vram_expert >= kExpertsPerLayer || sp.ram_expert >= kExpertsPerLayer) {
+            continue;
+        }
+        const uint32_t v_flat = ert_flat_index(sp.vram_layer, sp.vram_expert);
+        const uint32_t r_flat = ert_flat_index(sp.ram_layer, sp.ram_expert);
+        if (v_flat == r_flat) continue;
+
+        const Q4ErtEntry& v_ent = ert_.entry(sp.vram_layer, sp.vram_expert);
+        const Q4ErtEntry& r_ent = ert_.entry(sp.ram_layer, sp.ram_expert);
+
+        // HQ-2 strict: NEVER promote Q3_SYM_E4M3 (format_id == 1) RAM slots into VRAM!
+        if (ert_get_format_id(r_ent) != static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW)) {
+            promo_.record_hq2_violation();
+            telemetry_.hq2_promo_violations = promo_.stats().hq2_violations_blocked;
+            saw_hq2_violation = true;
+            continue;
+        }
+
+        // HQ-3 strict: victim must be UNLOCKED LOC_VRAM_SLOT + NVFP4_4_5BPW, never L00-L01 PINNED.
+        if (is_entry_boundary_layer(sp.vram_layer, num_l) ||
+            (is_exit_boundary_layer(sp.vram_layer, num_l) && !ert_.allow_exit_boundary_ram4p5()) ||
+            ert_get_tier(v_ent) != Q4ExpertTier::LOC_VRAM_SLOT ||
+            ert_get_lock_state(v_ent) != Q4ErtLockState::UNLOCKED ||
+            ert_get_format_id(v_ent) != static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW)) {
+            continue;
+        }
+
+        // Candidate must be UNLOCKED LOC_RAM_SLOT + NVFP4_4_5BPW with valid CPU pointer.
+        void* const r_ptr = ert_.ram_slot_ptr(sp.ram_layer, sp.ram_expert);
+        if (ert_get_tier(r_ent) != Q4ExpertTier::LOC_RAM_SLOT ||
+            ert_get_lock_state(r_ent) != Q4ErtLockState::UNLOCKED ||
+            r_ptr == nullptr) {
+            continue;
+        }
+
+        const uint32_t v_slot = ert_get_vram_slot(v_ent);
+        if (v_slot >= hot_cap) continue;
+
+        // Reject duplicate victim or candidate inside the same batch
+        bool dup = false;
+        for (uint32_t i = 0u; i < batch_count; ++i) {
+            if (batch[i].vram_flat == v_flat || batch[i].ram_flat == r_flat ||
+                batch[i].vram_flat == r_flat || batch[i].ram_flat == v_flat ||
+                batch[i].vram_slot == v_slot || batch[i].ram_ptr == r_ptr) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
+        batch[batch_count++] = ValidatedSwap{sp, v_flat, r_flat, v_slot, r_ptr};
+    }
+
+    if (batch_count == 0u) {
+        if (saw_hq2_violation) {
+            if (err) *err = "HQ-2 violation: refused Q3_SYM_E4M3 RAM slot promotion into VRAM";
+            return Q4Status::INVALID_PROMO_FORMAT;
+        }
+        return Q4Status::OK;
+    }
+
+    // Verify staging capacity (2 * K * 1.69 MiB + 80 KiB <= 14.3 MiB << 128 MiB GTT_STAGING)
+    const uint64_t k_u64            = static_cast<uint64_t>(batch_count);
+    const uint64_t d2h_base_off     = 0ULL;
+    const uint64_t h2d_base_off     = k_u64 * kSlot4p5Bytes;
+    const uint64_t ert_stage_off    = 2ULL * k_u64 * kSlot4p5Bytes;
+    if (ert_stage_off + kErtTableBytes > kGttStagingTotalBytes) {
+        if (err) *err = "execute_ram4p5_vram_swaps: staging capacity exceeded";
+        return Q4Status::INVALID_ARGUMENT;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    VkDevice dev = vk_.device();
+    auto* const staging_bytes = static_cast<uint8_t*>(staging_.mapped_ptr());
+
+    // Step A (D2H victim backup): copy all K victims VRAM -> GTT_STAGING[0 .. K)
+    vkResetCommandBuffer(cmd_, 0u);
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) {
+        if (err) *err = "execute_ram4p5_vram_swaps: vkBeginCommandBuffer (Step A) failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    for (uint32_t i = 0u; i < batch_count; ++i) {
+        VkBufferCopy region{};
+        region.srcOffset = arena_.expert_slot_offset(batch[i].vram_slot);
+        region.dstOffset = d2h_base_off + static_cast<uint64_t>(i) * kSlot4p5Bytes;
+        region.size      = kSlot4p5Bytes;
+        vkCmdCopyBuffer(cmd_, arena_.buffer(), staging_.buffer(), 1u, &region);
+    }
+
+    VkMemoryBarrier d2h_mb{};
+    d2h_mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    d2h_mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    d2h_mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd_,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT,
+                         0u, 1u, &d2h_mb, 0u, nullptr, 0u, nullptr);
+
+    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
+        if (err) *err = "execute_ram4p5_vram_swaps: vkEndCommandBuffer (Step A) failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    vkResetFences(dev, 1u, &fence_);
+    VkSubmitInfo si{};
+    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers    = &cmd_;
+    if (vkQueueSubmit(vk_.compute_queue(), 1u, &si, fence_) != VK_SUCCESS) {
+        if (err) *err = "execute_ram4p5_vram_swaps: vkQueueSubmit (Step A) failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    // Step B (H2D candidate stage — overlapped while Step A D2H DMA is in flight on PCIe!)
+    for (uint32_t i = 0u; i < batch_count; ++i) {
+        std::memcpy(staging_bytes + h2d_base_off + static_cast<uint64_t>(i) * kSlot4p5Bytes,
+                    batch[i].ram_ptr,
+                    kSlot4p5Bytes);
+    }
+
+    // Wait for Step A D2H fence, then copy victims into the freed CPU 4.5-bpw RAM slots
+    if (vkWaitForFences(dev, 1u, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        if (err) *err = "execute_ram4p5_vram_swaps: vkWaitForFences (Step A) failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+    for (uint32_t i = 0u; i < batch_count; ++i) {
+        std::memcpy(batch[i].ram_ptr,
+                    staging_bytes + d2h_base_off + static_cast<uint64_t>(i) * kSlot4p5Bytes,
+                    kSlot4p5Bytes);
+    }
+
+    // Update host ERT atomically and verify all HQ-1..HQ-3 invariants BEFORE GPU upload
+    for (uint32_t i = 0u; i < batch_count; ++i) {
+        const Q4Error sw_err = ert_.swap_vram_and_ram4p5(
+            batch[i].pair.vram_layer, batch[i].pair.vram_expert,
+            batch[i].pair.ram_layer, batch[i].pair.ram_expert,
+            num_l);
+        if (sw_err != Q4Error::OK) {
+            if (err) *err = std::string("execute_ram4p5_vram_swaps: swap_vram_and_ram4p5 failed: ") + q4_error_name(sw_err);
+            return to_q4_status(sw_err);
+        }
+    }
+    const Q4Error inv_err = ert_.verify_ert_hybrid_invariants(num_l, ert_.allow_exit_boundary_ram4p5());
+    if (inv_err != Q4Error::OK) {
+        if (err) *err = std::string("execute_ram4p5_vram_swaps: ERT invariant violation: ") + q4_error_name(inv_err);
+        return to_q4_status(inv_err);
+    }
+
+    // Stage updated 80 KiB ERT mirror into GTT_STAGING
+    std::memcpy(staging_bytes + ert_stage_off, &ert_.raw_table(), kErtTableBytes);
+
+    // Step C (H2D VRAM candidate write + ERT mirror upload + transfer->compute barrier in ONE submit)
+    vkResetCommandBuffer(cmd_, 0u);
+    if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) {
+        if (err) *err = "execute_ram4p5_vram_swaps: vkBeginCommandBuffer (Step C) failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    for (uint32_t i = 0u; i < batch_count; ++i) {
+        VkBufferCopy region{};
+        region.srcOffset = h2d_base_off + static_cast<uint64_t>(i) * kSlot4p5Bytes;
+        region.dstOffset = arena_.expert_slot_offset(batch[i].vram_slot);
+        region.size      = kSlot4p5Bytes;
+        vkCmdCopyBuffer(cmd_, staging_.buffer(), arena_.buffer(), 1u, &region);
+    }
+
+    VkBufferCopy ert_region{};
+    ert_region.srcOffset = ert_stage_off;
+    ert_region.dstOffset = off_ert_mirror_;
+    ert_region.size      = kErtTableBytes;
+    vkCmdCopyBuffer(cmd_, staging_.buffer(), scratch_buf_.buf, 1u, &ert_region);
+
+    VkMemoryBarrier h2d_mb{};
+    h2d_mb.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    h2d_mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    h2d_mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd_,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0u, 1u, &h2d_mb, 0u, nullptr, 0u, nullptr);
+
+    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
+        if (err) *err = "execute_ram4p5_vram_swaps: vkEndCommandBuffer (Step C) failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    vkResetFences(dev, 1u, &fence_);
+    if (vkQueueSubmit(vk_.compute_queue(), 1u, &si, fence_) != VK_SUCCESS ||
+        vkWaitForFences(dev, 1u, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        if (err) *err = "execute_ram4p5_vram_swaps: submit/wait (Step C) failed";
+        return Q4Status::VK_COMMAND_FAILED;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    telemetry_.promo_ms            += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    telemetry_.promo_ram_dma_count += batch_count;
+    return Q4Status::OK;
+}
+
 Q4Status DecodeScheduler::reset_sequence(std::string* err) {
     if (!initialized_) return Q4Status::INVALID_ARGUMENT;
 
@@ -1354,13 +1884,17 @@ Q4Status DecodeScheduler::reset_sequence(std::string* err) {
         return Q4Status::VK_COMMAND_FAILED;
     }
 
-    seq_len_              = 0u;
-    gdn_state_buf_idx_    = 0u;
-    mtp_used_since_reset_ = false;
-    engram_ctx_[0]        = kEosTokenId;
-    engram_ctx_[1]        = kEosTokenId;
+    seq_len_               = 0u;
+    gdn_state_buf_idx_     = 0u;
+    mtp_used_since_reset_  = false;
+    staged_route_active_m_ = 0u;
+    engram_ctx_[0]         = kEosTokenId;
+    engram_ctx_[1]         = kEosTokenId;
     token_history_.clear();
     promo_.reset_all();
+    if (promo_.headless_lfu_active()) {
+        promo_.seed_headless_vram_prior(ert_);
+    }
     return Q4Status::OK;
 }
 
@@ -1380,6 +1914,46 @@ void DecodeScheduler::commit_tokens(const uint32_t* token_ids, uint32_t count) n
     seq_len_ += count;
     for (uint32_t i = 0u; i < count; ++i) {
         promo_.on_token_complete();
+    }
+
+    // Milestone 1F Slice 3: Headless Submit-Boundary TinyLFU (Zero-NVMe RAM<->VRAM 4.5-bpw Swap).
+    // Strictly fed token-by-token over committed prefix [0..obs_m-1] so rejected MTP drafts never
+    // perturb TinyLFU state AND M=2/M=3 always evaluate cadence swaps at the exact same committed
+    // token boundaries (16, 32, 48, ...) with the exact same heat table as M=1.
+    if (promo_.headless_lfu_active() && staged_route_active_m_ > 0u) {
+        const uint32_t obs_m = std::min(count, staged_route_active_m_);
+        staged_route_active_m_ = 0u;
+
+        _mm_lfence();
+        const Q4RebarMailbox* rmb = rebar_.mailbox();
+        const uint32_t num_l = q4k_.header().num_layers;
+        for (uint32_t m = 0u; m < obs_m; ++m) {
+            const auto obs_t0 = std::chrono::steady_clock::now();
+            for (uint32_t l = 2u; l < num_l; ++l) {
+                uint64_t packed_eids = 0ULL;
+                std::memcpy(&packed_eids, rmb->route_trace[l][m].expert_id, sizeof(packed_eids));
+                uint8_t eids[kTopK];
+                std::memcpy(eids, &packed_eids, sizeof(eids));
+                promo_.observe_committed_layer_routing(l, eids, kTopK);
+            }
+            const auto obs_t1 = std::chrono::steady_clock::now();
+            lfu_observe_ms_total_ += std::chrono::duration<double, std::milli>(obs_t1 - obs_t0).count();
+            ++lfu_observe_calls_;
+
+            const bool swap_due = promo_.advance_headless_committed_tokens(1u);
+            if (swap_due) {
+                promo_.select_headless_lfu_swaps(ert_, &headless_lfu_swaps_);
+                if (!headless_lfu_swaps_.empty()) {
+                    std::string swap_err;
+                    const Q4Status sst = execute_ram4p5_vram_swaps(headless_lfu_swaps_, &swap_err);
+                    if (!is_ok(sst)) {
+                        std::fprintf(stderr, "[qwen4_lfu] execute_ram4p5_vram_swaps failed (%s): %s\n",
+                                     q4_status_name(sst), swap_err.c_str());
+                    }
+                }
+            }
+            promo_.maybe_age_headless_heat();
+        }
     }
 }
 
@@ -1474,8 +2048,18 @@ void DecodeScheduler::service_cpu_moe_request(uint32_t req_seq) noexcept {
 
         if (is_boundary_layer(layer_id, num_layers)) {
             ++telemetry_.boundary_cpu_misses;
+            if (is_entry_boundary_layer(layer_id, num_layers)) {
+                ++telemetry_.entry_boundary_cpu_misses;
+            } else if (is_exit_boundary_layer(layer_id, num_layers)) {
+                ++l2_l39_cpu_misses_;
+                if (ert_get_tier(ert_.entry(layer_id, expert_id)) == Q4ExpertTier::LOC_RAM_SLOT &&
+                    fmt_id == static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW)) {
+                    ++telemetry_.exit_boundary_ram4p5_hits;
+                }
+            }
         } else {
             ++telemetry_.interior_cpu_misses;
+            ++l2_l39_cpu_misses_;
         }
         ++telemetry_.total_cpu_misses;
 
@@ -1823,15 +2407,21 @@ Q4Status DecodeScheduler::submit_cb_and_serve_rebar(VkCommandBuffer cmd,
 }
 
 void DecodeScheduler::reset_telemetry() noexcept {
-    const double saved_lm_gbps  = telemetry_.lm_head_gb_s;
-    const double saved_kvc_gbps = telemetry_.kvc_restore_gb_s;
-    telemetry_                  = {};
-    telemetry_.lm_head_gb_s     = saved_lm_gbps;
-    telemetry_.kvc_restore_gb_s = saved_kvc_gbps;
-    mtp_rounds_timed_           = 0ULL;
-    pending_aux_cb_rec_ms_      = 0.0;
-    init_meminfo_               = sample_meminfo();
-    init_majflt_                = query_major_faults();
+    const double saved_lm_gbps       = telemetry_.lm_head_gb_s;
+    const double saved_kvc_gbps      = telemetry_.kvc_restore_gb_s;
+    const uint32_t saved_ram45_slots = telemetry_.ram_4p5_active_slots;
+    telemetry_                       = {};
+    telemetry_.lm_head_gb_s          = saved_lm_gbps;
+    telemetry_.kvc_restore_gb_s      = saved_kvc_gbps;
+    telemetry_.ram_4p5_active_slots  = saved_ram45_slots;
+    l2_l39_vram_hits_                = 0ULL;
+    l2_l39_cpu_misses_               = 0ULL;
+    mtp_rounds_timed_                = 0ULL;
+    pending_aux_cb_rec_ms_           = 0.0;
+    lfu_observe_ms_total_            = 0.0;
+    lfu_observe_calls_               = 0ULL;
+    init_meminfo_                    = sample_meminfo();
+    init_majflt_                     = query_major_faults();
 }
 
 void DecodeScheduler::record_mtp_round_timing(double draft_ms,
@@ -1881,10 +2471,16 @@ void DecodeScheduler::update_telemetry_after_step(double step_ms,
         if (!is_boundary_layer(l, nl)) {
             telemetry_.interior_vram_hits += mb->layer_log[l].vram_hits;
         }
+        if (!is_entry_boundary_layer(l, nl)) {
+            l2_l39_vram_hits_ += mb->layer_log[l].vram_hits;
+        }
         if (mb->layer_log[l].resskip_skipped > 0u) {
             promo_.record_resskip_skipped(mb->layer_log[l].resskip_skipped);
         }
     }
+    const uint64_t l2_l39_total = l2_l39_vram_hits_ + l2_l39_cpu_misses_;
+    telemetry_.l2_l39_vram_hit_rate =
+        (l2_l39_total > 0ULL) ? (static_cast<double>(l2_l39_vram_hits_) / static_cast<double>(l2_l39_total)) : 0.0;
     telemetry_.skipped_disk_count   = promo_.stats().skipped_disk_count;
     telemetry_.hq2_promo_violations = promo_.stats().hq2_violations_blocked;
 
@@ -2079,6 +2675,8 @@ Q4Status DecodeScheduler::step_decode(const uint32_t* token_ids,
     for (uint32_t m = 0u; m < active_m; ++m) {
         out->lm_out[m] = mb->lm_out[m];
     }
+
+    staged_route_active_m_ = promo_.headless_lfu_active() ? active_m : 0u;
 
     if (auto_commit_state) {
         gdn_state_buf_idx_ ^= 1u;

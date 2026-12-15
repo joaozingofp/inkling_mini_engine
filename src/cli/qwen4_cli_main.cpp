@@ -44,6 +44,13 @@ struct CliOptions {
     bool             allow_cow_dev  = false;
     bool             stop_on_eos    = true;
     bool             uniform_4p5    = false;
+    // Milestone 1F: Option C-HQ3 ERT manifest & TinyLFU policy
+    std::string      ert_manifest_path;
+    uint32_t         ram_4p5_budget                     = 2000u;
+    bool             unpin_cold_exit_boundary_to_ram4p5 = true;
+    bool             enable_headless_lfu_promo          = false;
+    uint32_t         lfu_promo_cadence                  = 16u;
+    bool             allow_nvme_promo_headless          = false;
 };
 
 void print_usage(const char* prog) {
@@ -74,6 +81,12 @@ void print_usage(const char* prog) {
         "  --allow-cow-dev               Allow COW filesystem when FS_NOCOW_FL unavailable\n"
         "  --uniform-4p5                 Evaluate all non-VRAM interior experts in 4.5-bpw NVFP4 (HQ-3 ref)\n"
         "  --no-stop-eos                 Do not stop early on eos_token_id (248044)\n"
+        "  --ert-manifest <path.json>    Option C-HQ3 ERT priority manifest JSON (M1F)\n"
+        "  --ram-4p5-budget <N>          4.5-bpw RAM slot budget when manifest supplied (default 2000)\n"
+        "  --no-unpin-exit-boundary      Keep all L38-L39 exit-boundary experts pinned in VRAM\n"
+        "  --enable-headless-lfu         Enable Headless TinyLFU RAM-DMA swapping (M1F)\n"
+        "  --lfu-cadence <N>             TinyLFU swap check cadence in committed tokens (default 16)\n"
+        "  --allow-nvme-promo            Allow NVMe slab_4p5 promotion in Headless mode\n"
         "  --help                        Show this help\n",
         prog);
 }
@@ -190,6 +203,26 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.uniform_4p5 = true;
         } else if (arg == "--no-stop-eos") {
             opts.stop_on_eos = false;
+        } else if (arg == "--ert-manifest") {
+            const char* v = need("--ert-manifest"); if (!v) return false; opts.ert_manifest_path = v;
+        } else if (arg.rfind("--ert-manifest=", 0) == 0) {
+            opts.ert_manifest_path = arg.substr(15);
+        } else if (arg == "--ram-4p5-budget") {
+            const char* v = need("--ram-4p5-budget"); if (!v) return false;
+            opts.ram_4p5_budget = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (arg.rfind("--ram-4p5-budget=", 0) == 0) {
+            opts.ram_4p5_budget = static_cast<uint32_t>(std::strtoul(arg.c_str() + 17, nullptr, 10));
+        } else if (arg == "--no-unpin-exit-boundary") {
+            opts.unpin_cold_exit_boundary_to_ram4p5 = false;
+        } else if (arg == "--enable-headless-lfu") {
+            opts.enable_headless_lfu_promo = true;
+        } else if (arg == "--lfu-cadence") {
+            const char* v = need("--lfu-cadence"); if (!v) return false;
+            opts.lfu_promo_cadence = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (arg.rfind("--lfu-cadence=", 0) == 0) {
+            opts.lfu_promo_cadence = static_cast<uint32_t>(std::strtoul(arg.c_str() + 14, nullptr, 10));
+        } else if (arg == "--allow-nvme-promo") {
+            opts.allow_nvme_promo_headless = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             std::exit(0);
@@ -203,7 +236,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
 
 void write_telemetry_json(const std::string& path,
                           const Q4DecodeTelemetry& t,
-                          const MtpStats& mtp) {
+                          const MtpStats& mtp,
+                          const std::vector<uint32_t>& generated_tokens) {
     std::ofstream ofs(path);
     if (!ofs) return;
     ofs << "{\n"
@@ -212,6 +246,14 @@ void write_telemetry_json(const std::string& path,
         << "  \"dispatches_per_step\": " << t.dispatches_per_step << ",\n"
         << "  \"decode_tok_s\": " << t.decode_tok_s << ",\n"
         << "  \"avg_step_ms\": " << t.avg_step_ms << ",\n"
+        << "  \"pure_gpu_ms\": " << t.pure_gpu_ms << ",\n"
+        << "  \"cpu_compute_ms\": " << t.cpu_compute_ms << ",\n"
+        << "  \"gpu_wait_ms\": " << t.gpu_wait_ms << ",\n"
+        << "  \"engram_wait_ms\": " << t.engram_wait_ms << ",\n"
+        << "  \"cb_record_ms\": " << t.cb_record_ms << ",\n"
+        << "  \"mtp_draft_ms\": " << t.mtp_draft_ms << ",\n"
+        << "  \"mtp_verify_ms\": " << t.mtp_verify_ms << ",\n"
+        << "  \"mtp_rollback_ms\": " << t.mtp_rollback_ms << ",\n"
         << "  \"max_wayland_block_ms\": " << t.max_wayland_block_ms << ",\n"
         << "  \"lm_head_gb_s\": " << t.lm_head_gb_s << ",\n"
         << "  \"kvc_restore_gb_s\": " << t.kvc_restore_gb_s << ",\n"
@@ -219,6 +261,8 @@ void write_telemetry_json(const std::string& path,
         << "  \"total_cpu_misses\": " << t.total_cpu_misses << ",\n"
         << "  \"total_disk_misses\": " << t.total_disk_misses << ",\n"
         << "  \"boundary_cpu_misses\": " << t.boundary_cpu_misses << ",\n"
+        << "  \"interior_vram_hits\": " << t.interior_vram_hits << ",\n"
+        << "  \"interior_cpu_misses\": " << t.interior_cpu_misses << ",\n"
         << "  \"skipped_disk_count\": " << t.skipped_disk_count << ",\n"
         << "  \"hq2_promo_violations\": " << t.hq2_promo_violations << ",\n"
         << "  \"engram_cache_hits\": " << t.engram_cache_hits << ",\n"
@@ -232,8 +276,21 @@ void write_telemetry_json(const std::string& path,
         << "  \"dynamic_vk_allocs\": " << t.dynamic_vk_allocs << ",\n"
         << "  \"cached_delta_mib\": " << t.cached_delta_mib << ",\n"
         << "  \"swap_delta_kib\": " << t.swap_delta_kib << ",\n"
-        << "  \"major_faults\": " << t.major_faults << "\n"
-        << "}\n";
+        << "  \"process_vm_swap_kib\": " << t.process_vm_swap_kib << ",\n"
+        << "  \"major_faults\": " << t.major_faults << ",\n"
+        << "  \"l2_l39_vram_hit_rate\": " << t.l2_l39_vram_hit_rate << ",\n"
+        << "  \"promo_ms\": " << t.promo_ms << ",\n"
+        << "  \"promo_ram_dma_count\": " << t.promo_ram_dma_count << ",\n"
+        << "  \"promo_nvme_count\": " << t.promo_nvme_count << ",\n"
+        << "  \"ram_4p5_active_slots\": " << t.ram_4p5_active_slots << ",\n"
+        << "  \"entry_boundary_cpu_misses\": " << t.entry_boundary_cpu_misses << ",\n"
+        << "  \"exit_boundary_ram4p5_hits\": " << t.exit_boundary_ram4p5_hits << ",\n"
+        << "  \"generated_tokens\": [";
+    for (size_t i = 0; i < generated_tokens.size(); ++i) {
+        if (i) ofs << ", ";
+        ofs << generated_tokens[i];
+    }
+    ofs << "]\n}\n";
 }
 
 } // namespace
@@ -275,6 +332,19 @@ int main(int argc, char** argv) {
     init_p.config.top_k                = opts.top_k;
     init_p.config.philox_seed          = opts.seed;
     init_p.config.record_routing_trace = !opts.trace_out_path.empty();
+    init_p.config.ert_manifest_path    = opts.ert_manifest_path;
+    init_p.config.ram_4p5_budget       = opts.ram_4p5_budget;
+    init_p.config.unpin_cold_exit_boundary_to_ram4p5 = opts.unpin_cold_exit_boundary_to_ram4p5;
+    init_p.config.enable_headless_lfu_promo          = opts.enable_headless_lfu_promo;
+    init_p.config.lfu_promo_cadence                  = opts.lfu_promo_cadence;
+    init_p.config.allow_nvme_promo_headless          = opts.allow_nvme_promo_headless;
+
+    init_p.ert_manifest_path                  = opts.ert_manifest_path;
+    init_p.ram_4p5_budget                     = opts.ram_4p5_budget;
+    init_p.unpin_cold_exit_boundary_to_ram4p5 = opts.unpin_cold_exit_boundary_to_ram4p5;
+    init_p.enable_headless_lfu_promo          = opts.enable_headless_lfu_promo;
+    init_p.lfu_promo_cadence                  = opts.lfu_promo_cadence;
+    init_p.allow_nvme_promo_headless          = opts.allow_nvme_promo_headless;
 
     std::vector<uint32_t> prompt_tokens;
     if (!opts.tokens_in_path.empty()) {
@@ -428,7 +498,7 @@ int main(int argc, char** argv) {
     }
 
     if (!opts.telemetry_json_path.empty()) {
-        write_telemetry_json(opts.telemetry_json_path, tel, mtp.stats());
+        write_telemetry_json(opts.telemetry_json_path, tel, mtp.stats(), generated);
     }
 
     return 0;

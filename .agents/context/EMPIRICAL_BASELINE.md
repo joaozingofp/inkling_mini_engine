@@ -263,3 +263,26 @@ All production pipelines verified forced Wave32, `Spilled VGPRs = 0`, `Spilled S
 | **1E-03 `SPEC_M ∈ {1,2,3}` ACO Gate** | `0` spills, `0 B` scratch, `64` VGPRs, `16` waves/SIMD, `0`-ULP exact (`max_diff=0.0`) across ALL `M=1..3`. `T(M)/T(1)`: `lm_head_q8` = **`1.074×` (`M=2`) / `1.265×` (`M=3`)** (vs current `2.020×`!); `dense_nvfp4` = `1.422× / 1.981×`; `moe_nvfp4` (`168E`) = **`1.171× / 1.362×`** | **PASS** for `SPEC_M=2` and `SPEC_M=3`; `lm_head_q8` `SPEC_M=2` alone saves `~1.98 ms/round` |
 | **1E-04 Real 40L CPU Replay (`256` real tokens)** | **Unranked 1E:** `M=1` `19.51 ms` (`249.3` misses), `M=2` `31.82 ms` (`391.4`), `M=3` `42.84 ms` (`516.4`), `M=4` `53.23 ms` (`620.8`). **OptC-HQ3 1F (`2k 4.5 + 6k 3.5`):** `M=1` **`14.47 ms`** (`181.3`), `M=2` **`24.38 ms`** (`295.7`), `M=3` **`33.33 ms`** (`399.3`), `M=4` **`41.20 ms`** (`487.8`) | OptC-HQ3 saves **`-5.04 ms`** (`M=1`) / **`-7.44 ms`** (`M=2`); **`2,000` `4.5-bpw` RAM slots add `0 ms` DDR4 tax** (`-0.22` to `-0.37 ms` vs pure `3.5-bpw`) |
 | **Silicon-Anchored Gates (`264k`)** | **1E (Unranked):** `M=1 >= 28.0 tok/s`, `M=2 >= 32.0 tok/s` (`40 tok/s` physically impossible on unranked ERT). **1F (OptC-HQ3 + 1E):** `M=1 >= 34.0 tok/s`, `M=2 >= 40.0 tok/s` | Lock `M=2 >= 40.0 tok/s` strictly to **1E + 1F combined** |
+
+---
+
+## §10. Milestone 1F Empirical Residency, KLD & Thermal Control (2026-12-15)
+
+### 10.1 Option C-HQ3 Slot Allocation & Live Throughput (`ert_manifest_option_c_hq3.json`)
+- **Headless `264k` Residency (`10,240` experts, `0` disk):** `512` `L0–L1` PINNED VRAM (`4.5-bpw`) + `1,696` `L2–L39` ranked VRAM (`4.5-bpw`) + `2,000` `4.5-bpw` RAM (all cold `L38–L39` exit-boundary experts + top interior OOD/hot experts) + `6,032` `3.5-bpw` RAM = **`11.09 GiB`** dual-format `UringPool` (`0` disk misses, `0` swap).
+- **Wayland `32k` Ranked RAM Residency:** `512/512` `L38–L39` resident at `4.5-bpw` (`0` disk misses on `L38–L39`), overall `LOC_DISK_ONLY` miss rate **`1.77%`** (vs `~45%` unranked).
+- **Live Headless `264k` `M=2` (LACT-cooled, `49–56 °C` junction):**
+  - `m1e_passed` baseline (`oracle_baseline_m1e_m2.json`): `40.50 tok/s` (`CV = 0.26%`), `avg_step_ms = 38.71 ms`, `pure_gpu_ms = 15.70 ms`, `gpu_wait_ms = 22.85 ms`, `interior_vram_hit = 12.17%`.
+  - Option C-HQ3 Static (`ram_4p5_budget = 2000`): median **`57.15 tok/s`** (`57.42` peak), `gpu_wait_ms = 9.11 ms` (`-13.74 ms`), `interior_vram_hit = 58.95%`, `0` disk misses, `0` swap, `hygiene_all_ok = true`.
+
+### 10.2 Full 5-Slice `ALL5` KLD (`N = 1,213`, Engram ON, vs `bf16_ref.q4logits`)
+| Configuration | Mean KLD | `p99` KLD | `max` KLD | `Top-1%` | `in_dist` | `ood` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `m1e_passed` (Unranked) | `0.15298` | `1.367` | `3.354` | `85.16%` | — | — |
+| **Option C-HQ3 Static** | **`0.12885 ± 0.00703`** (`-0.02413` / `-15.8%`) | **`1.18571`** (`-0.181`) | **`3.0650`** (`-0.289`) | **`86.73%`** (`+1.57 pp`) | **`0.0929`** | **`0.1551`** |
+
+Every individual slice improved over `m1e_passed`.
+
+### 10.3 Permanent Thermal / Clock Law & DRAM-Less NVMe Engram FTL Finding
+- **RX 7600 Thermal & LACT Law (PERMANENT):** The RX 7600 (`gfx1102`) MUST stay under `lactd` management (`45–56 °C` junction) with LACT-safe oracle flags (`--allow-high --no-require-max-mclk`). Stopping `lactd` or forcing `profile_peak` disables the custom fan/voltage curve and drives junction temperatures to `96–99 °C` thermal throttling — permanently banned.
+- **DRAM-Less NVMe Engram FTL Noise:** On back-to-back cold subprocess launches (`14×` `11 GiB` `.q4k` loads), async `engram_l1_poll_wait.comp` stalls bill `+2.5–3.5 ms` into `pure_gpu_ms` on 1–2 outlier trials (`CV > 2.0%`), whereas `--no-engram` locks `pure_gpu_ms` to `0.019%–0.109% CV` and `gpu_wait_ms` to `0.54% CV`. Mitigated in `q4_oracle_harness.py` via `--inter-trial-sleep <sec>` (NVMe SLC/FTL drain) and `--no-engram --kld-with-engram` (tight timing CV while keeping Stage 1/2 KLD strictly Engram-ON).

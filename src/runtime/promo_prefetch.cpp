@@ -8,8 +8,24 @@ namespace qwen4::runtime {
 
 void PromoPrefetchController::init(const PromoPrefetchConfig& cfg, uint32_t total_vram_hot_slots) noexcept {
     cfg_                  = cfg;
+    if (cfg_.headless_lfu_cadence == 0u) {
+        cfg_.headless_lfu_cadence = kHeadlessLfuDefaultCadence;
+    }
+    if (cfg_.headless_lfu_max_swaps == 0u) {
+        cfg_.headless_lfu_max_swaps = kHeadlessLfuMaxSwapsPerStep;
+    }
+    if (cfg_.headless_lfu_age_period == 0u) {
+        cfg_.headless_lfu_age_period = kHeadlessLfuDefaultAgePeriod;
+    }
     total_vram_hot_slots_ = total_vram_hot_slots;
-    epoch_                = 0u;
+    reset_all();
+}
+
+void PromoPrefetchController::reset_all() noexcept {
+    epoch_                     = 0u;
+    headless_committed_tokens_ = 0ULL;
+    headless_next_swap_token_  = cfg_.headless_lfu_cadence;
+    headless_next_age_token_   = cfg_.headless_lfu_age_period;
     heat_.fill(0u);
     pending_promos_.clear();
     quarantine_ring_.fill(UINT32_MAX);
@@ -20,6 +36,173 @@ void PromoPrefetchController::init(const PromoPrefetchConfig& cfg, uint32_t tota
 void PromoPrefetchController::reset_stats() noexcept {
     stats_ = {};
     stats_.ewma_prefetch_accuracy = 1.0f;
+}
+
+void PromoPrefetchController::seed_headless_vram_prior(const ErtTable& ert) noexcept {
+    heat_.fill(0u);
+    headless_committed_tokens_ = 0ULL;
+    headless_next_swap_token_  = cfg_.headless_lfu_cadence;
+    headless_next_age_token_   = cfg_.headless_lfu_age_period;
+    if (cfg_.headless_lfu_boot_prior == 0u) return;
+
+    for (uint32_t l = 2u; l < cfg_.num_layers; ++l) {
+        for (uint32_t e = 0u; e < kExpertsPerLayer; ++e) {
+            const Q4ErtEntry& ent = ert.entry(l, e);
+            if (ert_get_tier(ent) == Q4ExpertTier::LOC_VRAM_SLOT &&
+                ert_get_lock_state(ent) == Q4ErtLockState::UNLOCKED) {
+                heat_[ert_flat_index(l, e)] = cfg_.headless_lfu_boot_prior;
+            }
+        }
+    }
+}
+
+void PromoPrefetchController::observe_committed_layer_routing(uint32_t layer_id,
+                                                              const uint8_t* topk_experts,
+                                                              uint32_t count) noexcept {
+    if (topk_experts == nullptr || layer_id < 2u || layer_id >= cfg_.num_layers) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t eid = topk_experts[i];
+        if (eid >= kExpertsPerLayer) continue;
+        const uint32_t flat = ert_flat_index(layer_id, eid);
+        if (heat_[flat] < 0xFFFFu) {
+            ++heat_[flat];
+        }
+    }
+}
+
+bool PromoPrefetchController::advance_headless_committed_tokens(uint32_t count) noexcept {
+    if (!headless_lfu_active() || count == 0u) return false;
+    headless_committed_tokens_ += count;
+    if (headless_committed_tokens_ >= headless_next_swap_token_) {
+        const uint64_t cadence = std::max<uint64_t>(1ULL, cfg_.headless_lfu_cadence);
+        while (headless_next_swap_token_ <= headless_committed_tokens_) {
+            headless_next_swap_token_ += cadence;
+        }
+        return true;
+    }
+    return false;
+}
+
+void PromoPrefetchController::maybe_age_headless_heat() noexcept {
+    if (!headless_lfu_active()) return;
+    if (headless_committed_tokens_ >= headless_next_age_token_) {
+        const uint64_t period = std::max<uint64_t>(1ULL, cfg_.headless_lfu_age_period);
+        while (headless_next_age_token_ <= headless_committed_tokens_) {
+            for (uint16_t& h : heat_) {
+                h = static_cast<uint16_t>(h >> 1u);
+            }
+            headless_next_age_token_ += period;
+        }
+    }
+}
+
+void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
+                                                        std::vector<HeadlessSwapPair>* out_swaps) const noexcept {
+    if (out_swaps == nullptr) return;
+    out_swaps->clear();
+    if (!headless_lfu_active()) return;
+
+    const uint32_t max_k = std::min<uint32_t>(cfg_.headless_lfu_max_swaps, kHeadlessLfuMaxSwapsPerStep);
+    if (max_k == 0u) return;
+
+    struct RankedSlot {
+        uint32_t layer  = 0u;
+        uint32_t expert = 0u;
+        uint16_t heat   = 0u;
+    };
+
+    // Keep only top-K hottest RAM 4.5-bpw candidates and bottom-K coldest UNLOCKED VRAM victims
+    // using fixed-size stack arrays (zero heap allocations, 100% deterministic tie-breaking).
+    RankedSlot top_cands[kHeadlessLfuMaxSwapsPerStep]{};
+    uint32_t   num_cands = 0u;
+    RankedSlot bot_victims[kHeadlessLfuMaxSwapsPerStep]{};
+    uint32_t   num_victims = 0u;
+
+    auto cand_better = [](const RankedSlot& a, const RankedSlot& b) noexcept -> bool {
+        if (a.heat != b.heat) return a.heat > b.heat;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    };
+    auto victim_better = [](const RankedSlot& a, const RankedSlot& b) noexcept -> bool {
+        if (a.heat != b.heat) return a.heat < b.heat;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    };
+
+    const bool allow_exit_ram4p5 = ert.allow_exit_boundary_ram4p5();
+    for (uint32_t l = 2u; l < cfg_.num_layers; ++l) {
+        const bool is_exit_bnd = is_exit_boundary_layer(l, cfg_.num_layers);
+        for (uint32_t e = 0u; e < kExpertsPerLayer; ++e) {
+            const Q4ErtEntry& ent = ert.entry(l, e);
+            const Q4ExpertTier tier = ert_get_tier(ent);
+            const Q4ErtLockState lock = ert_get_lock_state(ent);
+            const uint8_t fmt = ert_get_format_id(ent);
+            const uint16_t h = heat_[ert_flat_index(l, e)];
+
+            if (tier == Q4ExpertTier::LOC_RAM_SLOT) {
+                // HQ-2 strict: ONLY NVFP4_4_5BPW (0) RAM slots are eligible for zero-NVMe swap.
+                // 2-hit TinyLFU minimum: cand_heat >= 2.
+                if (lock != Q4ErtLockState::UNLOCKED ||
+                    fmt != static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW) ||
+                    h < 2u ||
+                    ert.ram_slot_ptr(l, e) == nullptr) {
+                    continue;
+                }
+                const RankedSlot s{l, e, h};
+                if (num_cands < max_k) {
+                    top_cands[num_cands++] = s;
+                    for (uint32_t i = num_cands - 1u; i > 0u && cand_better(top_cands[i], top_cands[i - 1u]); --i) {
+                        std::swap(top_cands[i], top_cands[i - 1u]);
+                    }
+                } else if (cand_better(s, top_cands[max_k - 1u])) {
+                    top_cands[max_k - 1u] = s;
+                    for (uint32_t i = max_k - 1u; i > 0u && cand_better(top_cands[i], top_cands[i - 1u]); --i) {
+                        std::swap(top_cands[i], top_cands[i - 1u]);
+                    }
+                }
+            } else if (tier == Q4ExpertTier::LOC_VRAM_SLOT) {
+                // HQ-3 strict: NEVER evict PINNED slots (L00-L01) or L38-L39 when exit unpin is disabled.
+                if (lock != Q4ErtLockState::UNLOCKED ||
+                    fmt != static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW) ||
+                    (is_exit_bnd && !allow_exit_ram4p5)) {
+                    continue;
+                }
+                if (ert_get_vram_slot(ent) >= total_vram_hot_slots_) {
+                    continue;
+                }
+                const RankedSlot s{l, e, h};
+                if (num_victims < max_k) {
+                    bot_victims[num_victims++] = s;
+                    for (uint32_t i = num_victims - 1u; i > 0u && victim_better(bot_victims[i], bot_victims[i - 1u]); --i) {
+                        std::swap(bot_victims[i], bot_victims[i - 1u]);
+                    }
+                } else if (victim_better(s, bot_victims[max_k - 1u])) {
+                    bot_victims[max_k - 1u] = s;
+                    for (uint32_t i = max_k - 1u; i > 0u && victim_better(bot_victims[i], bot_victims[i - 1u]); --i) {
+                        std::swap(bot_victims[i], bot_victims[i - 1u]);
+                    }
+                }
+            }
+        }
+    }
+
+    const uint32_t pairs = std::min(num_cands, num_victims);
+    for (uint32_t i = 0u; i < pairs; ++i) {
+        const uint32_t ch = top_cands[i].heat;
+        const uint32_t vh = bot_victims[i].heat;
+        // >= 1.25x hysteresis (cand_heat * 4 >= victim_heat * 5) and strict improvement (ch > vh)
+        if (ch <= vh || (ch * 4u) < (vh * 5u)) {
+            break;
+        }
+        out_swaps->push_back(HeadlessSwapPair{
+            bot_victims[i].layer,
+            bot_victims[i].expert,
+            top_cands[i].layer,
+            top_cands[i].expert,
+            top_cands[i].heat,
+            bot_victims[i].heat,
+        });
+    }
 }
 
 void PromoPrefetchController::observe_layer_routing(uint32_t layer_id,
@@ -33,7 +216,7 @@ void PromoPrefetchController::observe_layer_routing(uint32_t layer_id,
         const uint32_t eid  = topk_experts[i];
         if (eid >= kExpertsPerLayer) continue;
         const uint32_t flat = ert_flat_index(layer_id, eid);
-        heat_[flat] = std::min(heat_[flat] + 1u, 0xFFFFu);
+        heat_[flat] = static_cast<uint16_t>(std::min<uint32_t>(static_cast<uint32_t>(heat_[flat]) + 1u, 0xFFFFu));
 
         // Check quarantine ring hit for EWMA prefetch accuracy (#55)
         for (uint32_t q = 0u; q < kQuarantineRingSlots; ++q) {

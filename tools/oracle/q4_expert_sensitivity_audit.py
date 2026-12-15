@@ -310,12 +310,50 @@ def load_rows_from_csv(path: Path) -> List[dict]:
 # Routing-Weighted Precision & Placement Policy Evaluation
 # ---------------------------------------------------------------------------
 
+def load_routing_stats_from_q4rtr(q4rtr_path: Path) -> Dict[Tuple[int, int], Tuple[float, float]]:
+    """Aggregate per-(layer, expert) (count, sum(w^2)) directly from a .q4rtr v1 trace."""
+    raw = q4rtr_path.read_bytes()
+    if len(raw) < 128 or raw[:8] != b"Q4RT0001":
+        raise ValueError(f"Invalid .q4rtr v1 file: {q4rtr_path}")
+    (
+        _magic, _ver, _flags, _sha,
+        num_tokens, num_layers, _top_k, _n_exp,
+        rec_bytes, _meta_bytes, rec_off, _meta_off, _engram_rows, _crc, _pad,
+    ) = struct.unpack("<8sII32sIIIIIIQQQI28s", raw[:128])
+    n_recs = num_tokens * num_layers
+    rec_dt = np.dtype([
+        ("eids", np.uint8, (8,)),
+        ("w_f16", np.float16, (8,)),
+        ("layer_id", np.uint8),
+        ("layer_type", np.uint8),
+        ("flags", np.uint16),
+        ("entropy", np.float32),
+    ])
+    assert rec_dt.itemsize == rec_bytes == 32
+    arr = np.frombuffer(raw, dtype=rec_dt, count=n_recs, offset=rec_off)
+    counts = np.zeros((num_layers, 256), dtype=np.float64)
+    w2_sum = np.zeros((num_layers, 256), dtype=np.float64)
+    layers = np.broadcast_to(arr["layer_id"][:, None], (n_recs, 8)).ravel()
+    eids = arr["eids"].ravel()
+    w2 = arr["w_f16"].astype(np.float64).ravel() ** 2
+    np.add.at(counts, (layers, eids), 1.0)
+    np.add.at(w2_sum, (layers, eids), w2)
+    rstats: Dict[Tuple[int, int], Tuple[float, float]] = {}
+    for L in range(num_layers):
+        for e in range(256):
+            if counts[L, e] > 0.0 or w2_sum[L, e] > 0.0:
+                rstats[(L, e)] = (float(counts[L, e]), float(w2_sum[L, e]))
+    return rstats
+
+
 def evaluate_routing_policies(
     rows: List[dict],
-    routing_csv: Path,
+    routing_csv: Optional[Path],
     vram_budget: int,
     ram_4p5_budget: int,
     laplace_eps_frac: float,
+    q4rtr_path: Optional[Path] = None,
+    ood_guard_thr: float = 80.0,
 ) -> dict:
     """
     Join per-expert delta_sse with traced routing stats (layer,expert,count,w2)
@@ -324,13 +362,20 @@ def evaluate_routing_policies(
     VRAM-only), and Option C (decoupled count VRAM + distortion RAM 4.5-bpw).
     """
     rstats: Dict[Tuple[int, int], Tuple[float, float]] = {}
-    with open(routing_csv, "r", newline="", encoding="utf-8") as f:
-        for rec in csv.DictReader(f):
-            L = int(rec["layer"])
-            e = int(rec["expert"])
-            cnt = float(rec["count"])
-            w2 = float(rec["w2"])
-            rstats[(L, e)] = (cnt, w2)
+    if q4rtr_path is not None:
+        rstats = load_routing_stats_from_q4rtr(q4rtr_path)
+        routing_source = str(q4rtr_path)
+    elif routing_csv is not None:
+        with open(routing_csv, "r", newline="", encoding="utf-8") as f:
+            for rec in csv.DictReader(f):
+                L = int(rec["layer"])
+                e = int(rec["expert"])
+                cnt = float(rec["count"])
+                w2 = float(rec["w2"])
+                rstats[(L, e)] = (cnt, w2)
+        routing_source = str(routing_csv)
+    else:
+        raise ValueError("evaluate_routing_policies requires either q4rtr_path or routing_csv")
 
     elig = [r for r in rows if r["layer"] >= 2]
     active_w2 = [rstats.get((r["layer"], r["expert"]), (0.0, 0.0))[1] for r in elig]
@@ -409,14 +454,34 @@ def evaluate_routing_policies(
             f"{r['unprotected_p99_delta_sse']:6.2f} / {r['unprotected_max_delta_sse']:6.2f}"
         )
 
+    # Option C-HQ3 full priority permutations across all 9,728 L02..L39 experts:
+    # - vram_l2_l39_priority: descending by (count, score, delta_sse)
+    # - ram_4p5_priority: tier 2 = exit boundary L38-L39 (strictly first 512 entries for HQ-3),
+    #                     tier 1 = OOD guard (delta_sse > ood_guard_thr),
+    #                     tier 0 = remaining L02-L37; descending by (score, delta_sse) within each tier.
+    by_ram45_hq3 = sorted(
+        enriched,
+        key=lambda x: (
+            2 if x["layer"] >= 38 else (1 if x["delta_sse"] > ood_guard_thr else 0),
+            x["score"],
+            x["delta_sse"],
+        ),
+        reverse=True,
+    )
+    vram_l2_l39_priority = [[x["layer"], x["expert"]] for x in by_count]
+    ram_4p5_priority = [[x["layer"], x["expert"]] for x in by_ram45_hq3]
+
     return {
-        "routing_csv": str(routing_csv),
+        "routing_source": routing_source,
         "laplace_eps": round(eps, 6),
+        "ood_guard_thr": float(ood_guard_thr),
         "vram_budget_l2_l39": vram_budget,
         "ram_4p5_budget": ram_4p5_budget,
         "summary": results,
         "option_c_vram": sorted([list(k) for k in opt_c_vram]),
         "option_c_ram_4p5": sorted([list(k) for k in opt_c_ram45]),
+        "vram_l2_l39_priority": vram_l2_l39_priority,
+        "ram_4p5_priority": ram_4p5_priority,
     }
 
 
@@ -442,10 +507,16 @@ def main() -> None:
                     help="Number of top L02..L39 experts by delta_sse to flag for 4.5-bpw RAM retention")
     ap.add_argument("--routing-csv", type=Path, default=None,
                     help="Optional traced routing CSV (columns: layer,expert,count,w2) to evaluate Options A/B/C")
+    ap.add_argument("--q4rtr", type=Path, default=None,
+                    help="Optional binary .q4rtr v1 routing trace (preferred over --routing-csv)")
     ap.add_argument("--vram-budget", type=int, default=1696,
                     help="Hot VRAM slots for L02..L39 (after pinning 512 L00-L01 Engram slots)")
     ap.add_argument("--laplace-eps-frac", type=float, default=0.05,
                     help="Laplace floor eps as fraction of mean active w2 (protects OOD outliers)")
+    ap.add_argument("--ood-guard-thr", type=float, default=80.0,
+                    help="delta_sse threshold above which L02-L37 experts get OOD-guard RAM 4.5-bpw priority")
+    ap.add_argument("--out-manifest-json", type=Path, default=None,
+                    help="Optional output path for profile-universal Option C-HQ3 ERT manifest JSON")
     args = ap.parse_args()
 
     t0 = time.perf_counter()
@@ -616,14 +687,35 @@ def main() -> None:
     eligible.sort(key=lambda r: r["delta_sse"], reverse=True)
 
     routing_eval = None
-    if args.routing_csv is not None:
+    if args.q4rtr is not None or args.routing_csv is not None:
         routing_eval = evaluate_routing_policies(
             rows,
             args.routing_csv,
             vram_budget=args.vram_budget,
             ram_4p5_budget=args.top_ram_4p5,
             laplace_eps_frac=args.laplace_eps_frac,
+            q4rtr_path=args.q4rtr,
+            ood_guard_thr=args.ood_guard_thr,
         )
+
+    if args.out_manifest_json is not None:
+        if routing_eval is None:
+            raise ValueError("--out-manifest-json requires --q4rtr or --routing-csv")
+        manifest_payload = {
+            "schema": "option_c_hq3_v1",
+            "source_sensitivity": str(args.from_csv or args.model_dir),
+            "source_routing": routing_eval["routing_source"],
+            "laplace_eps": routing_eval["laplace_eps"],
+            "ood_guard_thr": routing_eval["ood_guard_thr"],
+            "vram_budget_l2_l39": routing_eval["vram_budget_l2_l39"],
+            "ram_4p5_budget": routing_eval["ram_4p5_budget"],
+            "vram_l2_l39_priority": routing_eval["vram_l2_l39_priority"],
+            "ram_4p5_priority": routing_eval["ram_4p5_priority"],
+        }
+        args.out_manifest_json.parent.mkdir(parents=True, exist_ok=True)
+        with open(args.out_manifest_json, "w", encoding="utf-8") as f:
+            json.dump(manifest_payload, f)
+        print(f"Wrote Option C-HQ3 ERT manifest -> {args.out_manifest_json}")
 
     ranking_payload = {
         "source": str(args.from_csv or args.model_dir),
