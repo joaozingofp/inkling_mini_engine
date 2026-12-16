@@ -51,6 +51,8 @@ struct CliOptions {
     bool             enable_headless_lfu_promo          = false;
     uint32_t         lfu_promo_cadence                  = 16u;
     bool             allow_nvme_promo_headless          = false;
+    // Milestone 1G Slice 1: opt-in vpmaddubsw (Q8_0_BLK16) CPU MoE activations
+    bool             cpu_moe_int8_act                   = false;
 };
 
 void print_usage(const char* prog) {
@@ -87,6 +89,8 @@ void print_usage(const char* prog) {
         "  --enable-headless-lfu         Enable Headless TinyLFU RAM-DMA swapping (M1F)\n"
         "  --lfu-cadence <N>             TinyLFU swap check cadence in committed tokens (default 16)\n"
         "  --allow-nvme-promo            Allow NVMe slab_4p5 promotion in Headless mode\n"
+        "  --cpu-moe-int8                Enable AVX2 vpmaddubsw (Q8_0_BLK16) CPU MoE for MC=1..3 (M1G)\n"
+        "  --cpu-moe-fp32                Force legacy FP32 AVX2 CPU MoE path (default in Slice 1)\n"
         "  --help                        Show this help\n",
         prog);
 }
@@ -223,6 +227,10 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.lfu_promo_cadence = static_cast<uint32_t>(std::strtoul(arg.c_str() + 14, nullptr, 10));
         } else if (arg == "--allow-nvme-promo") {
             opts.allow_nvme_promo_headless = true;
+        } else if (arg == "--cpu-moe-int8" || arg == "--cpu-moe-int8=1") {
+            opts.cpu_moe_int8_act = true;
+        } else if (arg == "--cpu-moe-fp32" || arg == "--cpu-moe-int8=0") {
+            opts.cpu_moe_int8_act = false;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             std::exit(0);
@@ -309,6 +317,7 @@ int main(int argc, char** argv) {
     init_p.allow_cow_dev         = opts.allow_cow_dev;
     init_p.load_engram           = opts.load_engram;
     init_p.force_uniform_4p5_cpu = opts.uniform_4p5;
+    init_p.cpu_moe_int8_act      = opts.cpu_moe_int8_act;
 
     if (opts.mode_str == "headless-264k") {
         init_p.config.profile            = Q4RuntimeProfile::HEADLESS_264K;

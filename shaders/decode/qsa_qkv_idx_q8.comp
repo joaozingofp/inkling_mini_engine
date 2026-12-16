@@ -1,0 +1,172 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "q8_unpack.glslh"
+
+// Milestone 1G Slice 2: qsa_qkv_idx_q8.comp
+// - Drop-in planar Q8_0_BLK32 twin of qsa_qkv_idx_nvfp4.comp (exact 120 B PcQsaQkvIdxNvfp4 ABI).
+// - WG=(128,1,1) = 4 Wave32s/WG (1 Wave32 per row, grid=((n_dim + 3)/4, 1, 1)).
+// - Supports single-proj and QSA_QKVIDX_FLAG_MERGED_4PROJ (q_proj 8192, k_proj 512, v_proj 512, idx_qk 640, planar-M).
+// - 0 B LDS, <= 64 VGPR (M=1) / <= 72 VGPR (M=2,3), 0 spills.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_M = 0u; // 0 = dynamic pc.active_m, 1..3 = specialized Tiny-GEMM
+
+#define QSA_QKVIDX_FLAG_X_IS_FP32    (1u << 0)
+#define QSA_QKVIDX_FLAG_MERGED_4PROJ (1u << 1)
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;           // +0x00: [M, 2048] FP32/FP16
+    uint64_t w_nib_addr;       // +0x08: [N, K] Q8_0 int8 (or q_proj [8192, K] when MERGED_4PROJ)
+    uint64_t w_scl_addr;       // +0x10: [N, K/32] FP16 scales (or q_proj [8192, K/32] when MERGED_4PROJ)
+    uint64_t out_addr;         // +0x18: [M, N] FP32 output (N = 9856)
+    uint     active_m;         // +0x20: 1..4
+    uint     n_dim;            // +0x24: 9856
+    uint     k_dim;            // +0x28: 2048
+    float    tensor_scale;     // +0x2C: per-tensor FP32 output scale (1.0f for Q8)
+    uint     flags;            // +0x30: Q4QsaQkvIdxFlags
+    uint     pad0;             // +0x34: 0
+    uint64_t w_k_nib_addr;     // +0x38: k_proj [512, K] Q8_0 int8 (MERGED_4PROJ)
+    uint64_t w_k_scl_addr;     // +0x40: k_proj [512, K/32] FP16 scales (MERGED_4PROJ)
+    uint64_t w_v_nib_addr;     // +0x48: v_proj [512, K] Q8_0 int8 (MERGED_4PROJ)
+    uint64_t w_v_scl_addr;     // +0x50: v_proj [512, K/32] FP16 scales (MERGED_4PROJ)
+    uint64_t w_idx_nib_addr;   // +0x58: idx_qk [640, K] Q8_0 int8 (MERGED_4PROJ)
+    uint64_t w_idx_scl_addr;   // +0x60: idx_qk [640, K/32] FP16 scales (MERGED_4PROJ)
+    float    tensor_scale_k;   // +0x68: output scale for k_proj (1.0f for Q8)
+    float    tensor_scale_v;   // +0x6C: output scale for v_proj (1.0f for Q8)
+    float    tensor_scale_idx; // +0x70: output scale for idx_qk (1.0f for Q8)
+    uint     pad1;             // +0x74: 0
+} pc;
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5;   // 0..3
+    uint lane    = tid & 31u;  // 0..31
+    uint row     = gl_WorkGroupID.x * 4u + wave_id;
+    if (row >= pc.n_dim) return;
+
+    uint     wg_x         = gl_WorkGroupID.x;
+    uint64_t act_w_q8     = pc.w_nib_addr;
+    uint64_t act_w_scl    = pc.w_scl_addr;
+    float    act_scale    = pc.tensor_scale;
+    uint     row_offset   = 0u;
+    uint     sub_n_dim    = pc.n_dim;
+    uint     sub_out_base = 0u;
+
+    if ((pc.flags & QSA_QKVIDX_FLAG_MERGED_4PROJ) != 0u) {
+        if (wg_x < 2048u) {
+            sub_n_dim    = 8192u;
+            row_offset   = 0u;
+            sub_out_base = 0u;
+        } else if (wg_x < 2176u) {
+            act_w_q8     = pc.w_k_nib_addr;
+            act_w_scl    = pc.w_k_scl_addr;
+            act_scale    = pc.tensor_scale_k;
+            sub_n_dim    = 512u;
+            row_offset   = 8192u;
+            sub_out_base = pc.active_m * 8192u;
+        } else if (wg_x < 2304u) {
+            act_w_q8     = pc.w_v_nib_addr;
+            act_w_scl    = pc.w_v_scl_addr;
+            act_scale    = pc.tensor_scale_v;
+            sub_n_dim    = 512u;
+            row_offset   = 8704u;
+            sub_out_base = pc.active_m * 8704u;
+        } else {
+            act_w_q8     = pc.w_idx_nib_addr;
+            act_w_scl    = pc.w_idx_scl_addr;
+            act_scale    = pc.tensor_scale_idx;
+            sub_n_dim    = 640u;
+            row_offset   = 9216u;
+            sub_out_base = pc.active_m * 9216u;
+        }
+    }
+    uint local_row = row - row_offset;
+
+    Q8Uvec4RO w_q8  = Q8Uvec4RO(act_w_q8);
+    Q8F16RO   w_scl = Q8F16RO(act_w_scl);
+    F32WO     out_w = F32WO(pc.out_addr);
+
+    uint num_blocks   = pc.k_dim >> 5;
+    uint w_row_u4     = local_row * (pc.k_dim >> 4);
+    uint scl_row_base = local_row * num_blocks;
+    bool x_is_f32     = (pc.flags & QSA_QKVIDX_FLAG_X_IS_FP32) != 0u;
+
+    if (SPEC_M == 1u || (SPEC_M == 0u && pc.active_m == 1u)) {
+        float acc = 0.0;
+        for (uint b = lane; b < num_blocks; b += 32u) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            acc = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, b * 32u, x_is_f32), sc, acc);
+        }
+        acc = subgroupAdd(acc) * act_scale;
+        if (lane == 0u) out_w.data[sub_out_base + local_row] = acc;
+    } else if (SPEC_M == 2u) {
+        float m0 = 0.0, m1 = 0.0;
+        for (uint b = lane; b < num_blocks; b += 32u) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            uint  koff = b * 32u;
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_f32), sc, m0);
+            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_f32), sc, m1);
+        }
+        m0 = subgroupAdd(m0) * act_scale;
+        m1 = subgroupAdd(m1) * act_scale;
+        if (lane == 0u) {
+            out_w.data[sub_out_base + 0u * sub_n_dim + local_row] = m0;
+            out_w.data[sub_out_base + 1u * sub_n_dim + local_row] = m1;
+        }
+    } else if (SPEC_M == 3u) {
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0;
+        for (uint b = lane; b < num_blocks; b += 32u) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            uint  koff = b * 32u;
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_f32), sc, m0);
+            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_f32), sc, m1);
+            m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_f32), sc, m2);
+        }
+        m0 = subgroupAdd(m0) * act_scale;
+        m1 = subgroupAdd(m1) * act_scale;
+        m2 = subgroupAdd(m2) * act_scale;
+        if (lane == 0u) {
+            out_w.data[sub_out_base + 0u * sub_n_dim + local_row] = m0;
+            out_w.data[sub_out_base + 1u * sub_n_dim + local_row] = m1;
+            out_w.data[sub_out_base + 2u * sub_n_dim + local_row] = m2;
+        }
+    } else {
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+        for (uint b = lane; b < num_blocks; b += 32u) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            uint  koff = b * 32u;
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_f32), sc, m0);
+            if (pc.active_m > 1u) m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_f32), sc, m1);
+            if (pc.active_m > 2u) m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_f32), sc, m2);
+            if (pc.active_m > 3u) m3 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 3u * pc.k_dim + koff, x_is_f32), sc, m3);
+        }
+        m0 = subgroupAdd(m0) * act_scale;
+        if (pc.active_m > 1u) m1 = subgroupAdd(m1) * act_scale;
+        if (pc.active_m > 2u) m2 = subgroupAdd(m2) * act_scale;
+        if (pc.active_m > 3u) m3 = subgroupAdd(m3) * act_scale;
+        if (lane == 0u) {
+            out_w.data[sub_out_base + 0u * sub_n_dim + local_row] = m0;
+            if (pc.active_m > 1u) out_w.data[sub_out_base + 1u * sub_n_dim + local_row] = m1;
+            if (pc.active_m > 2u) out_w.data[sub_out_base + 2u * sub_n_dim + local_row] = m2;
+            if (pc.active_m > 3u) out_w.data[sub_out_base + 3u * sub_n_dim + local_row] = m3;
+        }
+    }
+}

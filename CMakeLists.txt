@@ -158,6 +158,13 @@ set(_qwen4_1c_shader_files
     shaders/decode/qsa_sparse_attn_nvfp4.comp
     shaders/decode/qsa_splitk_lse_reduce.comp
     shaders/prefill/prefill_fa2_hd256.comp
+    # Milestone 1G Slice 2 & 4: Planar Q8_0_BLK32 Dense, Fused HC W_up & Shared Expert Shaders (6)
+    shaders/decode/dense_q8_gemv.comp
+    shaders/decode/hc_wup_combine_q8.comp
+    shaders/decode/gdn_inproj_q8.comp
+    shaders/decode/qsa_qkv_idx_q8.comp
+    shaders/decode/shared_expert_q8_gate_up_swiglu_q4.comp
+    shaders/decode/shared_expert_q8_down_proj_q4.comp
 )
 foreach(_comp IN LISTS _qwen4_1c_shader_files)
     if(EXISTS "${CMAKE_SOURCE_DIR}/${_comp}")
@@ -516,6 +523,37 @@ if(BUILD_TESTING)
             endif()
             add_test(NAME "${_tname}" COMMAND "${_tname}")
             set_tests_properties("${_tname}" PROPERTIES LABELS "1F")
+        endif()
+    endforeach()
+
+    # ========================================================================
+    # Milestone 1G: CPU MoE vpmaddubsw + GPU Planar Q8_0_BLK32 Gates (-L 1G)
+    # ========================================================================
+    set(_qwen4_1g_tests
+        test_1g_cpu_int8_parity_and_speed
+        test_1g_dense_q8_gpu_parity
+        test_1g_dense8_50tps_gate
+    )
+    foreach(_tname IN LISTS _qwen4_1g_tests)
+        set(_tsrc "${CMAKE_SOURCE_DIR}/tests/parity/${_tname}.cpp")
+        if(EXISTS "${_tsrc}" AND TARGET qwen4_runtime)
+            add_executable("${_tname}" "${_tsrc}")
+            target_include_directories("${_tname}" PRIVATE
+                "${CMAKE_SOURCE_DIR}/tests/parity"
+                "${CMAKE_SOURCE_DIR}/src"
+            )
+            target_link_libraries("${_tname}" PRIVATE qwen4_runtime)
+            if(TARGET qwen4_shaders_1b)
+                add_dependencies("${_tname}" qwen4_shaders_1b)
+            endif()
+            if(TARGET qwen4_shaders_1c)
+                add_dependencies("${_tname}" qwen4_shaders_1c)
+            endif()
+            if(TARGET qwen4_shaders_1d)
+                add_dependencies("${_tname}" qwen4_shaders_1d)
+            endif()
+            add_test(NAME "${_tname}" COMMAND "${_tname}")
+            set_tests_properties("${_tname}" PROPERTIES LABELS "1G")
         endif()
     endforeach()
 endif()

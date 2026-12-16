@@ -138,6 +138,23 @@ struct Q4LayerWeightBdas {
     float qsa_idx_qk_tensor_scale     = 1.0f;
     float ple_key_proj_tensor_scale   = 1.0f;
     float ple_val_proj_tensor_scale   = 1.0f;
+
+    // Milestone 1G Slice 2: per-matrix planar Q8_0_BLK32 flags (default false = 0-ULP legacy NVFP4)
+    bool attn_hc_wdown_is_q8          = false;
+    bool attn_hc_wup_is_q8            = false;
+    bool mlp_hc_wdown_is_q8           = false;
+    bool mlp_hc_wup_is_q8             = false;
+    bool shared_expert_is_q8          = false;
+    bool gdn_inproj_qkv_is_q8         = false;
+    bool gdn_inproj_z_is_q8           = false;
+    bool gdn_out_proj_is_q8           = false;
+    bool qsa_q_proj_is_q8             = false;
+    bool qsa_k_proj_is_q8             = false;
+    bool qsa_v_proj_is_q8             = false;
+    bool qsa_o_proj_is_q8             = false;
+    bool qsa_idx_qk_is_q8             = false;
+    bool ple_key_proj_is_q8           = false;
+    bool ple_val_proj_is_q8           = false;
 };
 
 // Global PINNED_STATIC weight BDAs (layer_id = 0xFFFF, Q4kGlobalSubIdx 1:1)
@@ -152,6 +169,9 @@ struct Q4GlobalWeightBdas {
 
     float final_hc_wdown_tensor_scale = 1.0f;
     float final_hc_wup_tensor_scale   = 1.0f;
+
+    bool final_hc_wdown_is_q8         = false;
+    bool final_hc_wup_is_q8           = false;
 };
 
 // MTP_HEAD weight BDAs (layer_id = 40, Q4kMtpSubIdx 1:1)
@@ -226,6 +246,22 @@ struct Q4MtpWeightBdas {
     float shared_gate_tensor_scale    = 1.0f;
     float shared_up_tensor_scale      = 1.0f;
     float shared_down_tensor_scale    = 1.0f;
+
+    // Milestone 1G Slice 2: per-matrix planar Q8_0_BLK32 flags
+    bool fc_embed_is_q8               = false;
+    bool fc_hidden_is_q8              = false;
+    bool final_hc_wdown_is_q8         = false;
+    bool final_hc_wup_is_q8           = false;
+    bool attn_hc_wdown_is_q8          = false;
+    bool attn_hc_wup_is_q8            = false;
+    bool mlp_hc_wdown_is_q8           = false;
+    bool mlp_hc_wup_is_q8             = false;
+    bool qsa_q_proj_is_q8             = false;
+    bool qsa_k_proj_is_q8             = false;
+    bool qsa_v_proj_is_q8             = false;
+    bool qsa_o_proj_is_q8             = false;
+    bool qsa_idx_qk_is_q8             = false;
+    bool shared_expert_is_q8          = false;
 };
 
 // Complete resolved model weight BDA table

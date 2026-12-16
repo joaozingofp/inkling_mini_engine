@@ -92,6 +92,14 @@ void SingleLayerPipelines::destroy() noexcept {
     destroy_entry(device_, prefill_fa2_hd256_fp16_);
     destroy_entry(device_, prefill_fa2_hd256_nvfp4_);
 
+    // Milestone 1G Slice 2 & 4: Planar Q8_0_BLK32 Dense, Fused HC W_up & Shared Expert families
+    destroy_family(dense_q8_gemv_);
+    destroy_family(hc_wup_combine_q8_);
+    destroy_family(gdn_inproj_q8_);
+    destroy_family(qsa_qkv_idx_q8_);
+    destroy_family(shared_expert_q8_gate_up_swiglu_q4_);
+    destroy_family(shared_expert_q8_down_proj_q4_);
+
     if (prefill_fa2_ds_layout_ != VK_NULL_HANDLE) {
         vkDestroyDescriptorSetLayout(device_, prefill_fa2_ds_layout_, nullptr);
         prefill_fa2_ds_layout_ = VK_NULL_HANDLE;
@@ -485,6 +493,88 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
                                                      &si_nvfp4,
                                                      dump_file(isa_dump_dir, "prefill_fa2_hd256_nvfp4"));
         audit_reports_.push_back(prefill_fa2_hd256_nvfp4_.audit);
+        if (!is_ok(st)) { destroy(); return st; }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. MILESTONE 1G SLICE 2 — Planar Q8_0_BLK32 Dense & Shared Expert (5 shaders x 4 SPEC_M)
+    //    Strict RDNA 3 / ACO ISA gates:
+    //      SPEC_M=1: <= 64 VGPR (>= 16 waves/SIMD32), 0 B LDS, 0 spills, 0 scratch, 0 cyc
+    //      SPEC_M=2,3: <= 72 VGPR (>= 14 waves/SIMD32), 0 B LDS, 0 spills, 0 scratch, 0 cyc
+    // ------------------------------------------------------------------------
+    {
+        auto build_q8_spec_m_family = [&](const char* spv_file,
+                                          const char* base_name,
+                                          uint32_t pc_bytes,
+                                          bool forbid_atomic,
+                                          std::array<Q4PipelineEntry, 4u>& out_arr) -> Q4Status {
+            VkSpecializationMapEntry map_entry{};
+            map_entry.constantID = 0u;
+            map_entry.offset     = 0u;
+            map_entry.size       = sizeof(uint32_t);
+            for (uint32_t sm = 0u; sm <= 3u; ++sm) {
+                VkSpecializationInfo si{};
+                si.mapEntryCount = 1u;
+                si.pMapEntries   = &map_entry;
+                si.dataSize      = sizeof(uint32_t);
+                si.pData         = &sm;
+                const std::string label = (sm == 0u) ? std::string(base_name)
+                                                     : (std::string(base_name) + "_m" + std::to_string(sm));
+                Q4IsaAuditThresholds th = (sm == 1u)
+                    ? make_base_thresholds(/*max_vgprs=*/64u, /*max_lds=*/0u, /*min_waves=*/16u)
+                    : (sm == 2u || sm == 3u)
+                        ? make_base_thresholds(/*max_vgprs=*/72u, /*max_lds=*/0u, /*min_waves=*/14u)
+                        : make_base_thresholds(/*max_vgprs=*/80u, /*max_lds=*/0u, /*min_waves=*/12u);
+                th.min_load_b128        = 1u;
+                th.forbid_global_atomic = forbid_atomic;
+                const Q4Status rc = build_bda_entry(
+                    compiler, spv(spv_file), label, pc_bytes, th, &out_arr[sm], &si, isa_dump_dir);
+                if (!is_ok(rc)) return rc;
+            }
+            return Q4Status::OK;
+        };
+
+        st = build_q8_spec_m_family("dense_q8_gemv.spv", "dense_q8_gemv",
+                                    sizeof(PcDenseNvfp4Gemv), false, dense_q8_gemv_);
+        if (!is_ok(st)) { destroy(); return st; }
+
+        // Milestone 1G Slice 4: Fused HC W_up [8192, 256] Q8_0_BLK32 + Sigmoid + 4-Stream Combine
+        // Strict ACO gate across ALL SPEC_M in {0, 1, 2, 3}: <= 64 VGPR, >= 16 waves, 0 B LDS, 0 spills, 0 cyc.
+        {
+            VkSpecializationMapEntry map_entry{};
+            map_entry.constantID = 0u;
+            map_entry.offset     = 0u;
+            map_entry.size       = sizeof(uint32_t);
+            for (uint32_t sm = 0u; sm <= 3u; ++sm) {
+                VkSpecializationInfo si{};
+                si.mapEntryCount = 1u;
+                si.pMapEntries   = &map_entry;
+                si.dataSize      = sizeof(uint32_t);
+                si.pData         = &sm;
+                const std::string label = (sm == 0u) ? std::string("hc_wup_combine_q8")
+                                                     : ("hc_wup_combine_q8_m" + std::to_string(sm));
+                auto th = make_base_thresholds(/*max_vgprs=*/64u, /*max_lds=*/0u, /*min_waves=*/16u);
+                th.min_load_b128 = 1u;
+                st = build_bda_entry(compiler, spv("hc_wup_combine_q8.spv"), label,
+                                     sizeof(PcHcWupCombineNvfp4), th, &hc_wup_combine_q8_[sm], &si, isa_dump_dir);
+                if (!is_ok(st)) { destroy(); return st; }
+            }
+        }
+
+        st = build_q8_spec_m_family("gdn_inproj_q8.spv", "gdn_inproj_q8",
+                                    sizeof(PcGdnInprojNvfp4), false, gdn_inproj_q8_);
+        if (!is_ok(st)) { destroy(); return st; }
+
+        st = build_q8_spec_m_family("qsa_qkv_idx_q8.spv", "qsa_qkv_idx_q8",
+                                    sizeof(PcQsaQkvIdxNvfp4), false, qsa_qkv_idx_q8_);
+        if (!is_ok(st)) { destroy(); return st; }
+
+        st = build_q8_spec_m_family("shared_expert_q8_gate_up_swiglu_q4.spv", "shared_expert_q8_gate_up_swiglu_q4",
+                                    sizeof(PcSharedExpertQ8GateUpSwiglu), false, shared_expert_q8_gate_up_swiglu_q4_);
+        if (!is_ok(st)) { destroy(); return st; }
+
+        st = build_q8_spec_m_family("shared_expert_q8_down_proj_q4.spv", "shared_expert_q8_down_proj_q4",
+                                    sizeof(PcSharedExpertQ8DownProj), true, shared_expert_q8_down_proj_q4_);
         if (!is_ok(st)) { destroy(); return st; }
     }
 

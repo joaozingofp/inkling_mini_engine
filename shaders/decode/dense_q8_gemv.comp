@@ -1,0 +1,216 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "q8_unpack.glslh"
+
+// Milestone 1G Slice 2: dense_q8_gemv.comp
+// - Planar Q8_0_BLK32 dense GEMV twin of dense_nvfp4_gemv.comp (exact 64 B PcDenseNvfp4Gemv ABI).
+// - WG=(128,1,1) = 4 Wave32s/WG, 0 B LDS, <= 64 VGPR (M=1) / <= 72 VGPR (M=2,3), 0 spills.
+// - Full 32-lane utilization across ALL K:
+//     * K == 256  (8 blks):  4 rows/Wave32 (16 rows/WG), grid=((n_dim + 15)/16, 1, 1), 3-XOR reduce8.
+//     * K == 512  (16 blks): 2 rows/Wave32 (8 rows/WG),  grid=((n_dim + 7)/8, 1, 1),  4-XOR reduce16.
+//     * K >= 1024 (32+ blks):1 row/Wave32  (4 rows/WG),  grid=((n_dim + 3)/4, 1, 1),  subgroupAdd.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_M = 0u; // 0 = dynamic pc.m_count, 1..3 = specialized Tiny-GEMM
+
+#define DENSE_ACT_NONE    0u
+#define DENSE_ACT_SILU    1u
+#define DENSE_ACT_SIGMOID 2u
+
+#define DENSE_FLAG_X_IS_FP32        (1u << 0)
+#define DENSE_FLAG_Y_IS_FP16        (1u << 1)
+#define DENSE_FLAG_ACCUMULATE_Y     (1u << 2)
+#define DENSE_FLAG_ONE_ROW_PER_WG   (1u << 3)
+#define DENSE_FLAG_PLE_STRIDE_10240 (1u << 4)
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32RW {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16RW {
+    float16_t data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;       // +0x00: [M, K] FP16 or FP32
+    uint64_t w_nib_addr;   // +0x08: [N, K] planar int8_t Q8_0 weights
+    uint64_t w_scl_addr;   // +0x10: [N, K/32] planar FP16 block-32 scales
+    uint64_t y_addr;       // +0x18: [M, N] FP32 or FP16
+    uint64_t bias_addr;    // +0x20: optional [N] FP32 bias (0 = none)
+    uint     m_count;      // +0x28: 1..4
+    uint     n_dim;        // +0x2C
+    uint     k_dim;        // +0x30: multiple of 32 (256, 512, 2048, 4096, 8192, ...)
+    float    tensor_scale; // +0x34: output_scale (1.0f standard, 0.25f HC W_down)
+    uint     act_mode;     // +0x38: 0=NONE, 1=SILU, 2=SIGMOID
+    uint     flags;        // +0x3C
+} pc;
+
+float apply_act(float v) {
+    if (pc.act_mode == DENSE_ACT_SILU) {
+        return v / (1.0 + exp(-v));
+    }
+    if (pc.act_mode == DENSE_ACT_SIGMOID) {
+        return 1.0 / (1.0 + exp(-v));
+    }
+    return v;
+}
+
+void store_y(uint m, uint row, float raw_val, bool y_is_f16, bool accum_y) {
+    float out_v = raw_val * pc.tensor_scale;
+    if (pc.bias_addr != 0ul) {
+        out_v += F32RO(pc.bias_addr).data[row];
+    }
+    out_v = apply_act(out_v);
+    uint y_stride = ((pc.flags & DENSE_FLAG_PLE_STRIDE_10240) != 0u) ? 10240u : pc.n_dim;
+    uint dst = m * y_stride + row;
+    if (y_is_f16) {
+        F16RW y16 = F16RW(pc.y_addr);
+        if (accum_y) out_v += float(y16.data[dst]);
+        y16.data[dst] = float16_t(out_v);
+    } else {
+        F32RW y32 = F32RW(pc.y_addr);
+        if (accum_y) out_v += y32.data[dst];
+        y32.data[dst] = out_v;
+    }
+}
+
+float reduce_sub(float v, uint sub_mode) {
+    if (sub_mode == 2u) {
+        v += subgroupShuffleXor(v, 1u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 4u);
+        return v;
+    } else if (sub_mode == 1u) {
+        v += subgroupShuffleXor(v, 1u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 8u);
+        return v;
+    } else {
+        return subgroupAdd(v);
+    }
+}
+
+void main() {
+    uint tid        = gl_LocalInvocationID.x;
+    uint wave_id    = tid >> 5;   // 0..3
+    uint lane       = tid & 31u;  // 0..31
+    uint num_blocks = pc.k_dim >> 5;
+
+    uint sub_mode = 0u; // 0 = 32 lanes/row, 1 = 16 lanes/row (K=512), 2 = 8 lanes/row (K=256)
+    uint row;
+    uint k_start;
+    uint k_step;
+
+    if (num_blocks == 8u) {
+        sub_mode = 2u;
+        uint sub_id = lane >> 3;
+        k_start     = lane & 7u;
+        k_step      = 8u;
+        row         = gl_WorkGroupID.x * 16u + wave_id * 4u + sub_id;
+    } else if (num_blocks == 16u) {
+        sub_mode = 1u;
+        uint sub_id = lane >> 4;
+        k_start     = lane & 15u;
+        k_step      = 16u;
+        row         = gl_WorkGroupID.x * 8u + wave_id * 2u + sub_id;
+    } else {
+        sub_mode = 0u;
+        k_start  = lane;
+        k_step   = 32u;
+        row      = gl_WorkGroupID.x * 4u + wave_id;
+    }
+
+    if (row >= pc.n_dim) return;
+
+    Q8Uvec4RO w_q8  = Q8Uvec4RO(pc.w_nib_addr);
+    Q8F16RO   w_scl = Q8F16RO(pc.w_scl_addr);
+
+    uint w_row_u4     = row * (pc.k_dim >> 4);
+    uint scl_row_base = row * num_blocks;
+
+    bool x_is_f32 = (pc.flags & DENSE_FLAG_X_IS_FP32) != 0u;
+    bool y_is_f16 = (pc.flags & DENSE_FLAG_Y_IS_FP16) != 0u;
+    bool accum_y  = (pc.flags & DENSE_FLAG_ACCUMULATE_Y) != 0u;
+
+    if (SPEC_M == 1u || (SPEC_M == 0u && pc.m_count == 1u)) {
+        float acc = 0.0;
+        for (uint b = k_start; b < num_blocks; b += k_step) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            float d    = q8_dot32_x(w_lo, w_hi, pc.x_addr, b * 32u, x_is_f32);
+            acc        = fma(d, sc, acc);
+        }
+        acc = reduce_sub(acc, sub_mode);
+        if (k_start == 0u) {
+            store_y(0u, row, acc, y_is_f16, accum_y);
+        }
+    } else if (SPEC_M == 2u) {
+        float m0 = 0.0, m1 = 0.0;
+        for (uint b = k_start; b < num_blocks; b += k_step) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            uint  koff = b * 32u;
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_f32), sc, m0);
+            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_f32), sc, m1);
+        }
+        m0 = reduce_sub(m0, sub_mode);
+        m1 = reduce_sub(m1, sub_mode);
+        if (k_start == 0u) {
+            store_y(0u, row, m0, y_is_f16, accum_y);
+            store_y(1u, row, m1, y_is_f16, accum_y);
+        }
+    } else if (SPEC_M == 3u) {
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0;
+        for (uint b = k_start; b < num_blocks; b += k_step) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            uint  koff = b * 32u;
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_f32), sc, m0);
+            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_f32), sc, m1);
+            m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_f32), sc, m2);
+        }
+        m0 = reduce_sub(m0, sub_mode);
+        m1 = reduce_sub(m1, sub_mode);
+        m2 = reduce_sub(m2, sub_mode);
+        if (k_start == 0u) {
+            store_y(0u, row, m0, y_is_f16, accum_y);
+            store_y(1u, row, m1, y_is_f16, accum_y);
+            store_y(2u, row, m2, y_is_f16, accum_y);
+        }
+    } else {
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+        for (uint b = k_start; b < num_blocks; b += k_step) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            uint  koff = b * 32u;
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_f32), sc, m0);
+            if (pc.m_count > 1u) m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_f32), sc, m1);
+            if (pc.m_count > 2u) m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_f32), sc, m2);
+            if (pc.m_count > 3u) m3 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 3u * pc.k_dim + koff, x_is_f32), sc, m3);
+        }
+        m0 = reduce_sub(m0, sub_mode);
+        if (pc.m_count > 1u) m1 = reduce_sub(m1, sub_mode);
+        if (pc.m_count > 2u) m2 = reduce_sub(m2, sub_mode);
+        if (pc.m_count > 3u) m3 = reduce_sub(m3, sub_mode);
+        if (k_start == 0u) {
+            store_y(0u, row, m0, y_is_f16, accum_y);
+            if (pc.m_count > 1u) store_y(1u, row, m1, y_is_f16, accum_y);
+            if (pc.m_count > 2u) store_y(2u, row, m2, y_is_f16, accum_y);
+            if (pc.m_count > 3u) store_y(3u, row, m3, y_is_f16, accum_y);
+        }
+    }
+}

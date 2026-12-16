@@ -21,9 +21,10 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_IS_MTP = 0u;
 
-#define ROUTER_DISP_FLAG_NORM_TOPK     (1u << 0)
-#define ROUTER_DISP_FLAG_SHARED_EXPERT (1u << 1)
-#define ROUTER_DISP_FLAG_DYNAMIC_STEP  (1u << 2)
+#define ROUTER_DISP_FLAG_NORM_TOPK           (1u << 0)
+#define ROUTER_DISP_FLAG_SHARED_EXPERT       (1u << 1)
+#define ROUTER_DISP_FLAG_DYNAMIC_STEP        (1u << 2)
+#define ROUTER_DISP_FLAG_SHARED_Q8_SEPARATE  (1u << 3)
 
 layout(buffer_reference, std430, buffer_reference_align = 64) readonly buffer HostInRO {
     Q4HostTokenInput hin;
@@ -324,8 +325,9 @@ void main() {
         rp.plan.token_slot_count_packed = tok_cnt_packed;
 
         // Indirect dispatch commands: cmds[0] = gate_up_swiglu, cmds[1] = down_proj
-        ind.cmds[0] = Q4IndirectDispatchCmd(128u, total_disp, 1u, 0u);
-        ind.cmds[1] = Q4IndirectDispatchCmd(128u, total_disp, 1u, 0u);
+        uint ind_disp = ((pc.flags & ROUTER_DISP_FLAG_SHARED_Q8_SEPARATE) != 0u) ? num_vram : total_disp;
+        ind.cmds[0] = Q4IndirectDispatchCmd(128u, ind_disp, 1u, 0u);
+        ind.cmds[1] = Q4IndirectDispatchCmd(128u, ind_disp, 1u, 0u);
 
         // Update layer telemetry log & ring GPU -> CPU doorbell if any CPU misses
         if (SPEC_IS_MTP == 0u && pc.rebar_bda != 0ul) {

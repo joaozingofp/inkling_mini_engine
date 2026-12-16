@@ -286,3 +286,27 @@ Every individual slice improved over `m1e_passed`.
 ### 10.3 Permanent Thermal / Clock Law & DRAM-Less NVMe Engram FTL Finding
 - **RX 7600 Thermal & LACT Law (PERMANENT):** The RX 7600 (`gfx1102`) MUST stay under `lactd` management (`45–56 °C` junction) with LACT-safe oracle flags (`--allow-high --no-require-max-mclk`). Stopping `lactd` or forcing `profile_peak` disables the custom fan/voltage curve and drives junction temperatures to `96–99 °C` thermal throttling — permanently banned.
 - **DRAM-Less NVMe Engram FTL Noise:** On back-to-back cold subprocess launches (`14×` `11 GiB` `.q4k` loads), async `engram_l1_poll_wait.comp` stalls bill `+2.5–3.5 ms` into `pure_gpu_ms` on 1–2 outlier trials (`CV > 2.0%`), whereas `--no-engram` locks `pure_gpu_ms` to `0.019%–0.109% CV` and `gpu_wait_ms` to `0.54% CV`. Mitigated in `q4_oracle_harness.py` via `--inter-trial-sleep <sec>` (NVMe SLC/FTL drain) and `--no-engram --kld-with-engram` (tight timing CV while keeping Stage 1/2 KLD strictly Engram-ON).
+
+---
+
+## §11. Milestone 1G Empirical Baseline: `vpmaddubsw` CPU MoE + Planar `Q8_0_BLK32` Dense8 + `4/6+MSE` (2026-12-16)
+
+### 11.1 AVX2 `vpmaddubsw` (`Q8_0_BLK16`) CPU MoE (`--cpu-moe-int8`)
+- **Cross-Batch `0-ULP` Parity:** Exhaustive audit across all 7 non-empty `token_mask` subsets (`0b001..0b111`, `MC ∈ {1, 2, 3}`, outlier activations) verified strict **`memcmp == 0`** vs. `MC=1` for both `NVFP4_4_5BPW` and `Q3_SYM_E4M3`; `M=4` falls back `0-ULP` to FP32.
+- **Cold DDR4 5c WorkerPool Speedups:** `NVFP4_4_5BPW` `M=1` `73.9 → 50.2 µs` (`1.47×`, `35.3 GB/s`), `M=2` `84.5 → 67.6 µs` (`1.25×`); `Q3_SYM_E4M3` `M=1` `80.4 → 59.4 µs` (`1.36×`), `M=2` `95.3 → 72.4 µs` (`1.32×`).
+- **Legacy NVFP4 `.q4k` (`HL 264k M=2`):** **`65.11 tok/s`** median (`ALL5` KLD `0.12619`).
+
+### 11.2 Planar `Q8_0_BLK32` Full Dense8 GPU Stack + Fused `hc_wup_combine_q8`
+- **All 19 Q8 Pipelines (`SPEC_M ∈ {1,2,3}` + `hc_wup_combine_q8` `SPEC_M ∈ {0..3}`):** Wave32, `64 VGPR` (`16 waves/SIMD32`), `0 B` LDS, `0/0` spills, `0 B` scratch, `0` `HW_REG_SHADER_CYCLES`.
+- **Fused `hc_wup_combine_q8.comp`:** Collapses 81× HC `W_up` + 4-stream combine (`764 → 683` dispatches/step, `-81` serial barriers), `cos = 1.0000000`, `max_abs <= 3.58e-7`, `4.4 / 6.3 / 8.1 µs` (`M=1/2/3`).
+- **Dense8 VRAM/GTT Reserve:** Reserving `640 MiB` TTM headroom (`+32 MiB` scratch budget, exact `mtp_vram_budget`) prevents silent AMDGPU GTT eviction when `has_mtp == false` (`M=1` has no idle MTP BOs to absorb spikes).
+
+### 11.3 Non-Destructive Repack (`qwen4_35b_a3b_dense8_4o6.q4k`) & Full `ALL5` HQ-3 PASS
+- **Repack Specs:** `32.518 GiB` total (`PINNED_STATIC = 2,377.21 MiB` Q8_0_BLK32, `MTP_HEAD = 462.54 MiB` NVFP4 + `4/6+MSE`, `slab_4p5 = 16.914 GiB` 9-pt `4/6+MSE`, `slab_3p5 = 11.883 GiB` 7-pt MSE, `nocow=1`, `0` unmatched keys).
+- **Full 5-Slice `ALL5` KLD (`N = 1,213`, `HL 264k`, Engram ON, `--cpu-moe-int8` vs `bf16_ref.q4logits`):**
+
+| Candidate | Trunk GiB | Mean KLD ± SE | p95 | p99 | Top-1 % | `in_dist` | `ood` | HQ-3 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `UD-IQ4_XS` | 19.10 | `0.05070 ± 0.00265` | 0.2005 | 0.4277 | 90.27% | 0.0403 | 0.0583 | **PASS** |
+| `Hybrid_OptC_HQ3_m1f_ALL5` | 17.80 | `0.12885 ± 0.00703` | 0.5098 | 1.1857 | 86.73% | 0.0929 | 0.1551 | FAIL |
+| **`Hybrid_OptC_HQ3_m1g_s3_dense8_4o6_ALL5`** | **17.80** | **`0.06351 ± 0.00438`** (`-50.7%`) | **0.2468** | **0.5449** | **89.28%** | **0.0522** | **0.0718** | **PASS** |

@@ -98,7 +98,7 @@ struct alignas(64) Q4kFileHeader {
     uint64_t dense_manifest_offset;  // +0x0A8: 659456
     uint64_t dense_manifest_bytes;   // +0x0B0: 4 KiB-padded (N * 64)
     uint64_t pinned_static_offset;   // +0x0B8: 4 KiB-aligned
-    uint64_t pinned_static_bytes;    // +0x0C0: <= 1,635,778,560 (1,560 MiB)
+    uint64_t pinned_static_bytes;    // +0x0C0: <= 2,684,354,560 (2,560 MiB; NVFP4 ~1,440 MiB, Full Dense8 ~2,377 MiB)
     uint64_t mtp_head_offset;        // +0x0C8: 4 KiB-aligned
     uint64_t mtp_head_bytes;         // +0x0D0: <= 524,288,000 (500 MiB weights; 650 MiB VRAM incl. L10 QSA)
     uint64_t embed_table_offset;     // +0x0D8: 4 KiB-aligned

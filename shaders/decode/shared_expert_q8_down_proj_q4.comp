@@ -1,0 +1,111 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "qwen4_types.glslh"
+#include "q8_unpack.glslh"
+
+// Milestone 1G Slice 2: shared_expert_q8_down_proj_q4.comp
+// - Planar Q8_0_BLK32 Shared Expert Down Proj ([2048, 512]).
+// - WG=(128,1,1) = 4 Wave32s/WG, 2 rows/Wave32 (16 lanes/row = 512 K) = 8 rows/WG, grid=(256, 1, 1).
+// - Reads slot_idx = plan.num_vram_experts & slot.weight[m]; writes down_partials[(slot_idx*m_lim+m)*2048 + row].
+// - 0 B LDS, <= 64 VGPR (M=1) / <= 72 VGPR (M=2,3), 0 spills, 0 global atomics.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_M = 0u; // 0 = dynamic pc.active_m, 1..3 = specialized Tiny-GEMM
+
+#define MOE_FLAG_SWIGLU_FP32 (1u << 1)
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 64) readonly buffer RoutingPlanRO {
+    Q4RoutingPlan plan;
+};
+
+layout(push_constant) uniform PC {
+    uint64_t swiglu_in_addr;     // +0x00: [33, M, 512] FP16 or FP32 SwiGLU input
+    uint64_t routing_plan_addr;  // +0x08: Q4RoutingPlan BDA
+    uint64_t w_down_q8_addr;     // +0x10: [2048, 512] int8_t planar Q8_0 down weights
+    uint64_t w_down_scl_addr;    // +0x18: [2048, 16] uint16_t FP16 block-32 scales
+    uint64_t down_partials_addr; // +0x20: [33, M, 2048] FP32 router-weighted partials
+    uint     active_m;           // +0x28: 1..4
+    uint     flags;              // +0x2C: Q4MoeFlags
+} pc;
+
+float reduce16(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
+
+void main() {
+    uint tid      = gl_LocalInvocationID.x;
+    uint wave_id  = tid >> 5;   // 0..3
+    uint lane     = tid & 31u;  // 0..31
+    uint sub_id   = lane >> 4;  // 0..1 (2 rows/Wave32)
+    uint sub_lane = lane & 15u; // 0..15 (16 x 32 = 512 K)
+    uint row      = gl_WorkGroupID.x * 8u + wave_id * 2u + sub_id;
+    if (row >= QWEN4_HIDDEN_DIM) return;
+
+    RoutingPlanRO rp = RoutingPlanRO(pc.routing_plan_addr);
+    uint slot_idx = rp.plan.num_vram_experts;
+    Q4RoutedExpertSlot slot = rp.plan.slots[slot_idx];
+
+    Q8Uvec4RO wd_q8  = Q8Uvec4RO(pc.w_down_q8_addr);
+    Q8F16RO   wd_scl = Q8F16RO(pc.w_down_scl_addr);
+    F32WO     dp_wo  = F32WO(pc.down_partials_addr);
+
+    bool in_is_f32 = (pc.flags & MOE_FLAG_SWIGLU_FP32) != 0u;
+    uint m_lim     = (SPEC_M > 0u) ? SPEC_M : pc.active_m;
+
+    // Load 32 int8 weights + FP16 scale ONCE for this (row, sub_lane), reuse across all M tokens
+    uint  w_row_u4 = row * 32u; // 512 / 16
+    uvec4 w_lo     = wd_q8.data[w_row_u4 + sub_lane * 2u + 0u];
+    uvec4 w_hi     = wd_q8.data[w_row_u4 + sub_lane * 2u + 1u];
+    float sc       = float(wd_scl.data[row * 16u + sub_lane]);
+
+    if (SPEC_M == 1u || (SPEC_M == 0u && m_lim == 1u)) {
+        uint h_base = (slot_idx * 1u + 0u) * QWEN4_MOE_INTER + sub_lane * 32u;
+        float d0 = q8_dot32_x(w_lo, w_hi, pc.swiglu_in_addr, h_base, in_is_f32) * sc;
+        d0 = reduce16(d0);
+        if (sub_lane == 0u) {
+            dp_wo.data[(slot_idx * 1u + 0u) * QWEN4_HIDDEN_DIM + row] = d0 * slot.weight[0];
+        }
+    } else if (SPEC_M == 2u) {
+        uint h0 = (slot_idx * 2u + 0u) * QWEN4_MOE_INTER + sub_lane * 32u;
+        uint h1 = (slot_idx * 2u + 1u) * QWEN4_MOE_INTER + sub_lane * 32u;
+        float d0 = reduce16(q8_dot32_x(w_lo, w_hi, pc.swiglu_in_addr, h0, in_is_f32) * sc);
+        float d1 = reduce16(q8_dot32_x(w_lo, w_hi, pc.swiglu_in_addr, h1, in_is_f32) * sc);
+        if (sub_lane == 0u) {
+            dp_wo.data[(slot_idx * 2u + 0u) * QWEN4_HIDDEN_DIM + row] = d0 * slot.weight[0];
+            dp_wo.data[(slot_idx * 2u + 1u) * QWEN4_HIDDEN_DIM + row] = d1 * slot.weight[1];
+        }
+    } else if (SPEC_M == 3u) {
+        uint h0 = (slot_idx * 3u + 0u) * QWEN4_MOE_INTER + sub_lane * 32u;
+        uint h1 = (slot_idx * 3u + 1u) * QWEN4_MOE_INTER + sub_lane * 32u;
+        uint h2 = (slot_idx * 3u + 2u) * QWEN4_MOE_INTER + sub_lane * 32u;
+        float d0 = reduce16(q8_dot32_x(w_lo, w_hi, pc.swiglu_in_addr, h0, in_is_f32) * sc);
+        float d1 = reduce16(q8_dot32_x(w_lo, w_hi, pc.swiglu_in_addr, h1, in_is_f32) * sc);
+        float d2 = reduce16(q8_dot32_x(w_lo, w_hi, pc.swiglu_in_addr, h2, in_is_f32) * sc);
+        if (sub_lane == 0u) {
+            dp_wo.data[(slot_idx * 3u + 0u) * QWEN4_HIDDEN_DIM + row] = d0 * slot.weight[0];
+            dp_wo.data[(slot_idx * 3u + 1u) * QWEN4_HIDDEN_DIM + row] = d1 * slot.weight[1];
+            dp_wo.data[(slot_idx * 3u + 2u) * QWEN4_HIDDEN_DIM + row] = d2 * slot.weight[2];
+        }
+    } else {
+        for (uint m = 0u; m < m_lim; ++m) {
+            uint hm = (slot_idx * m_lim + m) * QWEN4_MOE_INTER + sub_lane * 32u;
+            float dm = reduce16(q8_dot32_x(w_lo, w_hi, pc.swiglu_in_addr, hm, in_is_f32) * sc);
+            if (sub_lane == 0u) {
+                dp_wo.data[(slot_idx * m_lim + m) * QWEN4_HIDDEN_DIM + row] = dm * slot.weight[m];
+            }
+        }
+    }
+}

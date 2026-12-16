@@ -1,0 +1,75 @@
+#ifndef QWEN4_Q8_UNPACK_GLSLH
+#define QWEN4_Q8_UNPACK_GLSLH
+
+// Milestone 1G Slice 2: Planar Q8_0_BLK32 Unpack & FP32 Dot-Product Helpers
+// Matches lm_head_q8_gemv_q4.comp and q4k_format.h (Q8_0_INT8 = 5, Q8_0_FP16SCL = 6):
+//   - Quant plane: [N, K] signed int8_t (row stride = K bytes = K/16 uvec4s)
+//   - Scale plane: [N, K/32] IEEE FP16 (row stride = K/32 float16_t)
+//   - Dequantization: w_hat[r, k] = float(w_q8[r, k]) * float(w_scl_fp16[r, k / 32])
+//   - Pure FP32 accumulation: zero FP16 overflow even for large outlier |x| >= 500,
+//     minimal VGPR footprint (streams 4-element chunks without holding xv[16] live).
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Q8Uvec4RO {
+    uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Q8Vec4RO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Q8F16RO {
+    float16_t data[];
+};
+
+float q8_dot4_vec4(uint packed_i8, vec4 x) {
+    float w0 = float(bitfieldExtract(int(packed_i8),  0, 8));
+    float w1 = float(bitfieldExtract(int(packed_i8),  8, 8));
+    float w2 = float(bitfieldExtract(int(packed_i8), 16, 8));
+    float w3 = float(bitfieldExtract(int(packed_i8), 24, 8));
+    return fma(w3, x.w, fma(w2, x.z, fma(w1, x.y, w0 * x.x)));
+}
+
+float q8_dot16_f32(uvec4 wq, Q8Vec4RO x32, uint x_v4_base) {
+    float s = q8_dot4_vec4(wq.x, x32.data[x_v4_base + 0u]);
+    s += q8_dot4_vec4(wq.y, x32.data[x_v4_base + 1u]);
+    s += q8_dot4_vec4(wq.z, x32.data[x_v4_base + 2u]);
+    s += q8_dot4_vec4(wq.w, x32.data[x_v4_base + 3u]);
+    return s;
+}
+
+float q8_dot16_f16(uvec4 wq, Q8Uvec4RO x16, uint x_u4_base) {
+    uvec4 xa = x16.data[x_u4_base + 0u];
+    uvec4 xb = x16.data[x_u4_base + 1u];
+    f16vec2 a0 = unpackFloat2x16(xa.x);
+    f16vec2 a1 = unpackFloat2x16(xa.y);
+    f16vec2 a2 = unpackFloat2x16(xa.z);
+    f16vec2 a3 = unpackFloat2x16(xa.w);
+    f16vec2 b0 = unpackFloat2x16(xb.x);
+    f16vec2 b1 = unpackFloat2x16(xb.y);
+    f16vec2 b2 = unpackFloat2x16(xb.z);
+    f16vec2 b3 = unpackFloat2x16(xb.w);
+    float s = q8_dot4_vec4(wq.x, vec4(float(a0.x), float(a0.y), float(a1.x), float(a1.y)));
+    s += q8_dot4_vec4(wq.y, vec4(float(a2.x), float(a2.y), float(a3.x), float(a3.y)));
+    s += q8_dot4_vec4(wq.z, vec4(float(b0.x), float(b0.y), float(b1.x), float(b1.y)));
+    s += q8_dot4_vec4(wq.w, vec4(float(b2.x), float(b2.y), float(b3.x), float(b3.y)));
+    return s;
+}
+
+float q8_dot32_f32(uvec4 w_lo, uvec4 w_hi, Q8Vec4RO x32, uint x_v4_base) {
+    return q8_dot16_f32(w_lo, x32, x_v4_base + 0u)
+         + q8_dot16_f32(w_hi, x32, x_v4_base + 4u);
+}
+
+float q8_dot32_f16(uvec4 w_lo, uvec4 w_hi, Q8Uvec4RO x16, uint x_u4_base) {
+    return q8_dot16_f16(w_lo, x16, x_u4_base + 0u)
+         + q8_dot16_f16(w_hi, x16, x_u4_base + 2u);
+}
+
+// Compute unscaled 32-element dot product from x_addr starting at element x_elem_base (multiple of 32).
+float q8_dot32_x(uvec4 w_lo, uvec4 w_hi, uint64_t x_addr, uint x_elem_base, bool x_is_f32) {
+    if (x_is_f32) {
+        return q8_dot32_f32(w_lo, w_hi, Q8Vec4RO(x_addr), x_elem_base >> 2);
+    } else {
+        return q8_dot32_f16(w_lo, w_hi, Q8Uvec4RO(x_addr), x_elem_base >> 3);
+    }
+}
+
+#endif

@@ -35,6 +35,8 @@ struct PackerCliOptions {
     std::string    existing_engram_path;
     bool           synthetic          = false;
     bool           fp8_block128       = false;
+    bool           dense_q8           = false;
+    bool           slab_mse_clip      = false;
     bool           allow_cow_dev      = false;
     bool           overwrite          = true;
     uint32_t       num_layers         = kNumLayers;
@@ -51,6 +53,8 @@ void print_usage(const char* prog) {
         "Options:\n"
         "  --input <hf_dir|file.safetensors>  Pack from HF safetensors (BF16 default)\n"
         "  --fp8-block128                     Enable 128x128 block-FP8 expert dequantization\n"
+        "  --dense-q8                         Pack all PINNED_STATIC 2D dense matrices as planar Q8_0_BLK32\n"
+        "  --slab-mse-clip                    Enable 4/6+MSE (slab_4p5 + MTP) & 7-pt MSE (slab_3p5) scale search\n"
         "  --synthetic                        Generate deterministic synthetic dual-slab .q4k\n"
         "  --num-layers <N>                   Layer count (default 40; supports 1..64)\n"
         "  --experts-per-layer <E>            Experts per layer (default 256)\n"
@@ -144,6 +148,10 @@ bool parse_args(int argc, char** argv, PackerCliOptions& opts) {
             opts.synthetic = true;
         } else if (arg == "--fp8-block128") {
             opts.fp8_block128 = true;
+        } else if (arg == "--dense-q8") {
+            opts.dense_q8 = true;
+        } else if (arg == "--slab-mse-clip") {
+            opts.slab_mse_clip = true;
         } else if (arg == "--allow-cow-dev") {
             opts.allow_cow_dev = true;
         } else if (arg == "--no-overwrite") {
@@ -499,6 +507,85 @@ bool emit_nvfp4_matrix(const SafeTensorsReader* reader,
                             scl.data(), scl.size(), descs, err, tscale);
 }
 
+bool emit_q8_0_blk32_matrix(const SafeTensorsReader* reader,
+                            KeyTracker* tracker,
+                            bool synthetic,
+                            bool strict_real,
+                            bool emit_in_synthetic,
+                            NoCowFileWriter& writer,
+                            Sha256Hasher& model_sha,
+                            uint64_t section_start_offset,
+                            uint32_t& next_tid,
+                            uint16_t layer_id,
+                            uint16_t sub_idx_q8,
+                            uint16_t sub_idx_scl,
+                            Q4kDenseResidency residency,
+                            const std::string& primary_key,
+                            const std::string& fallback_key,
+                            uint32_t rows,
+                            uint32_t cols,
+                            uint64_t synth_seed,
+                            std::vector<Q4kDenseTensorDesc>& descs,
+                            std::string* err) {
+    if (synthetic && !emit_in_synthetic) return true;
+    const size_t elems = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    std::vector<float> f32;
+    int rc = load_dense_f32(reader, tracker, synthetic, strict_real,
+                            primary_key, fallback_key, elems, synth_seed, 0.02f, f32, err);
+    if (rc < 0) return false;
+    if (rc == 0) return true;
+
+    std::vector<int8_t> q8(elems);
+    std::vector<uint16_t> scl(static_cast<size_t>(rows) * (cols / 32u));
+    quantize_matrix_q8_0_blk32_planar(f32.data(), static_cast<int>(rows), static_cast<int>(cols),
+                                      q8.data(), scl.data());
+    if (!write_dense_blob(writer, model_sha, section_start_offset,
+                          next_tid++, layer_id, sub_idx_q8,
+                          Q4kDenseDtype::Q8_0_INT8, residency,
+                          rows, cols, 1u,
+                          q8.data(), q8.size(), descs, err, 1.0f)) {
+        return false;
+    }
+    return write_dense_blob(writer, model_sha, section_start_offset,
+                            next_tid++, layer_id, sub_idx_scl,
+                            Q4kDenseDtype::Q8_0_FP16SCL, residency,
+                            rows, cols / 32u, 1u,
+                            scl.data(), scl.size() * sizeof(uint16_t), descs, err, 1.0f);
+}
+
+bool emit_dense_2d_matrix(const SafeTensorsReader* reader,
+                          KeyTracker* tracker,
+                          bool synthetic,
+                          bool strict_real,
+                          bool emit_in_synthetic,
+                          bool use_q8,
+                          NoCowFileWriter& writer,
+                          Sha256Hasher& model_sha,
+                          uint64_t section_start_offset,
+                          uint32_t& next_tid,
+                          uint16_t layer_id,
+                          uint16_t sub_idx_w,
+                          uint16_t sub_idx_scl,
+                          Q4kDenseResidency residency,
+                          const std::string& primary_key,
+                          const std::string& fallback_key,
+                          uint32_t rows,
+                          uint32_t cols,
+                          uint64_t synth_seed,
+                          std::vector<Q4kDenseTensorDesc>& descs,
+                          std::string* err) {
+    if (use_q8) {
+        return emit_q8_0_blk32_matrix(reader, tracker, synthetic, strict_real, emit_in_synthetic,
+                                      writer, model_sha, section_start_offset, next_tid,
+                                      layer_id, sub_idx_w, sub_idx_scl, residency,
+                                      primary_key, fallback_key, rows, cols, synth_seed, descs, err);
+    }
+    return emit_nvfp4_matrix(reader, tracker, synthetic, strict_real, emit_in_synthetic,
+                             writer, model_sha, section_start_offset, next_tid,
+                             layer_id, sub_idx_w, sub_idx_scl, residency,
+                             primary_key, fallback_key, rows, cols, synth_seed, descs, err);
+}
+
 // Packs a 4-stream HC mixer (attn_hyper_connection, mlp_hyper_connection, or final hyper_connection_mixer).
 bool emit_hc_mixer(const SafeTensorsReader* reader,
                    KeyTracker* tracker,
@@ -506,6 +593,7 @@ bool emit_hc_mixer(const SafeTensorsReader* reader,
                    bool strict_real,
                    bool emit_wdown_in_synthetic,
                    bool has_block_inject,
+                   bool use_q8,
                    NoCowFileWriter& writer,
                    Sha256Hasher& model_sha,
                    uint64_t section_start_offset,
@@ -521,22 +609,22 @@ bool emit_hc_mixer(const SafeTensorsReader* reader,
     constexpr uint32_t kHcIn = kHyperConnStreams * kHiddenDim;  // 8192
     const std::string fb = fallback_prefix.empty() ? std::string() : fallback_prefix;
 
-    if (!emit_nvfp4_matrix(reader, tracker, synthetic, strict_real, emit_wdown_in_synthetic,
-                           writer, model_sha, section_start_offset, next_tid,
-                           layer_id, static_cast<uint16_t>(sub_base + 0u),
-                           static_cast<uint16_t>(sub_base + 1u), residency,
-                           prefix + ".input_mix_weight_down.weight",
-                           fb.empty() ? "" : (fb + ".input_mix_weight_down.weight"),
-                           kHcLowRank, kHcIn, synth_seed ^ 0x11ULL, descs, err)) {
+    if (!emit_dense_2d_matrix(reader, tracker, synthetic, strict_real, emit_wdown_in_synthetic, use_q8,
+                              writer, model_sha, section_start_offset, next_tid,
+                              layer_id, static_cast<uint16_t>(sub_base + 0u),
+                              static_cast<uint16_t>(sub_base + 1u), residency,
+                              prefix + ".input_mix_weight_down.weight",
+                              fb.empty() ? "" : (fb + ".input_mix_weight_down.weight"),
+                              kHcLowRank, kHcIn, synth_seed ^ 0x11ULL, descs, err)) {
         return false;
     }
-    if (!emit_nvfp4_matrix(reader, tracker, synthetic, strict_real, false,
-                           writer, model_sha, section_start_offset, next_tid,
-                           layer_id, static_cast<uint16_t>(sub_base + 2u),
-                           static_cast<uint16_t>(sub_base + 3u), residency,
-                           prefix + ".input_mix_weight_up.weight",
-                           fb.empty() ? "" : (fb + ".input_mix_weight_up.weight"),
-                           kHcIn, kHcLowRank, synth_seed ^ 0x22ULL, descs, err)) {
+    if (!emit_dense_2d_matrix(reader, tracker, synthetic, strict_real, false, use_q8,
+                              writer, model_sha, section_start_offset, next_tid,
+                              layer_id, static_cast<uint16_t>(sub_base + 2u),
+                              static_cast<uint16_t>(sub_base + 3u), residency,
+                              prefix + ".input_mix_weight_up.weight",
+                              fb.empty() ? "" : (fb + ".input_mix_weight_up.weight"),
+                              kHcIn, kHcLowRank, synth_seed ^ 0x22ULL, descs, err)) {
         return false;
     }
     if (!emit_fp32_tensor(reader, tracker, synthetic, strict_real, false,
@@ -1076,7 +1164,7 @@ int main(int argc, char** argv) {
         }
 
         // 2. attn_hyper_connection (sub_idx 10..15; W_down also emitted in synthetic mode)
-        if (!emit_hc_mixer(reader.get(), &tracker, opts.synthetic, strict_real, true, true,
+        if (!emit_hc_mixer(reader.get(), &tracker, opts.synthetic, strict_real, true, true, opts.dense_q8,
                            writer, model_sha, pinned_static_offset, next_tid,
                            static_cast<uint16_t>(l), 10u, Q4kDenseResidency::PINNED_STATIC,
                            lp + ".attn_hyper_connection", lf + ".attn_hyper_connection",
@@ -1086,7 +1174,7 @@ int main(int argc, char** argv) {
         }
 
         // 3. mlp_hyper_connection (sub_idx 20..25)
-        if (!emit_hc_mixer(reader.get(), &tracker, opts.synthetic, strict_real, false, true,
+        if (!emit_hc_mixer(reader.get(), &tracker, opts.synthetic, strict_real, false, true, opts.dense_q8,
                            writer, model_sha, pinned_static_offset, next_tid,
                            static_cast<uint16_t>(l), 20u, Q4kDenseResidency::PINNED_STATIC,
                            lp + ".mlp_hyper_connection", lf + ".mlp_hyper_connection",
@@ -1096,24 +1184,24 @@ int main(int argc, char** argv) {
         }
 
         // 4. MoE shared_expert & shared_expert_gate (sub_idx 30..36)
-        if (!emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                               writer, model_sha, pinned_static_offset, next_tid,
-                               static_cast<uint16_t>(l), 30u, 31u, Q4kDenseResidency::PINNED_STATIC,
-                               lp + ".mlp.shared_expert.gate_proj.weight",
-                               lf + ".mlp.shared_expert.gate_proj.weight",
-                               kMoeInterDim, kHiddenDim, lseed ^ 0x301ULL, dense_descs, &err) ||
-            !emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                               writer, model_sha, pinned_static_offset, next_tid,
-                               static_cast<uint16_t>(l), 32u, 33u, Q4kDenseResidency::PINNED_STATIC,
-                               lp + ".mlp.shared_expert.up_proj.weight",
-                               lf + ".mlp.shared_expert.up_proj.weight",
-                               kMoeInterDim, kHiddenDim, lseed ^ 0x302ULL, dense_descs, &err) ||
-            !emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                               writer, model_sha, pinned_static_offset, next_tid,
-                               static_cast<uint16_t>(l), 34u, 35u, Q4kDenseResidency::PINNED_STATIC,
-                               lp + ".mlp.shared_expert.down_proj.weight",
-                               lf + ".mlp.shared_expert.down_proj.weight",
-                               kHiddenDim, kMoeInterDim, lseed ^ 0x303ULL, dense_descs, &err) ||
+        if (!emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                  writer, model_sha, pinned_static_offset, next_tid,
+                                  static_cast<uint16_t>(l), 30u, 31u, Q4kDenseResidency::PINNED_STATIC,
+                                  lp + ".mlp.shared_expert.gate_proj.weight",
+                                  lf + ".mlp.shared_expert.gate_proj.weight",
+                                  kMoeInterDim, kHiddenDim, lseed ^ 0x301ULL, dense_descs, &err) ||
+            !emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                  writer, model_sha, pinned_static_offset, next_tid,
+                                  static_cast<uint16_t>(l), 32u, 33u, Q4kDenseResidency::PINNED_STATIC,
+                                  lp + ".mlp.shared_expert.up_proj.weight",
+                                  lf + ".mlp.shared_expert.up_proj.weight",
+                                  kMoeInterDim, kHiddenDim, lseed ^ 0x302ULL, dense_descs, &err) ||
+            !emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                  writer, model_sha, pinned_static_offset, next_tid,
+                                  static_cast<uint16_t>(l), 34u, 35u, Q4kDenseResidency::PINNED_STATIC,
+                                  lp + ".mlp.shared_expert.down_proj.weight",
+                                  lf + ".mlp.shared_expert.down_proj.weight",
+                                  kHiddenDim, kMoeInterDim, lseed ^ 0x303ULL, dense_descs, &err) ||
             !emit_fp32_tensor(reader.get(), &tracker, opts.synthetic, strict_real, false,
                               writer, model_sha, pinned_static_offset, next_tid,
                               static_cast<uint16_t>(l), 36u, Q4kDenseResidency::PINNED_STATIC,
@@ -1126,24 +1214,24 @@ int main(int argc, char** argv) {
 
         // 5. Layer mixer: GDN (linear_attn, sub_idx 40..51) or QSA (self_attn, sub_idx 60..73)
         if (!is_qsa) {
-            if (!emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                                   writer, model_sha, pinned_static_offset, next_tid,
-                                   static_cast<uint16_t>(l), 40u, 41u, Q4kDenseResidency::PINNED_STATIC,
-                                   lp + ".linear_attn.in_proj_qkv.weight",
-                                   lf + ".linear_attn.in_proj_qkv.weight",
-                                   8192u, kHiddenDim, lseed ^ 0x401ULL, dense_descs, &err) ||
-                !emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                                   writer, model_sha, pinned_static_offset, next_tid,
-                                   static_cast<uint16_t>(l), 42u, 43u, Q4kDenseResidency::PINNED_STATIC,
-                                   lp + ".linear_attn.in_proj_z.weight",
-                                   lf + ".linear_attn.in_proj_z.weight",
-                                   4096u, kHiddenDim, lseed ^ 0x402ULL, dense_descs, &err) ||
-                !emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                                   writer, model_sha, pinned_static_offset, next_tid,
-                                   static_cast<uint16_t>(l), 44u, 45u, Q4kDenseResidency::PINNED_STATIC,
-                                   lp + ".linear_attn.out_proj.weight",
-                                   lf + ".linear_attn.out_proj.weight",
-                                   kHiddenDim, 4096u, lseed ^ 0x403ULL, dense_descs, &err) ||
+            if (!emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                      writer, model_sha, pinned_static_offset, next_tid,
+                                      static_cast<uint16_t>(l), 40u, 41u, Q4kDenseResidency::PINNED_STATIC,
+                                      lp + ".linear_attn.in_proj_qkv.weight",
+                                      lf + ".linear_attn.in_proj_qkv.weight",
+                                      8192u, kHiddenDim, lseed ^ 0x401ULL, dense_descs, &err) ||
+                !emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                      writer, model_sha, pinned_static_offset, next_tid,
+                                      static_cast<uint16_t>(l), 42u, 43u, Q4kDenseResidency::PINNED_STATIC,
+                                      lp + ".linear_attn.in_proj_z.weight",
+                                      lf + ".linear_attn.in_proj_z.weight",
+                                      4096u, kHiddenDim, lseed ^ 0x402ULL, dense_descs, &err) ||
+                !emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                      writer, model_sha, pinned_static_offset, next_tid,
+                                      static_cast<uint16_t>(l), 44u, 45u, Q4kDenseResidency::PINNED_STATIC,
+                                      lp + ".linear_attn.out_proj.weight",
+                                      lf + ".linear_attn.out_proj.weight",
+                                      kHiddenDim, 4096u, lseed ^ 0x403ULL, dense_descs, &err) ||
                 !emit_fp16_tensor(reader.get(), &tracker, opts.synthetic, strict_real, false,
                                   writer, model_sha, pinned_static_offset, next_tid,
                                   static_cast<uint16_t>(l), 46u, Q4kDenseResidency::PINNED_STATIC,
@@ -1184,36 +1272,36 @@ int main(int argc, char** argv) {
                 return 1;
             }
         } else {
-            if (!emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                                   writer, model_sha, pinned_static_offset, next_tid,
-                                   static_cast<uint16_t>(l), 60u, 61u, Q4kDenseResidency::PINNED_STATIC,
-                                   lp + ".self_attn.q_proj.weight",
-                                   lf + ".self_attn.q_proj.weight",
-                                   8192u, kHiddenDim, lseed ^ 0x601ULL, dense_descs, &err) ||
-                !emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                                   writer, model_sha, pinned_static_offset, next_tid,
-                                   static_cast<uint16_t>(l), 62u, 63u, Q4kDenseResidency::PINNED_STATIC,
-                                   lp + ".self_attn.k_proj.weight",
-                                   lf + ".self_attn.k_proj.weight",
-                                   512u, kHiddenDim, lseed ^ 0x602ULL, dense_descs, &err) ||
-                !emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                                   writer, model_sha, pinned_static_offset, next_tid,
-                                   static_cast<uint16_t>(l), 64u, 65u, Q4kDenseResidency::PINNED_STATIC,
-                                   lp + ".self_attn.v_proj.weight",
-                                   lf + ".self_attn.v_proj.weight",
-                                   512u, kHiddenDim, lseed ^ 0x603ULL, dense_descs, &err) ||
-                !emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                                   writer, model_sha, pinned_static_offset, next_tid,
-                                   static_cast<uint16_t>(l), 66u, 67u, Q4kDenseResidency::PINNED_STATIC,
-                                   lp + ".self_attn.o_proj.weight",
-                                   lf + ".self_attn.o_proj.weight",
-                                   kHiddenDim, 4096u, lseed ^ 0x604ULL, dense_descs, &err) ||
-                !emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                                   writer, model_sha, pinned_static_offset, next_tid,
-                                   static_cast<uint16_t>(l), 68u, 69u, Q4kDenseResidency::PINNED_STATIC,
-                                   lp + ".self_attn.indexer.index_qk_proj.weight",
-                                   lf + ".self_attn.indexer.index_qk_proj.weight",
-                                   640u, kHiddenDim, lseed ^ 0x605ULL, dense_descs, &err) ||
+            if (!emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                      writer, model_sha, pinned_static_offset, next_tid,
+                                      static_cast<uint16_t>(l), 60u, 61u, Q4kDenseResidency::PINNED_STATIC,
+                                      lp + ".self_attn.q_proj.weight",
+                                      lf + ".self_attn.q_proj.weight",
+                                      8192u, kHiddenDim, lseed ^ 0x601ULL, dense_descs, &err) ||
+                !emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                      writer, model_sha, pinned_static_offset, next_tid,
+                                      static_cast<uint16_t>(l), 62u, 63u, Q4kDenseResidency::PINNED_STATIC,
+                                      lp + ".self_attn.k_proj.weight",
+                                      lf + ".self_attn.k_proj.weight",
+                                      512u, kHiddenDim, lseed ^ 0x602ULL, dense_descs, &err) ||
+                !emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                      writer, model_sha, pinned_static_offset, next_tid,
+                                      static_cast<uint16_t>(l), 64u, 65u, Q4kDenseResidency::PINNED_STATIC,
+                                      lp + ".self_attn.v_proj.weight",
+                                      lf + ".self_attn.v_proj.weight",
+                                      512u, kHiddenDim, lseed ^ 0x603ULL, dense_descs, &err) ||
+                !emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                      writer, model_sha, pinned_static_offset, next_tid,
+                                      static_cast<uint16_t>(l), 66u, 67u, Q4kDenseResidency::PINNED_STATIC,
+                                      lp + ".self_attn.o_proj.weight",
+                                      lf + ".self_attn.o_proj.weight",
+                                      kHiddenDim, 4096u, lseed ^ 0x604ULL, dense_descs, &err) ||
+                !emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                      writer, model_sha, pinned_static_offset, next_tid,
+                                      static_cast<uint16_t>(l), 68u, 69u, Q4kDenseResidency::PINNED_STATIC,
+                                      lp + ".self_attn.indexer.index_qk_proj.weight",
+                                      lf + ".self_attn.indexer.index_qk_proj.weight",
+                                      640u, kHiddenDim, lseed ^ 0x605ULL, dense_descs, &err) ||
                 !emit_fp32_tensor(reader.get(), &tracker, opts.synthetic, strict_real, false,
                                   writer, model_sha, pinned_static_offset, next_tid,
                                   static_cast<uint16_t>(l), 70u, Q4kDenseResidency::PINNED_STATIC,
@@ -1245,16 +1333,16 @@ int main(int argc, char** argv) {
 
         // 6. Entry-L1 PLE dense projections & norms (sub_idx 80..87)
         if (l == kEngramLayerId) {
-            if (!emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                                   writer, model_sha, pinned_static_offset, next_tid,
-                                   static_cast<uint16_t>(l), 80u, 81u, Q4kDenseResidency::PINNED_STATIC,
-                                   lp + ".ple.key_proj.weight", lf + ".ple.key_proj.weight",
-                                   8192u, kHiddenDim, lseed ^ 0x801ULL, dense_descs, &err) ||
-                !emit_nvfp4_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false,
-                                   writer, model_sha, pinned_static_offset, next_tid,
-                                   static_cast<uint16_t>(l), 82u, 83u, Q4kDenseResidency::PINNED_STATIC,
-                                   lp + ".ple.value_proj.weight", lf + ".ple.value_proj.weight",
-                                   kHiddenDim, kHiddenDim, lseed ^ 0x802ULL, dense_descs, &err) ||
+            if (!emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                      writer, model_sha, pinned_static_offset, next_tid,
+                                      static_cast<uint16_t>(l), 80u, 81u, Q4kDenseResidency::PINNED_STATIC,
+                                      lp + ".ple.key_proj.weight", lf + ".ple.key_proj.weight",
+                                      8192u, kHiddenDim, lseed ^ 0x801ULL, dense_descs, &err) ||
+                !emit_dense_2d_matrix(reader.get(), &tracker, opts.synthetic, strict_real, false, opts.dense_q8,
+                                      writer, model_sha, pinned_static_offset, next_tid,
+                                      static_cast<uint16_t>(l), 82u, 83u, Q4kDenseResidency::PINNED_STATIC,
+                                      lp + ".ple.value_proj.weight", lf + ".ple.value_proj.weight",
+                                      kHiddenDim, kHiddenDim, lseed ^ 0x802ULL, dense_descs, &err) ||
                 !emit_fp32_tensor(reader.get(), &tracker, opts.synthetic, strict_real, false,
                                   writer, model_sha, pinned_static_offset, next_tid,
                                   static_cast<uint16_t>(l), 84u, Q4kDenseResidency::PINNED_STATIC,
@@ -1282,7 +1370,7 @@ int main(int argc, char** argv) {
     }
 
     // 7. Final hyper_connection_mixer (layer_id=0xFFFF, sub_idx 10..14)
-    if (!emit_hc_mixer(reader.get(), &tracker, opts.synthetic, strict_real, false, false,
+    if (!emit_hc_mixer(reader.get(), &tracker, opts.synthetic, strict_real, false, false, opts.dense_q8,
                        writer, model_sha, pinned_static_offset, next_tid,
                        0xFFFFu, 10u, Q4kDenseResidency::PINNED_STATIC,
                        "model.language_model.hyper_connection_mixer",
@@ -1349,17 +1437,17 @@ int main(int argc, char** argv) {
                                kMtpLid, 4u, 5u, Q4kDenseResidency::MTP_HEAD,
                                "mtp.fc_hidden.weight", "",
                                kHiddenDim, kHiddenDim, mseed ^ 4ULL, dense_descs, &err) ||
-            !emit_hc_mixer(reader.get(), &tracker, false, true, false, false,
+            !emit_hc_mixer(reader.get(), &tracker, false, true, false, false, false,
                            writer, model_sha, mtp_head_offset, next_tid,
                            kMtpLid, 10u, Q4kDenseResidency::MTP_HEAD,
                            "mtp.hyper_connection_mixer", "",
                            mseed ^ 0x10ULL, dense_descs, &err) ||
-            !emit_hc_mixer(reader.get(), &tracker, false, true, false, true,
+            !emit_hc_mixer(reader.get(), &tracker, false, true, false, true, false,
                            writer, model_sha, mtp_head_offset, next_tid,
                            kMtpLid, 20u, Q4kDenseResidency::MTP_HEAD,
                            ml + ".attn_hyper_connection", "",
                            mseed ^ 0x20ULL, dense_descs, &err) ||
-            !emit_hc_mixer(reader.get(), &tracker, false, true, false, true,
+            !emit_hc_mixer(reader.get(), &tracker, false, true, false, true, false,
                            writer, model_sha, mtp_head_offset, next_tid,
                            kMtpLid, 30u, Q4kDenseResidency::MTP_HEAD,
                            ml + ".mlp_hyper_connection", "",
@@ -1468,7 +1556,7 @@ int main(int argc, char** argv) {
                     return;
                 }
                 Q4Error perr = pack_nvfp4_expert_slot(ws.gate_f32.data(), ws.up_f32.data(),
-                                                      ws.down_f32.data(), *ws.slot_4p5, &ws.crc);
+                                                      ws.down_f32.data(), *ws.slot_4p5, &ws.crc, opts.slab_mse_clip);
                 if (perr != Q4Error::OK) {
                     ws.err = "pack_nvfp4_expert_slot failed on MTP expert";
                     return;
@@ -1597,7 +1685,7 @@ int main(int argc, char** argv) {
                     return;
                 }
                 Q4Error perr = pack_nvfp4_expert_slot(ws.gate_f32.data(), ws.up_f32.data(),
-                                                      ws.down_f32.data(), *ws.slot_4p5, &ws.crc);
+                                                      ws.down_f32.data(), *ws.slot_4p5, &ws.crc, opts.slab_mse_clip);
                 if (perr != Q4Error::OK) {
                     ws.err = "pack_nvfp4_expert_slot failed";
                     return;
@@ -1679,7 +1767,7 @@ int main(int argc, char** argv) {
                 }
                 Q4Error perr = pack_cold3p5_expert_slot(ws.gate_f32.data(), ws.up_f32.data(),
                                                         ws.down_f32.data(), l, opts.num_layers,
-                                                        *ws.slot_3p5, &ws.crc);
+                                                        *ws.slot_3p5, &ws.crc, opts.slab_mse_clip);
                 if (perr != Q4Error::OK) {
                     ws.err = "pack_cold3p5_expert_slot failed (err=" +
                              std::to_string(static_cast<unsigned>(perr)) + ")";

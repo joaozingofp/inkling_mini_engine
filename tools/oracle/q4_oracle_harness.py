@@ -1196,7 +1196,9 @@ def run_trial_suite(
     suite_prefix: str,
     expected_gpu_levels: Sequence[str],
     max_boundary_cpu_misses: Optional[int],
+    model_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
+    eff_model = model_path if model_path is not None else args.model
     inter_sleep = float(getattr(args, "inter_trial_sleep", 0.0) or 0.0)
     launched = 0
 
@@ -1209,7 +1211,7 @@ def run_trial_suite(
     for w in range(args.warmup):
         _maybe_sleep()
         run_single_trial(
-            decode_bin=decode_bin, model_path=args.model, engram_path=args.engram,
+            decode_bin=decode_bin, model_path=eff_model, engram_path=args.engram,
             no_engram=no_engram, mode=args.mode, mtp_depth=args.mtp_depth,
             tokens_csv=tokens_csv, max_new_tokens=args.max_new_tokens,
             shader_dir=shader_dir, extra_args=extra_decode_args, work_dir=work_dir,
@@ -1224,7 +1226,7 @@ def run_trial_suite(
         _maybe_sleep()
         timed.append(
             run_single_trial(
-                decode_bin=decode_bin, model_path=args.model, engram_path=args.engram,
+                decode_bin=decode_bin, model_path=eff_model, engram_path=args.engram,
                 no_engram=no_engram, mode=args.mode, mtp_depth=args.mtp_depth,
                 tokens_csv=tokens_csv, max_new_tokens=args.max_new_tokens,
                 shader_dir=shader_dir, extra_args=extra_decode_args, work_dir=work_dir,
@@ -1253,6 +1255,8 @@ def run_interleaved_abba_suite(
     expected_gpu_levels: Sequence[str],
     base_bnd_limit: Optional[int],
     cand_bnd_limit: Optional[int],
+    base_model: Optional[Path] = None,
+    cand_model: Optional[Path] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     ABBA-counterbalanced interleaved execution in a single session:
@@ -1262,6 +1266,8 @@ def run_interleaved_abba_suite(
         odd  i -> Cand then Base (B, A)
     Cancels linear thermal ramps, NVMe cache warm-up, and OS background drift.
     """
+    eff_base_model = base_model if base_model is not None else args.model
+    eff_cand_model = cand_model if cand_model is not None else args.model
     inter_sleep = float(getattr(args, "inter_trial_sleep", 0.0) or 0.0)
     launched = 0
 
@@ -1274,7 +1280,7 @@ def run_interleaved_abba_suite(
     for w in range(args.warmup):
         _maybe_sleep()
         run_single_trial(
-            decode_bin=base_bin, model_path=args.model, engram_path=args.engram,
+            decode_bin=base_bin, model_path=eff_base_model, engram_path=args.engram,
             no_engram=no_engram, mode=args.mode, mtp_depth=args.mtp_depth,
             tokens_csv=tokens_csv, max_new_tokens=args.max_new_tokens,
             shader_dir=base_shader_dir, extra_args=base_extra_args, work_dir=work_dir,
@@ -1285,7 +1291,7 @@ def run_interleaved_abba_suite(
         )
         _maybe_sleep()
         run_single_trial(
-            decode_bin=cand_bin, model_path=args.model, engram_path=args.engram,
+            decode_bin=cand_bin, model_path=eff_cand_model, engram_path=args.engram,
             no_engram=no_engram, mode=args.mode, mtp_depth=args.mtp_depth,
             tokens_csv=tokens_csv, max_new_tokens=args.max_new_tokens,
             shader_dir=cand_shader_dir, extra_args=cand_extra_args, work_dir=work_dir,
@@ -1304,7 +1310,7 @@ def run_interleaved_abba_suite(
             if role == "base":
                 base_trials.append(
                     run_single_trial(
-                        decode_bin=base_bin, model_path=args.model, engram_path=args.engram,
+                        decode_bin=base_bin, model_path=eff_base_model, engram_path=args.engram,
                         no_engram=no_engram, mode=args.mode, mtp_depth=args.mtp_depth,
                         tokens_csv=tokens_csv, max_new_tokens=args.max_new_tokens,
                         shader_dir=base_shader_dir, extra_args=base_extra_args, work_dir=work_dir,
@@ -1318,7 +1324,7 @@ def run_interleaved_abba_suite(
             else:
                 cand_trials.append(
                     run_single_trial(
-                        decode_bin=cand_bin, model_path=args.model, engram_path=args.engram,
+                        decode_bin=cand_bin, model_path=eff_cand_model, engram_path=args.engram,
                         no_engram=no_engram, mode=args.mode, mtp_depth=args.mtp_depth,
                         tokens_csv=tokens_csv, max_new_tokens=args.max_new_tokens,
                         shader_dir=cand_shader_dir, extra_args=cand_extra_args, work_dir=work_dir,
@@ -1910,6 +1916,8 @@ def _evaluate_candidate_core(
         )
 
     work_dir = Path(tempfile.mkdtemp(prefix="q4_oracle_confirm_" if is_confirmation else "q4_oracle_eval_"))
+    base_model = Path(base_cfg["model"]) if base_cfg.get("model") else args.model
+    cand_model = args.candidate_model if getattr(args, "candidate_model", None) is not None else args.model
     try:
         if use_interleaved:
             live_base, cand = run_interleaved_abba_suite(
@@ -1920,6 +1928,7 @@ def _evaluate_candidate_core(
                 args=args, tokens_csv=tokens_csv, work_dir=work_dir,
                 no_engram=args.no_engram, expected_gpu_levels=expected_levels,
                 base_bnd_limit=base_bnd_limit, cand_bnd_limit=cand_bnd_limit,
+                base_model=base_model, cand_model=cand_model,
             )
             ref_res = live_base
             stat_tok = paired_t_test(live_base["series"]["decode_tok_s"], cand["series"]["decode_tok_s"], alpha=alpha)
@@ -1938,6 +1947,7 @@ def _evaluate_candidate_core(
                 args.decode_bin, args.shader_dir, args.extra_decode_args, args, tokens_csv, work_dir,
                 no_engram=args.no_engram, suite_prefix="cand",
                 expected_gpu_levels=expected_levels, max_boundary_cpu_misses=cand_bnd_limit,
+                model_path=cand_model,
             )
             ref_res = base_res
             stat_tok = welch_test(base_res["series"]["decode_tok_s"], cand["series"]["decode_tok_s"], alpha=alpha)
@@ -1985,7 +1995,7 @@ def _evaluate_candidate_core(
 
         if not args.token_only_parity:
             cand_logit_fp = capture_fp32_logit_fingerprint(
-                args.decode_bin, args.model, args.engram, args.no_engram, args.mode, args.mtp_depth,
+                args.decode_bin, cand_model, args.engram, args.no_engram, args.mode, args.mtp_depth,
                 tokens_csv, args.shader_dir, args.extra_decode_args, work_dir, "cand",
                 vocab_size=args.vocab_size,
             )
@@ -2048,7 +2058,7 @@ def _evaluate_candidate_core(
             if args.kld_fast_slice and not is_confirmation:
                 s1 = run_kld_stage(
                     args.kld_script, args.kld_bundle, args.kld_ref,
-                    args.decode_bin, args.model, args.engram, kld_no_engram,
+                    args.decode_bin, cand_model, args.engram, kld_no_engram,
                     args.mode, args.mtp_depth, args.shader_dir, args.label,
                     only_slice=args.kld_fast_slice, extra_decode_args=args.extra_decode_args, work_dir=work_dir,
                 )
@@ -2076,7 +2086,7 @@ def _evaluate_candidate_core(
             if not reject_reasons and not kld_failures:
                 s2 = run_kld_stage(
                     args.kld_script, args.kld_bundle, args.kld_ref,
-                    args.decode_bin, args.model, args.engram, kld_no_engram,
+                    args.decode_bin, cand_model, args.engram, kld_no_engram,
                     args.mode, args.mtp_depth, args.shader_dir, args.label,
                     only_slice=None, extra_decode_args=args.extra_decode_args, work_dir=work_dir,
                 )
@@ -2141,6 +2151,8 @@ def _evaluate_candidate_core(
                 "trials": args.trials,
                 "inter_trial_sleep_s": float(getattr(args, "inter_trial_sleep", 0.0) or 0.0),
                 "max_cv_pct": float(args.max_cv_pct),
+                "baseline_model": str(base_model),
+                "candidate_model": str(cand_model),
             },
             "baseline_label": base["label"],
             "candidate_label": args.label,
@@ -2198,6 +2210,7 @@ def _evaluate_candidate_core(
             new_cfg.update({
                 "decode_bin": str(args.decode_bin),
                 "shader_dir": str(args.shader_dir) if args.shader_dir else None,
+                "model": str(cand_model),
                 "warmup": args.warmup,
                 "trials": args.trials,
                 "allow_boundary_demote": args.allow_boundary_demote,
@@ -2562,7 +2575,29 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
         assert f"--engram {dummy_engram}" in kld_tmpl and "--no-engram" not in kld_tmpl
         assert any("kld_with_engram=True" in w for w in cr["warnings"])
 
-        print("[SELF-TEST PASS] All 13 hardened oracle verification suites passed:")
+        # 14. --candidate-model forwards alternate .q4k to candidate trials + KLD + promoted baseline JSON
+        cand_model_q4k = tmp / "dense8_4o6_cand.q4k"
+        cand_model_q4k.write_bytes(b"Q4K_CAND_DUMMY")
+        conf_cm_rep = tmp / "confirm_cand_model_report.json"
+        new_base_cm = tmp / "promoted_base_v4.json"
+        p_conf3 = _run(
+            ["confirm", "--baseline", str(tight_out), "--decode-bin", str(cand_mock), "--label", "m1g_dense8_promoted",
+             "--candidate-model", str(cand_model_q4k),
+             "--allow-high", "--no-require-max-mclk", "--allow-boundary-demote", "--no-require-exact-tokens",
+             "--run-kld", "--out", str(conf_cm_rep), "--out-new-baseline", str(new_base_cm)] + common_hw + common_kld,
+            {"MOCK_ROLE_BASE": "tight_base", "MOCK_ROLE_CAND": "alloc_drift_cand", "MOCK_KLD_MODE": "pass_all"},
+        )
+        assert p_conf3.returncode == 0, f"Confirm --candidate-model failed: {p_conf3.stdout}\n{p_conf3.stderr}"
+        cmr = json.loads(conf_cm_rep.read_text())
+        assert cmr["verdict"] == "CONFIRMED_PROMOTE"
+        assert cmr["effective_config"]["candidate_model"] == str(cand_model_q4k)
+        assert cmr["effective_config"]["baseline_model"] != str(cand_model_q4k)
+        cm_kld_tmpl = cmr["kld_gate"]["stages"]["stage2_full_all5"]["q4k_cmd_template"]
+        assert f"--model {cand_model_q4k}" in cm_kld_tmpl
+        nb_cm = json.loads(new_base_cm.read_text())
+        assert nb_cm["config"]["model"] == str(cand_model_q4k)
+
+        print("[SELF-TEST PASS] All 14 hardened oracle verification suites passed:")
         print("  1. MTP>0 fallback guard, fail-closed schema, truncated .u32 : PASS")
         print("  2. Noisy Engram A/B -> HOLD_FIX_HOST_NOISE (rc=4)           : PASS")
         print("  3. Baseline snapshot + FP32 logit SHA-256 capture           : PASS")
@@ -2576,6 +2611,7 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
         print(" 11. Allocator KLD ALL5 PASS + --mtp-depth 1 forwarded -> ACC : PASS")
         print(" 12. Stored-baseline staleness (rc=5) & `confirm` promotion   : PASS")
         print(" 13. LACT-safe confirm + inter-trial-sleep + kld-with-engram  : PASS")
+        print(" 14. --candidate-model ABBA/KLD forwarding & baseline promote : PASS")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -2656,6 +2692,12 @@ def _add_eval_gate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--baseline", type=Path, required=True)
     p.add_argument("--baseline-bin", type=Path, default=None, help="Explicit baseline binary for ABBA interleaving.")
     p.add_argument("--baseline-shader-dir", type=Path, default=None, help="Explicit baseline SPIR-V dir for ABBA interleaving.")
+    p.add_argument(
+        "--candidate-model",
+        type=Path,
+        default=None,
+        help="Optional candidate .q4k model path (defaults to baseline's model; ABBA baseline trials still use baseline's model).",
+    )
     p.add_argument("--stored-baseline", action="store_true", default=False,
                    help="Force comparison against stored baseline.json instead of ABBA interleaving.")
     p.add_argument("--max-candidates-since-baseline", type=int, default=10,

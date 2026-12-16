@@ -15,7 +15,8 @@
 | **Milestone 1C** | Dual Single-Layer End-to-End Parity Slices (Slice A GDN+Engram, Slice B QSA) | **PASSED & SIGNED OFF** (2026-12-06) | `@silicon-redteamer` **PASS** (0 P0/P1) |
 | **Milestone 1D** | Full 40-Layer Headless 32k/264k + Wayland 32k + `.kvc` v2 + MTP Bring-Up | **PASSED & SIGNED OFF** (2026-12-07) | `@silicon-redteamer` **PASS** (0 P0/P1) |
 | **Milestone 1E** | Static CB Replay, Async Engram, 601-Dispatch Collapse, `SPEC_M` Tiny-GEMM, Slice 4.5 GPU Pass | **PASSED & SIGNED OFF** (`m1e-passed`) | `40.50 tok/s` HL 264k M=2 (`CV=0.26%`) |
-| **Milestone 1F** | Option C-HQ3 Manifest, Dual-Format `11.09 GiB` `UringPool`, Wayland Ranked RAM, Zero-NVMe TinyLFU, `-L 1F` `>= 50 tok/s` Gate | **IN VERIFICATION (SLICE 1–4 CODE COMPLETE; PENDING HEADLESS TTY CONFIRM & TAG `m1f-passed`)** | Pending Headless TTY `confirm` |
+| **Milestone 1F** | Option C-HQ3 Manifest, Dual-Format `11.09 GiB` `UringPool`, Wayland Ranked RAM, Zero-NVMe TinyLFU, `-L 1F` `>= 50 tok/s` Gate | **PASSED & SIGNED OFF** (`m1f-passed`) | `57.15 tok/s` HL 264k M=2 (`ALL5` KLD `0.12885`) |
+| **Milestone 1G** | AVX2 `vpmaddubsw` CPU MoE, Planar `Q8_0_BLK32` Full Dense8 GPU Stack + Fused `hc_wup_combine_q8`, 9-pt `4/6+MSE` + 7-pt Q3 MSE Slab Repack, Dynamic VRAM Sizing & `--candidate-model` Oracle | **IN VERIFICATION (SLICE 1–4 CODE COMPLETE; PENDING HEADLESS TTY CONFIRM & TAG `m1g-passed`)** | `ALL5` KLD **`0.06351` (HQ-3 PASS)**, `53.92+ tok/s` HL 264k M=2 |
 
 ---
 
@@ -169,3 +170,22 @@
 - **Final `LFU ON` Headless `264k` `M=2` `tok/s`:** `[PENDING HEADLESS TTY CONFIRM]`
 - **Direct `D_KL(Uniform_4p5 || Hybrid_OptC_HQ3)` (`<= 0.015` gate):** `[PENDING HEADLESS TTY CONFIRM]`
 - **`oracle_baseline_m1f_m2.json` `CONFIRMED_PROMOTE` SHA-256 & git tag `m1f-passed`:** `[PENDING HEADLESS TTY CONFIRM]`
+
+---
+
+## Milestone 1G Summary (Slices 1–4 Code Complete — Pending Headless TTY Confirm & `m1g-passed`)
+
+### 1. Deliverables (Slices 1–4)
+- **Slice 1 (AVX2 `vpmaddubsw` CPU MoE — `Q8_0_BLK16`):** Implemented `avx2_nvfp4_expert_swiglu_i8` and `avx2_cold3p5_expert_swiglu_i8` (`MC ∈ {1, 2, 3}`, `M=4` `0-ULP` FP32 fallback, strict `0-ULP` cross-batch `memcmp == 0` across all 7 `token_mask` subsets). Verified `65.11 tok/s` median `HL 264k M=2` on legacy NVFP4 `.q4k` (`ALL5` KLD `0.12619`).
+- **Slice 2 (Planar `Q8_0_BLK32` Dense GPU Stack & Dual-Dtype Dispatch):** Implemented `q8_unpack.glslh` and 5 planar Q8 compute shaders (`dense_q8_gemv`, `gdn_inproj_q8`, `qsa_qkv_idx_q8`, `shared_expert_q8_gate_up_swiglu_q4`, `shared_expert_q8_down_proj_q4`) across `SPEC_M ∈ {0, 1, 2, 3}`, additive `ROUTER_DISP_FLAG_SHARED_Q8_SEPARATE`, automatic per-tensor dual-dtype dispatch in `DecodeGraphPipelines` & `DecodeScheduler`, and `test_1g_dense_q8_gpu_parity` (`-L 1G`).
+- **Slice 3 (`--dense-q8` + `4/6+MSE` Slab Packing & Non-Destructive Repack):** Added opt-in 9-pt bimodal `4/6+MSE` (`NVFP4_4_5BPW`, `-20.30%` MSE) and 7-pt MSE (`Q3_SYM_E4M3`, `-14.37%` MSE) scale search in `tools/q4_packer/`, raised `kPinnedStaticMaxBytes` to `2,560 MiB`, and packed `/home/marcos/Downloads/qwen4_store/qwen4_35b_a3b_dense8_4o6.q4k` (`32.518 GiB`, `PINNED_STATIC = 2,377.21 MiB`, `MTP_HEAD = 462.54 MiB`, `nocow=1`, `q4_inspect` PASS).
+- **Slice 4 (Fused `hc_wup_combine_q8`, `M=1` VRAM/GTT Fix, `MC=1..3` 0-ULP Audit, `--candidate-model` Oracle & `-L 1G` Gate):**
+  - Fixed Headless `M=1` (`has_mtp == false`) VRAM/GTT overcommit in `DecodeScheduler::init()` (exact `mtp_vram_budget`, `32 MiB` scratch budget, `640 MiB` Dense8 TTM reserve, `[qwen4_vram]` boot breakdown).
+  - Implemented fused `shaders/decode/hc_wup_combine_q8.comp` (`SPEC_M ∈ {0..3}`, `64 VGPR / 16 waves / 0 B LDS / 0 spills / 0 cyc`, `cos = 1.0000000`, `max_abs <= 3.58e-7`), dropping Dense8 `dispatches_per_step` from **`764 → 683`** (`-81` serial barriers).
+  - Added `--candidate-model` support + 14th `self-test` suite to `tools/oracle/q4_oracle_harness.py` and added `tests/parity/test_1g_dense8_50tps_gate.cpp` under CTest `-L 1G`.
+
+### 2. Verified Full 5-Slice `ALL5` KLD (`N = 1,213`, `HL 264k`, Engram ON, `--cpu-moe-int8`)
+- **`qwen4_35b_a3b_dense8_4o6.q4k` (`17.80 GiB` trunk):** Mean KLD **`0.06351 ± 0.00438`** (`-50.7%` vs. `m1f` `0.12885`), **`HQ-3 PASS`**, `in_dist = 0.0522` (`<= 0.055`), `ood = 0.0718` (`<= 0.072`), `Top-1 = 89.28%` (`+2.55 pp`), `p95 = 0.2468`, `p99 = 0.5449`.
+
+### 3. `[PENDING HEADLESS TTY CONFIRM]`
+- **Final `ctest -V -L 1G` (`HL 264k` Phase 2 `M=1/M=2/M=3` A/B) & `oracle_baseline_m1g_m2.json` `CONFIRMED_PROMOTE` + git tag `m1g-passed`:** `[PENDING HEADLESS TTY CONFIRM]`

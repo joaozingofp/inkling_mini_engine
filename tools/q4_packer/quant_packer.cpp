@@ -149,14 +149,16 @@ float quantize_matrix_nvfp4(const float* src,
                             int cols,
                             uint8_t* nib_out,
                             uint8_t* scl_out,
-                            bool use_tensor_scale) noexcept {
+                            bool use_tensor_scale,
+                            bool mse_clip) noexcept {
     const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(cols);
     float global_amax = 0.0f;
     for (size_t i = 0; i < total; ++i) {
         float a = std::fabs(src[i]);
         if (std::isfinite(a) && a > global_amax) global_amax = a;
     }
-    constexpr float kMaxNvfp4 = 6.0f * 448.0f;
+    const bool do_mse = use_tensor_scale && mse_clip;
+    const float kMaxNvfp4 = do_mse ? (4.0f * 448.0f) : (6.0f * 448.0f);
     float tensor_scale = 1.0f;
     if (use_tensor_scale && global_amax > 0.0f) {
         tensor_scale = global_amax / kMaxNvfp4;
@@ -165,28 +167,64 @@ float quantize_matrix_nvfp4(const float* src,
 
     const int blocks_per_row = cols / 16;
     const auto& lut = e4m3_lut().u;
+    constexpr int kBimodalGrid[9] = {-2, -1, 0, 1, 3, 4, 5, 6, 7};
 
     for (int r = 0; r < rows; ++r) {
         const float* row = src + static_cast<size_t>(r) * cols;
         uint8_t* r_nib = nib_out + static_cast<size_t>(r) * (cols / 2);
         uint8_t* r_scl = scl_out + static_cast<size_t>(r) * blocks_per_row;
         for (int b = 0; b < blocks_per_row; ++b) {
+            float w_blk[16];
             float amax = 0.0f;
             for (int i = 0; i < 16; ++i) {
-                float a = std::fabs(row[b * 16 + i]);
-                if (std::isfinite(a) && a > amax) amax = a;
+                float w = std::isfinite(row[b * 16 + i]) ? row[b * 16 + i] : 0.0f;
+                w_blk[i] = w;
+                float a = std::fabs(w);
+                if (a > amax) amax = a;
             }
-            float ideal_s = amax / (6.0f * tensor_scale);
-            uint8_t s_code = quantize_e4m3fn_unsigned(ideal_s);
+            uint8_t s_code = 0x00;
+            if (amax > 0.0f) {
+                float ideal_s = amax / (6.0f * tensor_scale);
+                uint8_t base_idx = quantize_e4m3fn_unsigned(ideal_s);
+                if (!do_mse) {
+                    s_code = base_idx;
+                } else {
+                    uint8_t best_idx = static_cast<uint8_t>(std::clamp(static_cast<int>(base_idx), 1, 126));
+                    float best_sse = 1e38f;
+                    for (int g = 0; g < 9; ++g) {
+                        int cand = std::clamp(static_cast<int>(base_idx) + kBimodalGrid[g], 1, 126);
+                        float s_val = lut[cand] * tensor_scale;
+                        float inv_s = 1.0f / s_val;
+                        float sse = 0.0f;
+                        for (int i = 0; i < 16; ++i) {
+                            float a = std::fabs(w_blk[i]);
+                            float ra = a * inv_s;
+                            uint8_t mag = 0;
+                            if      (ra >= 5.0f)  mag = 7;
+                            else if (ra >= 3.5f)  mag = 6;
+                            else if (ra >= 2.5f)  mag = 5;
+                            else if (ra >= 1.75f) mag = 4;
+                            else if (ra >= 1.25f) mag = 3;
+                            else if (ra >= 0.75f) mag = 2;
+                            else if (ra >= 0.25f) mag = 1;
+                            float diff = a - kNvfp4E2m1MagLut[mag] * s_val;
+                            sse += diff * diff;
+                        }
+                        if (sse < best_sse) {
+                            best_sse = sse;
+                            best_idx = static_cast<uint8_t>(cand);
+                        }
+                    }
+                    s_code = best_idx;
+                }
+            }
             r_scl[b] = s_code;
             float s_val = lut[s_code] * tensor_scale;
             float inv_s = (s_val > 0.0f) ? (1.0f / s_val) : 0.0f;
 
             for (int i = 0; i < 16; i += 2) {
-                float w0 = std::isfinite(row[b * 16 + i]) ? row[b * 16 + i] : 0.0f;
-                float w1 = std::isfinite(row[b * 16 + i + 1]) ? row[b * 16 + i + 1] : 0.0f;
-                uint8_t n0 = quantize_e2m1_nibble(w0 * inv_s);
-                uint8_t n1 = quantize_e2m1_nibble(w1 * inv_s);
+                uint8_t n0 = quantize_e2m1_nibble(w_blk[i] * inv_s);
+                uint8_t n1 = quantize_e2m1_nibble(w_blk[i + 1] * inv_s);
                 r_nib[b * 8 + (i / 2)] = static_cast<uint8_t>((n1 << 4) | (n0 & 0x0Fu));
             }
         }
@@ -224,13 +262,15 @@ float quantize_matrix_q3_sym_e4m3(const float* src,
                                   uint8_t* qlo_out,
                                   uint8_t* qhi_out,
                                   uint8_t* scl_out,
-                                  bool use_tensor_scale) noexcept {
+                                  bool use_tensor_scale,
+                                  bool mse_clip) noexcept {
     const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(cols);
     float global_amax = 0.0f;
     for (size_t i = 0; i < total; ++i) {
         float a = std::fabs(src[i]);
         if (std::isfinite(a) && a > global_amax) global_amax = a;
     }
+    const bool do_mse = use_tensor_scale && mse_clip;
     float tensor_scale = 1.0f;
     if (use_tensor_scale && global_amax > 0.0f) {
         tensor_scale = global_amax / 448.0f;
@@ -239,6 +279,7 @@ float quantize_matrix_q3_sym_e4m3(const float* src,
 
     const int blocks_per_row = cols / 16;
     const auto& lut = e4m3_lut().u;
+    constexpr int kQ3Grid[7] = {-4, -3, -2, -1, 0, 1, 2};
 
     for (int r = 0; r < rows; ++r) {
         const float* row = src + static_cast<size_t>(r) * cols;
@@ -246,12 +287,45 @@ float quantize_matrix_q3_sym_e4m3(const float* src,
         uint8_t* r_qhi = qhi_out + static_cast<size_t>(r) * (cols / 8);
         uint8_t* r_scl = scl_out + static_cast<size_t>(r) * blocks_per_row;
         for (int b = 0; b < blocks_per_row; ++b) {
+            float w_blk[16];
             float amax = 0.0f;
             for (int i = 0; i < 16; ++i) {
-                float a = std::fabs(row[b * 16 + i]);
-                if (std::isfinite(a) && a > amax) amax = a;
+                float w = std::isfinite(row[b * 16 + i]) ? row[b * 16 + i] : 0.0f;
+                w_blk[i] = w;
+                float a = std::fabs(w);
+                if (a > amax) amax = a;
             }
-            uint8_t s_code = quantize_e4m3fn_unsigned(amax / tensor_scale);
+            uint8_t s_code = 0x00;
+            if (amax > 0.0f) {
+                uint8_t base_idx = quantize_e4m3fn_unsigned(amax / tensor_scale);
+                if (!do_mse) {
+                    s_code = base_idx;
+                } else {
+                    uint8_t best_idx = static_cast<uint8_t>(std::clamp(static_cast<int>(base_idx), 1, 126));
+                    float best_sse = 1e38f;
+                    for (int g = 0; g < 7; ++g) {
+                        int cand = std::clamp(static_cast<int>(base_idx) + kQ3Grid[g], 1, 126);
+                        float s_val = lut[cand] * tensor_scale;
+                        float inv_s = 1.0f / s_val;
+                        float sse = 0.0f;
+                        for (int i = 0; i < 16; ++i) {
+                            float a = std::fabs(w_blk[i]);
+                            float ra = a * inv_s;
+                            uint32_t c = 0;
+                            if      (ra >= kQ3QuantThresholds[2]) c = 3;
+                            else if (ra >= kQ3QuantThresholds[1]) c = 2;
+                            else if (ra >= kQ3QuantThresholds[0]) c = 1;
+                            float diff = a - kQ3MagLut[c] * s_val;
+                            sse += diff * diff;
+                        }
+                        if (sse < best_sse) {
+                            best_sse = sse;
+                            best_idx = static_cast<uint8_t>(cand);
+                        }
+                    }
+                    s_code = best_idx;
+                }
+            }
             r_scl[b] = s_code;
             float s_val = lut[s_code] * tensor_scale;
             float inv_s = (s_val > 0.0f) ? (1.0f / s_val) : 0.0f;
@@ -259,7 +333,7 @@ float quantize_matrix_q3_sym_e4m3(const float* src,
             uint32_t packed_lo = 0;
             uint16_t packed_hi = 0;
             for (int i = 0; i < 16; ++i) {
-                float w = std::isfinite(row[b * 16 + i]) ? row[b * 16 + i] : 0.0f;
+                float w = w_blk[i];
                 float r_abs = std::fabs(w) * inv_s;
                 uint32_t c = 0;
                 if      (r_abs >= kQ3QuantThresholds[2]) c = 3;
@@ -410,17 +484,18 @@ Q4Error pack_nvfp4_expert_slot(const float* gate_f32,
                                const float* up_f32,
                                const float* down_f32,
                                Q4Nvfp4ExpertSlot& out_slot,
-                               uint32_t* out_full_slot_crc32c) noexcept {
+                               uint32_t* out_full_slot_crc32c,
+                               bool mse_clip) noexcept {
     std::memset(&out_slot.meta_tail, 0, sizeof(out_slot.meta_tail));
     out_slot.meta_tail.tensor_scale[0] = quantize_matrix_nvfp4(
         gate_f32, static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim),
-        out_slot.gate_nib, out_slot.gate_scl);
+        out_slot.gate_nib, out_slot.gate_scl, true, mse_clip);
     out_slot.meta_tail.tensor_scale[1] = quantize_matrix_nvfp4(
         up_f32, static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim),
-        out_slot.up_nib, out_slot.up_scl);
+        out_slot.up_nib, out_slot.up_scl, true, mse_clip);
     out_slot.meta_tail.tensor_scale[2] = quantize_matrix_nvfp4(
         down_f32, static_cast<int>(kHiddenDim), static_cast<int>(kMoeInterDim),
-        out_slot.down_nib, out_slot.down_scl);
+        out_slot.down_nib, out_slot.down_scl, true, mse_clip);
 
     out_slot.meta_tail.fmt_id = static_cast<uint32_t>(Q4ExpertFormatId::NVFP4_4_5BPW);
     out_slot.meta_tail.crc32c = crc32c_bytes(&out_slot, offsetof(Q4Nvfp4ExpertSlot, meta_tail));
@@ -436,7 +511,8 @@ Q4Error pack_cold3p5_expert_slot(const float* gate_f32,
                                  uint32_t layer_id,
                                  uint32_t num_layers,
                                  Q4Cold3p5ExpertSlot& out_slot,
-                                 uint32_t* out_full_slot_crc32c) noexcept {
+                                 uint32_t* out_full_slot_crc32c,
+                                 bool mse_clip) noexcept {
     // HQ-1 / HQ-3: Boundary layers (L0, L1, L38, L39) are hard-forbidden from Q3_SYM_E4M3.
     if (is_boundary_layer(layer_id, num_layers)) {
         return Q4Error::BOUNDARY_FORMAT_VIOLATION;
@@ -445,13 +521,13 @@ Q4Error pack_cold3p5_expert_slot(const float* gate_f32,
     std::memset(&out_slot.meta_tail, 0, sizeof(out_slot.meta_tail));
     out_slot.meta_tail.tensor_scale[0] = quantize_matrix_q3_sym_e4m3(
         gate_f32, static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim),
-        out_slot.gate_qlo, out_slot.gate_qhi, out_slot.gate_scl);
+        out_slot.gate_qlo, out_slot.gate_qhi, out_slot.gate_scl, true, mse_clip);
     out_slot.meta_tail.tensor_scale[1] = quantize_matrix_q3_sym_e4m3(
         up_f32, static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim),
-        out_slot.up_qlo, out_slot.up_qhi, out_slot.up_scl);
+        out_slot.up_qlo, out_slot.up_qhi, out_slot.up_scl, true, mse_clip);
     out_slot.meta_tail.tensor_scale[2] = quantize_matrix_q3_sym_e4m3(
         down_f32, static_cast<int>(kHiddenDim), static_cast<int>(kMoeInterDim),
-        out_slot.down_qlo, out_slot.down_qhi, out_slot.down_scl);
+        out_slot.down_qlo, out_slot.down_qhi, out_slot.down_scl, true, mse_clip);
 
     for (int i = 0; i < 4; ++i) {
         out_slot.meta_tail.mag_lut[i] = kQ3MagLut[i];

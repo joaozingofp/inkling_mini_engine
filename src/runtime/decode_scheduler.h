@@ -14,6 +14,7 @@
 #include "qwen4/kv_page_abi.h"
 #include "qwen4/oracle_abi.h"
 #include "qwen4/rebar_abi.h"
+#include "cpu/avx2_act_q8_q4.h"
 #include "cpu/worker_pool.h"
 #include "gpu/pipelines/decode_graph_pipelines.h"
 #include "gpu/pipelines/single_layer_pipelines.h"
@@ -61,6 +62,9 @@ struct DecodeSchedulerInitParams {
     bool           enable_headless_lfu_promo          = false;
     uint32_t       lfu_promo_cadence                  = 16u;
     bool           allow_nvme_promo_headless          = false;
+    // Milestone 1G Slice 1: opt-in vpmaddubsw (Q8_0_BLK16) CPU MoE activations for MC in 1..3
+    // (default false preserves 0-ULP identity for all legacy 1A..1F suites)
+    bool           cpu_moe_int8_act                   = false;
 };
 using Q4DecodeInitParams = DecodeSchedulerInitParams;
 
@@ -268,6 +272,7 @@ private:
 
     bool                initialized_           = false;
     bool                force_uniform_4p5_cpu_ = false;
+    bool                cpu_moe_int8_act_      = false;
     bool                mtp_used_since_reset_  = false;
     Q4DecodeConfig      cfg_{};
     Q4DecodeTelemetry   telemetry_{};
@@ -370,6 +375,9 @@ private:
     alignas(64) float cpu_miss_out_[kRebarMaxMisses][kHiddenDim]{};
     alignas(64) float cpu_accum_[kRebarMaxM][kHiddenDim]{};
     alignas(64) float cpu_mid_scratch_[kRebarMaxM][kMoeInterDim]{};
+    // Pre-allocated L1-resident Q8_0_BLK16 activation buffers for M1G vpmaddubsw CPU MoE (0 heap allocs)
+    cpu::Q8ActHiddenBuf    cpu_x_q8_{};
+    cpu::Q8ActInterScratch cpu_mid_q8_scratch_{};
 };
 
 } // namespace qwen4::runtime

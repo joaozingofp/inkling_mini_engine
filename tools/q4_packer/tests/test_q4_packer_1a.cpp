@@ -486,12 +486,98 @@ void test_end_to_end_pack_and_inspect() {
     fs::remove_all(scratch_dir, ec);
 }
 
+void test_mse_clip_4o6_and_q3_7pt() {
+    constexpr int kRows = 64;
+    constexpr int kCols = 512;
+    constexpr size_t kN = static_cast<size_t>(kRows) * kCols;
+    std::vector<float> w(kN);
+    fill_synthetic_weights(w.data(), kN, 0x165320261216ULL, 0.08f);
+    // Inject realistic heavy-tail outliers (~1 per 16-weight block) + one all-zero block
+    for (size_t i = 0; i < kN; i += 16) {
+        if (i == 0) {
+            for (size_t j = 0; j < 16; ++j) w[j] = 0.0f;
+        } else if ((i / 16) % 3 == 0) {
+            w[i + 5] *= 4.5f;
+        }
+    }
+
+    auto compute_mse = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+        double s = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+            s += d * d;
+        }
+        return s / static_cast<double>(a.size());
+    };
+
+    // 1. NVFP4 4/6+MSE vs naive amax
+    {
+        std::vector<uint8_t> nib_naive(kN / 2), scl_naive(kN / 16);
+        std::vector<uint8_t> nib_mse(kN / 2),   scl_mse(kN / 16);
+        std::vector<float>   rec_naive(kN),     rec_mse(kN);
+
+        const float ts_naive = quantize_matrix_nvfp4(w.data(), kRows, kCols, nib_naive.data(), scl_naive.data(), true, false);
+        const float ts_mse   = quantize_matrix_nvfp4(w.data(), kRows, kCols, nib_mse.data(),   scl_mse.data(),   true, true);
+
+        for (uint8_t s : scl_mse) EXPECT_TRUE(s != 0x7Fu && s != 0xFFu);
+        EXPECT_TRUE(scl_mse[0] == 0x00u);
+
+        dequantize_matrix_nvfp4(nib_naive.data(), scl_naive.data(), ts_naive, kRows, kCols, rec_naive.data());
+        dequantize_matrix_nvfp4(nib_mse.data(),   scl_mse.data(),   ts_mse,   kRows, kCols, rec_mse.data());
+        for (float v : rec_mse) EXPECT_TRUE(std::isfinite(v));
+
+        const double mse_naive = compute_mse(w, rec_naive);
+        const double mse_opt   = compute_mse(w, rec_mse);
+        const double reduction = (mse_naive - mse_opt) / mse_naive;
+        std::printf("[test_q4_packer_1a] NVFP4 4/6+MSE reduction=%.2f%% (naive=%.6e opt=%.6e)\n",
+                    reduction * 100.0, mse_naive, mse_opt);
+        EXPECT_TRUE(reduction >= 0.18);
+    }
+
+    // 2. Q3_SYM_E4M3 7-pt MSE vs naive amax
+    {
+        std::vector<uint8_t> qlo_naive(kN / 4), qhi_naive(kN / 8), scl_naive(kN / 16);
+        std::vector<uint8_t> qlo_mse(kN / 4),   qhi_mse(kN / 8),   scl_mse(kN / 16);
+        std::vector<float>   rec_naive(kN),     rec_mse(kN);
+
+        const float ts_naive = quantize_matrix_q3_sym_e4m3(w.data(), kRows, kCols, qlo_naive.data(), qhi_naive.data(), scl_naive.data(), true, false);
+        const float ts_mse   = quantize_matrix_q3_sym_e4m3(w.data(), kRows, kCols, qlo_mse.data(),   qhi_mse.data(),   scl_mse.data(),   true, true);
+
+        for (uint8_t s : scl_mse) EXPECT_TRUE(s != 0x7Fu && s != 0xFFu);
+        EXPECT_TRUE(scl_mse[0] == 0x00u);
+        // Verify canonical +0.0f (q_hi == 0 whenever q_lo == 0)
+        for (size_t b = 0; b < kN / 16; ++b) {
+            uint32_t plo = 0;
+            uint16_t phi = 0;
+            std::memcpy(&plo, qlo_mse.data() + b * 4, 4);
+            std::memcpy(&phi, qhi_mse.data() + b * 2, 2);
+            for (int i = 0; i < 16; ++i) {
+                if (((plo >> (2 * i)) & 3u) == 0u) {
+                    EXPECT_TRUE(((phi >> i) & 1u) == 0u);
+                }
+            }
+        }
+
+        dequantize_matrix_q3_sym_e4m3(qlo_naive.data(), qhi_naive.data(), scl_naive.data(), ts_naive, kRows, kCols, rec_naive.data());
+        dequantize_matrix_q3_sym_e4m3(qlo_mse.data(),   qhi_mse.data(),   scl_mse.data(),   ts_mse,   kRows, kCols, rec_mse.data());
+        for (float v : rec_mse) EXPECT_TRUE(std::isfinite(v));
+
+        const double mse_naive = compute_mse(w, rec_naive);
+        const double mse_opt   = compute_mse(w, rec_mse);
+        const double reduction = (mse_naive - mse_opt) / mse_naive;
+        std::printf("[test_q4_packer_1a] Q3_SYM_E4M3 7-pt MSE reduction=%.2f%% (naive=%.6e opt=%.6e)\n",
+                    reduction * 100.0, mse_naive, mse_opt);
+        EXPECT_TRUE(reduction >= 0.12);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_checksums();
     test_exhaustive_numeric_gates();
     test_quant_roundtrips_and_hq_guards();
+    test_mse_clip_4o6_and_q3_7pt();
     test_cpp_python_bit_exact_parity();
     test_end_to_end_pack_and_inspect();
 

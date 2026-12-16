@@ -82,10 +82,11 @@ enum Q4RouterGemvFlags : uint32_t {
 
 // PcRouterTop8ErtDispatch::flags
 enum Q4RouterDispatchFlags : uint32_t {
-    ROUTER_DISP_FLAG_NONE          = 0u,
-    ROUTER_DISP_FLAG_NORM_TOPK     = 1u << 0, // Renormalize Top-8 softmax probabilities
-    ROUTER_DISP_FLAG_SHARED_EXPERT = 1u << 1, // Append folded shared expert into Q4RoutingPlan
-    ROUTER_DISP_FLAG_DYNAMIC_STEP  = 1u << 2, // M1E Slice 2: read token_seq, base_moe_req_seq, resskip from M_REBAR host_in
+    ROUTER_DISP_FLAG_NONE                = 0u,
+    ROUTER_DISP_FLAG_NORM_TOPK           = 1u << 0, // Renormalize Top-8 softmax probabilities
+    ROUTER_DISP_FLAG_SHARED_EXPERT       = 1u << 1, // Append folded shared expert into Q4RoutingPlan
+    ROUTER_DISP_FLAG_DYNAMIC_STEP        = 1u << 2, // M1E Slice 2: read token_seq, base_moe_req_seq, resskip from M_REBAR host_in
+    ROUTER_DISP_FLAG_SHARED_Q8_SEPARATE  = 1u << 3, // M1G Slice 2: shared expert runs via separate Q8_0_BLK32 shaders (cmds[0..1].y = num_vram)
 };
 
 // PcMoeNvfp4GateUpSwiglu::flags & PcMoeNvfp4DownProj::flags
@@ -310,6 +311,40 @@ static_assert(sizeof(PcMoeNvfp4DownProj) == 56u);
 static_assert(sizeof(PcMoeNvfp4DownProj) <= kMaxPushConstantBytes);
 static_assert(alignof(PcMoeNvfp4DownProj) == 8u);
 static_assert(offsetof(PcMoeNvfp4DownProj, active_m) == 0x28u);
+
+// 1.8 shared_expert_q8_gate_up_swiglu_q4.comp (M1G Slice 2: Planar Q8_0_BLK32 Shared Expert Gate+Up+SwiGLU)
+// WG=(128,1,1), grid=(128,1,1) (4 rows/WG = 512 inter), 0 B LDS.
+struct alignas(8) PcSharedExpertQ8GateUpSwiglu {
+    uint64_t x_addr;            // +0x00: [M, 2048] FP32/FP16 input
+    uint64_t routing_plan_addr; // +0x08: Q4RoutingPlan BDA (reads num_vram_experts as slot_idx)
+    uint64_t w_gate_q8_addr;    // +0x10: [512, 2048] int8_t planar Q8_0 gate weights
+    uint64_t w_gate_scl_addr;   // +0x18: [512, 64] uint16_t FP16 block-32 scales
+    uint64_t w_up_q8_addr;      // +0x20: [512, 2048] int8_t planar Q8_0 up weights
+    uint64_t w_up_scl_addr;     // +0x28: [512, 64] uint16_t FP16 block-32 scales
+    uint64_t swiglu_out_addr;   // +0x30: [33, M, 512] FP16 or FP32 SwiGLU intermediate
+    uint32_t active_m;          // +0x38: 1..4
+    uint32_t flags;             // +0x3C: Q4MoeFlags (MOE_FLAG_X_IS_FP32, MOE_FLAG_SWIGLU_FP32)
+};
+static_assert(sizeof(PcSharedExpertQ8GateUpSwiglu) == 64u);
+static_assert(sizeof(PcSharedExpertQ8GateUpSwiglu) <= kMaxPushConstantBytes);
+static_assert(alignof(PcSharedExpertQ8GateUpSwiglu) == 8u);
+static_assert(offsetof(PcSharedExpertQ8GateUpSwiglu, active_m) == 0x38u);
+
+// 1.9 shared_expert_q8_down_proj_q4.comp (M1G Slice 2: Planar Q8_0_BLK32 Shared Expert Down Proj)
+// WG=(128,1,1), grid=(256,1,1) (8 rows/WG = 2048 hidden), 0 B LDS.
+struct alignas(8) PcSharedExpertQ8DownProj {
+    uint64_t swiglu_in_addr;     // +0x00: [33, M, 512] FP16 or FP32 SwiGLU input
+    uint64_t routing_plan_addr;  // +0x08: Q4RoutingPlan BDA (reads num_vram_experts & slot.weight[m])
+    uint64_t w_down_q8_addr;     // +0x10: [2048, 512] int8_t planar Q8_0 down weights
+    uint64_t w_down_scl_addr;    // +0x18: [2048, 16] uint16_t FP16 block-32 scales
+    uint64_t down_partials_addr; // +0x20: [33, M, 2048] FP32 router-weighted partials
+    uint32_t active_m;           // +0x28: 1..4
+    uint32_t flags;              // +0x2C: Q4MoeFlags (MOE_FLAG_SWIGLU_FP32)
+};
+static_assert(sizeof(PcSharedExpertQ8DownProj) == 48u);
+static_assert(sizeof(PcSharedExpertQ8DownProj) <= kMaxPushConstantBytes);
+static_assert(alignof(PcSharedExpertQ8DownProj) == 8u);
+static_assert(offsetof(PcSharedExpertQ8DownProj, active_m) == 0x28u);
 
 // ============================================================================
 // 2. SLICE A SHADERS — Gated DeltaNet + Entry-L1 PLE/Engram (6)

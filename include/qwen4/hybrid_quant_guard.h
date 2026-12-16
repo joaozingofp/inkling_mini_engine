@@ -56,7 +56,7 @@ inline constexpr uint32_t kCacheLineBytes         = 64u;
 inline constexpr uint32_t kSlot4p5Bytes           = 1773568u; // 0x1B1000 = 433 * 4096
 inline constexpr uint32_t kSlot3p5Bytes           = 1384448u; // 0x152000 = 338 * 4096
 
-inline constexpr uint64_t kPinnedStaticMaxBytes   = 1560ULL * 1024ULL * 1024ULL; // 1,635,778,560 B
+inline constexpr uint64_t kPinnedStaticMaxBytes   = 2560ULL * 1024ULL * 1024ULL; // 2,684,354,560 B (Full Dense8 ~2,377 MiB)
 inline constexpr uint64_t kMtpHeadMaxWeightBytes  = 500ULL * 1024ULL * 1024ULL;  // 524,288,000 B
 inline constexpr uint64_t kEmbedTableMaxBytes     = 970ULL * 1024ULL * 1024ULL;  // 1,017,118,720 B
 
@@ -74,7 +74,7 @@ static_assert(kPleShortConvStateLen == 9u);
 static_assert(kTotalRoutedExperts == 10240u);
 static_assert(kBoundaryExpertCount == 1024u);
 static_assert(kInteriorExpertCount == 9216u);
-static_assert(kPinnedStaticMaxBytes == 1635778560ULL);
+static_assert(kPinnedStaticMaxBytes == 2684354560ULL);
 
 enum class Q4ExpertFormatId : uint8_t {
     NVFP4_4_5BPW = 0, // Hot VRAM / Boundary layers (1,773,568 B)

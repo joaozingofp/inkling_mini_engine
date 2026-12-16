@@ -1,0 +1,215 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "q8_unpack.glslh"
+
+// Milestone 1G Slice 2: gdn_inproj_q8.comp
+// - Drop-in planar Q8_0_BLK32 twin of gdn_inproj_nvfp4.comp (exact 104 B PcGdnInprojNvfp4 ABI).
+// - WG=(128,1,1) = 4 Wave32s/WG, grid=((n_dim+3)/4 + (z_n_dim+3)/4 + 16, 1, 1).
+// - Supports in_proj_qkv [8192,2048] Q8 + fused in_proj_z [4096,2048] Q8 + separate FP16 in_proj_ba [64,2048].
+// - 0 B LDS, <= 64 VGPR (M=1) / <= 72 VGPR (M=2,3), 0 spills.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_M = 0u; // 0 = dynamic pc.active_m, 1..3 = specialized Tiny-GEMM
+
+const uint GDN_INPROJ_FLAG_X_IS_FP32       = 1u << 0;
+const uint GDN_INPROJ_FLAG_SEPARATE_BA_F16 = 1u << 1;
+const uint GDN_INPROJ_FLAG_FUSE_Z          = 1u << 2;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F16Vec2RO {
+    f16vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
+    float data[];
+};
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;         // +0x00: [M, K] FP32/FP16 input
+    uint64_t w_nib_addr;     // +0x08: [N, K] planar int8_t Q8_0 weights
+    uint64_t w_scl_addr;     // +0x10: [N, K/32] planar FP16 block-32 scales
+    uint64_t out_addr;       // +0x18: [M, N] FP32
+    uint64_t ba_w_fp16_addr; // +0x20: optional [64, K] FP16 in_proj_ba weights
+    uint64_t ba_out_addr;    // +0x28: optional [M, 64] FP32 (a_t[32], b_t[32])
+    uint     active_m;       // +0x30: 1..4
+    uint     n_dim;          // +0x34: 8192, 12288, or 12352
+    uint     k_dim;          // +0x38: 2048
+    float    tensor_scale;   // +0x3C: per-tensor FP32 output scale (1.0f for Q8)
+    uint     flags;          // +0x40: Q4GdnInprojFlags
+    uint     pad0;           // +0x44: 0
+    uint64_t w_z_nib_addr;   // +0x48: optional [z_n_dim, K] in_proj_z Q8_0 int8 weights (FUSE_Z)
+    uint64_t w_z_scl_addr;   // +0x50: optional [z_n_dim, K/32] in_proj_z FP16 scales (FUSE_Z)
+    uint64_t z_out_addr;     // +0x58: optional [M, z_n_dim] FP32 z_t output (FUSE_Z)
+    uint     z_n_dim;        // +0x60: 4096 when fused, 0 = disabled
+    float    tensor_scale_z; // +0x64: independent FP32 output scale for in_proj_z (1.0f for Q8)
+} pc;
+
+void run_separate_ba_fp16(uint ba_row, uint lane, bool x_is_fp32) {
+    if (ba_row >= 64u) return;
+
+    Q8Uvec4RO w_ba  = Q8Uvec4RO(pc.ba_w_fp16_addr);
+    F32WO     ba_out = F32WO(pc.ba_out_addr);
+    Q8Vec4RO  x_f32  = Q8Vec4RO(pc.x_addr);
+    F16Vec2RO x_f16  = F16Vec2RO(pc.x_addr);
+
+    uint stride_v4 = pc.k_dim >> 3; // 256 uvec4 per row for K=2048
+    uint m_lim     = (SPEC_M > 0u) ? SPEC_M : pc.active_m;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+    [[dont_unroll]] for (uint k = lane; k < stride_v4; k += 32u) {
+        uvec4 w = w_ba.data[ba_row * stride_v4 + k];
+        f16vec2 w0 = unpackFloat2x16(w.x);
+        f16vec2 w1 = unpackFloat2x16(w.y);
+        f16vec2 w2 = unpackFloat2x16(w.z);
+        f16vec2 w3 = unpackFloat2x16(w.w);
+        uint k_lane = k * 8u;
+
+        [[dont_unroll]] for (uint m = 0u; m < m_lim; ++m) {
+            vec4 xv0, xv1;
+            if (x_is_fp32) {
+                uint x_off4 = (m * pc.k_dim + k_lane) >> 2;
+                xv0 = x_f32.data[x_off4 + 0u];
+                xv1 = x_f32.data[x_off4 + 1u];
+            } else {
+                uint x_off2 = (m * pc.k_dim + k_lane) >> 1;
+                f16vec2 h0 = x_f16.data[x_off2 + 0u];
+                f16vec2 h1 = x_f16.data[x_off2 + 1u];
+                f16vec2 h2 = x_f16.data[x_off2 + 2u];
+                f16vec2 h3 = x_f16.data[x_off2 + 3u];
+                xv0 = vec4(float(h0.x), float(h0.y), float(h1.x), float(h1.y));
+                xv1 = vec4(float(h2.x), float(h2.y), float(h3.x), float(h3.y));
+            }
+            float d = fma(float(w0.x), xv0.x, fma(float(w0.y), xv0.y,
+                      fma(float(w1.x), xv0.z, fma(float(w1.y), xv0.w,
+                      fma(float(w2.x), xv1.x, fma(float(w2.y), xv1.y,
+                      fma(float(w3.x), xv1.z, float(w3.y) * xv1.w)))))));
+            if (m == 0u) a0 += d;
+            else if (m == 1u) a1 += d;
+            else if (m == 2u) a2 += d;
+            else a3 += d;
+        }
+    }
+
+    a0 = subgroupAdd(a0);
+    if (m_lim > 1u) a1 = subgroupAdd(a1);
+    if (m_lim > 2u) a2 = subgroupAdd(a2);
+    if (m_lim > 3u) a3 = subgroupAdd(a3);
+    if (lane == 0u) {
+        ba_out.data[0u * 64u + ba_row] = a0;
+        if (m_lim > 1u) ba_out.data[1u * 64u + ba_row] = a1;
+        if (m_lim > 2u) ba_out.data[2u * 64u + ba_row] = a2;
+        if (m_lim > 3u) ba_out.data[3u * 64u + ba_row] = a3;
+    }
+}
+
+void main() {
+    uint tid       = gl_LocalInvocationID.x;
+    uint wave_id   = tid >> 5;   // 0..3
+    uint lane      = tid & 31u;  // 0..31
+    uint wg_x      = gl_WorkGroupID.x;
+    bool x_is_fp32 = (pc.flags & GDN_INPROJ_FLAG_X_IS_FP32) != 0u;
+    bool fuse_z    = ((pc.flags & GDN_INPROJ_FLAG_FUSE_Z) != 0u) && (pc.z_n_dim > 0u);
+    uint qkv_wgs   = (pc.n_dim + 3u) >> 2;
+    uint z_wgs     = fuse_z ? ((pc.z_n_dim + 3u) >> 2) : 0u;
+    uint q8_wgs    = qkv_wgs + z_wgs;
+
+    if (wg_x >= q8_wgs) {
+        if ((pc.flags & GDN_INPROJ_FLAG_SEPARATE_BA_F16) != 0u &&
+            pc.ba_w_fp16_addr != 0ul && pc.ba_out_addr != 0ul) {
+            run_separate_ba_fp16((wg_x - q8_wgs) * 4u + wave_id, lane, x_is_fp32);
+        }
+        return;
+    }
+
+    bool     is_z      = fuse_z && (wg_x >= qkv_wgs);
+    uint64_t act_w_q8  = is_z ? pc.w_z_nib_addr   : pc.w_nib_addr;
+    uint64_t act_w_scl = is_z ? pc.w_z_scl_addr   : pc.w_scl_addr;
+    uint64_t act_y_out = is_z ? pc.z_out_addr     : pc.out_addr;
+    uint     act_n_dim = is_z ? pc.z_n_dim        : pc.n_dim;
+    float    act_scale = is_z ? pc.tensor_scale_z : pc.tensor_scale;
+    uint     local_wg  = is_z ? (wg_x - qkv_wgs)  : wg_x;
+
+    uint row = local_wg * 4u + wave_id;
+    if (row >= act_n_dim) return;
+
+    Q8Uvec4RO w_q8  = Q8Uvec4RO(act_w_q8);
+    Q8F16RO   w_scl = Q8F16RO(act_w_scl);
+    F32WO     y_out = F32WO(act_y_out);
+
+    uint num_blocks   = pc.k_dim >> 5;
+    uint w_row_u4     = row * (pc.k_dim >> 4);
+    uint scl_row_base = row * num_blocks;
+
+    if (SPEC_M == 1u || (SPEC_M == 0u && pc.active_m == 1u)) {
+        float acc = 0.0;
+        for (uint b = lane; b < num_blocks; b += 32u) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            acc = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, b * 32u, x_is_fp32), sc, acc);
+        }
+        acc = subgroupAdd(acc) * act_scale;
+        if (lane == 0u) y_out.data[row] = acc;
+    } else if (SPEC_M == 2u) {
+        float m0 = 0.0, m1 = 0.0;
+        for (uint b = lane; b < num_blocks; b += 32u) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            uint  koff = b * 32u;
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_fp32), sc, m0);
+            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_fp32), sc, m1);
+        }
+        m0 = subgroupAdd(m0) * act_scale;
+        m1 = subgroupAdd(m1) * act_scale;
+        if (lane == 0u) {
+            y_out.data[0u * act_n_dim + row] = m0;
+            y_out.data[1u * act_n_dim + row] = m1;
+        }
+    } else if (SPEC_M == 3u) {
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0;
+        for (uint b = lane; b < num_blocks; b += 32u) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            uint  koff = b * 32u;
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_fp32), sc, m0);
+            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_fp32), sc, m1);
+            m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_fp32), sc, m2);
+        }
+        m0 = subgroupAdd(m0) * act_scale;
+        m1 = subgroupAdd(m1) * act_scale;
+        m2 = subgroupAdd(m2) * act_scale;
+        if (lane == 0u) {
+            y_out.data[0u * act_n_dim + row] = m0;
+            y_out.data[1u * act_n_dim + row] = m1;
+            y_out.data[2u * act_n_dim + row] = m2;
+        }
+    } else {
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+        for (uint b = lane; b < num_blocks; b += 32u) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            uint  koff = b * 32u;
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_fp32), sc, m0);
+            if (pc.active_m > 1u) m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_fp32), sc, m1);
+            if (pc.active_m > 2u) m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_fp32), sc, m2);
+            if (pc.active_m > 3u) m3 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 3u * pc.k_dim + koff, x_is_fp32), sc, m3);
+        }
+        m0 = subgroupAdd(m0) * act_scale;
+        if (pc.active_m > 1u) m1 = subgroupAdd(m1) * act_scale;
+        if (pc.active_m > 2u) m2 = subgroupAdd(m2) * act_scale;
+        if (pc.active_m > 3u) m3 = subgroupAdd(m3) * act_scale;
+        if (lane == 0u) {
+            y_out.data[0u * act_n_dim + row] = m0;
+            if (pc.active_m > 1u) y_out.data[1u * act_n_dim + row] = m1;
+            if (pc.active_m > 2u) y_out.data[2u * act_n_dim + row] = m2;
+            if (pc.active_m > 3u) y_out.data[3u * act_n_dim + row] = m3;
+        }
+    }
+}

@@ -48,7 +48,8 @@ float quantize_matrix_nvfp4(const float* src,
                             int cols,
                             uint8_t* nib_out,
                             uint8_t* scl_out,
-                            bool use_tensor_scale = true) noexcept;
+                            bool use_tensor_scale = true,
+                            bool mse_clip = false) noexcept;
 
 void dequantize_matrix_nvfp4(const uint8_t* nib,
                              const uint8_t* scl,
@@ -69,7 +70,8 @@ float quantize_matrix_q3_sym_e4m3(const float* src,
                                   uint8_t* qlo_out,
                                   uint8_t* qhi_out,
                                   uint8_t* scl_out,
-                                  bool use_tensor_scale = true) noexcept;
+                                  bool use_tensor_scale = true,
+                                  bool mse_clip = false) noexcept;
 
 void dequantize_matrix_q3_sym_e4m3(const uint8_t* qlo,
                                    const uint8_t* qhi,
@@ -107,7 +109,8 @@ Q4Error pack_nvfp4_expert_slot(const float* gate_f32,
                                const float* up_f32,
                                const float* down_f32,
                                Q4Nvfp4ExpertSlot& out_slot,
-                               uint32_t* out_full_slot_crc32c = nullptr) noexcept;
+                               uint32_t* out_full_slot_crc32c = nullptr,
+                               bool mse_clip = false) noexcept;
 
 Q4Error pack_cold3p5_expert_slot(const float* gate_f32,
                                  const float* up_f32,
@@ -115,7 +118,8 @@ Q4Error pack_cold3p5_expert_slot(const float* gate_f32,
                                  uint32_t layer_id,
                                  uint32_t num_layers,
                                  Q4Cold3p5ExpertSlot& out_slot,
-                                 uint32_t* out_full_slot_crc32c = nullptr) noexcept;
+                                 uint32_t* out_full_slot_crc32c = nullptr,
+                                 bool mse_clip = false) noexcept;
 
 // Deterministic synthetic matrix generator (reproducible across packer & tests).
 void fill_synthetic_weights(float* dst, size_t count, uint64_t seed, float scale = 0.05f) noexcept;

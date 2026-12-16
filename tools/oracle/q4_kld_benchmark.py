@@ -235,7 +235,8 @@ def evict_file_page_cache(path: Path) -> None:
 # (Chunked along dim-0 so peak FP32 scratch stays < 128 MiB on 16 GiB DDR4)
 # ---------------------------------------------------------------------------
 
-FAKE_QUANT_MODES = ("none", "routed-nvfp4", "dense-nvfp4", "hc-nvfp4", "all-nvfp4")
+FAKE_QUANT_MODES = ("none", "routed-nvfp4", "dense-nvfp4", "hc-nvfp4", "all-nvfp4", "tier2a-plus-nvfp4")
+NVFP4_MSE_4O6_OFFSETS = (-2, -1, 0, 1, 3, 4, 5, 6, 7)
 
 _E4M3_LUT_CACHE: Dict[str, Any] = {}
 
@@ -265,45 +266,117 @@ def _get_nvfp4_tables():
     return res
 
 
+def _quantize_nvfp4_blocks_mse_4o6(
+    blk,
+    t_scl_b,
+    e4m3_vals,
+    e4m3_mids,
+    e2m1_mags,
+    e2m1_mids,
+):
+    """
+    Zero-ABI 9-point bimodal discrete e4m3fn scale search per 16-weight block.
+    blk: [..., n_blk, 16] FP32
+    t_scl_b: broadcastable to [..., n_blk] FP32 (global_amax / (4.0 * 448.0))
+    """
+    import torch  # type: ignore
+
+    blk_abs = blk.abs()
+    b_amax = blk_abs.amax(dim=-1)  # [..., n_blk]
+    s_raw = (b_amax / 6.0) / t_scl_b
+    base_idx = torch.bucketize(s_raw, e4m3_mids)
+    nonzero_blk = b_amax > 0.0
+    zero_idx = torch.zeros_like(base_idx)
+    zero_s = torch.zeros_like(b_amax).unsqueeze(-1)
+
+    best_err = torch.full_like(b_amax, float("inf"))
+    best_idx = zero_idx.clone()
+
+    for d in NVFP4_MSE_4O6_OFFSETS:
+        cand_idx = torch.clamp(base_idx + d, 1, 126)
+        cand_idx = torch.where(nonzero_blk, cand_idx, zero_idx)
+        s_eff = (e4m3_vals[cand_idx] * t_scl_b).unsqueeze(-1)
+        inv_s = torch.where(s_eff > 0.0, 1.0 / s_eff, zero_s)
+        q_idx = torch.bucketize(blk_abs * inv_s, e2m1_mids, out_int32=True)
+        diff = blk_abs - e2m1_mags[q_idx] * s_eff
+        err = (diff * diff).sum(dim=-1)
+        better = err < best_err
+        best_err = torch.where(better, err, best_err)
+        best_idx = torch.where(better, cand_idx, best_idx)
+
+    s_eff = (e4m3_vals[best_idx] * t_scl_b).unsqueeze(-1)
+    inv_s = torch.where(s_eff > 0.0, 1.0 / s_eff, zero_s)
+    q_idx = torch.bucketize(blk_abs * inv_s, e2m1_mids, out_int32=True)
+    q_val = torch.copysign(e2m1_mags[q_idx], blk) * s_eff
+    return torch.where(s_eff > 0.0, q_val, torch.zeros_like(q_val))
+
+
 def fake_quant_nvfp4_tensor(
     t,
     two_level: bool = True,
     chunk_elems: int = 16 * 1024 * 1024,
+    scale_mode: Optional[str] = None,
+    in_place: bool = False,
 ):
     """
     Exact block-16 NVFP4 (e2m1 + unsigned e4m3fn <= 0x7E) fake quantization along dim -1.
-    - two_level=True  : standard NVFP4 with per-tensor scale `amax_tensor / (448.0 * 6.0)`
-                        (matches Q4Nvfp4ExpertSlot.meta_tail.tensor_scale).
-    - two_level=False : unscaled `tensor_scale = 1.0` (exposes e4m3fn subnormal/zero
-                        underflow on small blocks where amax < 0.00586).
-    Processes slices along dim-0 so peak FP32 scratch stays <= ~128 MiB.
+    - scale_mode='two-level' (or two_level=True) : standard NVFP4 with per-tensor scale
+      `amax_tensor / (448.0 * 6.0)` (matches Q4Nvfp4ExpertSlot.meta_tail.tensor_scale).
+    - scale_mode='unscaled' (or two_level=False) : unscaled `tensor_scale = 1.0`.
+    - scale_mode='mse-4o6' : zero-ABI 9-point bimodal discrete e4m3fn MSE search per block
+      using `tensor_scale = amax_tensor / (4.0 * 448.0)` and offsets (-2,-1,0,1,3,4,5,6,7).
+    Processes slices along dim-0 so peak FP32 scratch stays <= ~128 MiB (< 16 MiB for mse-4o6).
     """
     import torch  # type: ignore
 
     if t.ndim < 2 or t.shape[-1] < 16 or (t.shape[-1] % 16) != 0:
         return t
 
+    eff_mode = scale_mode if scale_mode is not None else ("two-level" if two_level else "unscaled")
+    if eff_mode not in ("two-level", "unscaled", "mse-4o6"):
+        raise ValueError(f"Unsupported nvfp4 scale_mode={eff_mode!r}")
+
     orig_dtype = t.dtype
     e4m3_vals, e4m3_mids, e2m1_mags, e2m1_mids = _get_nvfp4_tables()
 
+    # Use L3-resident 512K-elem (2 MiB FP32) chunks for mse-4o6 to stay in L3 across 9 offsets
+    eff_chunk = min(chunk_elems, 512 * 1024) if eff_mode == "mse-4o6" else chunk_elems
+
     # Compute per-tensor scale once (for 3D routed experts [E, M, K], per-expert tensor_scale
     # matches q4_packer's per-expert slot meta_tail.tensor_scale!)
-    out = torch.empty_like(t)
+    out = t if in_place else torch.empty_like(t)
     if t.ndim == 3:
         n_exp = t.shape[0]
-        # Process 8 experts per chunk (~16M elems = ~64 MiB FP32 scratch)
-        exp_step = max(1, min(n_exp, chunk_elems // max(1, t.shape[1] * t.shape[2])))
+        if eff_mode == "mse-4o6":
+            rows = t.shape[1]
+            row_step = max(1, min(rows, eff_chunk // max(1, t.shape[2])))
+            for ei in range(n_exp):
+                exp_t = t[ei]
+                t_amax = float(exp_t.abs().max().item())
+                t_scl_f = (t_amax / (4.0 * 448.0)) if t_amax > 0.0 else 1.0
+                for r0 in range(0, rows, row_step):
+                    r1 = min(rows, r0 + row_step)
+                    sub = exp_t[r0:r1].to(torch.float32)
+                    blk = sub.reshape(-1, 16)
+                    q_val = _quantize_nvfp4_blocks_mse_4o6(
+                        blk, t_scl_f, e4m3_vals, e4m3_mids, e2m1_mags, e2m1_mids
+                    )
+                    out[ei, r0:r1] = q_val.reshape_as(sub).to(orig_dtype)
+            return out
+
+        exp_step = max(1, min(n_exp, eff_chunk // max(1, t.shape[1] * t.shape[2])))
         for e0 in range(0, n_exp, exp_step):
             e1 = min(n_exp, e0 + exp_step)
             sub = t[e0:e1].to(torch.float32)
+            blk = sub.reshape(e1 - e0, -1, 16)
+
             # Per-expert amax -> [chunk_e, 1, 1]
-            if two_level:
+            if eff_mode == "two-level":
                 t_amax = sub.abs().amax(dim=(1, 2), keepdim=True)
                 t_scl = torch.where(t_amax > 0.0, t_amax / (448.0 * 6.0), torch.ones_like(t_amax))
             else:
                 t_scl = torch.ones((e1 - e0, 1, 1), dtype=torch.float32)
 
-            blk = sub.reshape(e1 - e0, -1, 16)
             b_amax = blk.abs().amax(dim=-1)  # [chunk_e, n_blk]
             s_raw = (b_amax / 6.0) / t_scl.squeeze(-1)
             s_idx = torch.bucketize(s_raw, e4m3_mids)
@@ -312,7 +385,7 @@ def fake_quant_nvfp4_tensor(
 
             inv_s = torch.where(s_eff > 0.0, 1.0 / s_eff, torch.zeros_like(s_eff))
             mag = blk.abs() * inv_s
-            q_idx = torch.bucketize(mag, e2m1_mids)
+            q_idx = torch.bucketize(mag, e2m1_mids, out_int32=True)
             q_mag = e2m1_mags[q_idx]
             q_val = torch.copysign(q_mag, blk) * s_eff
             q_val = torch.where(s_eff > 0.0, q_val, torch.zeros_like(q_val))
@@ -320,18 +393,28 @@ def fake_quant_nvfp4_tensor(
         return out
 
     # 2D tensor [M, K]
-    if two_level:
+    if eff_mode == "mse-4o6":
+        t_amax = float(t.abs().max().item())
+        t_scl_f = (t_amax / (4.0 * 448.0)) if t_amax > 0.0 else 1.0
+    elif eff_mode == "two-level":
         t_amax = float(t.abs().max().item())
         t_scl_f = (t_amax / (448.0 * 6.0)) if t_amax > 0.0 else 1.0
     else:
         t_scl_f = 1.0
 
     rows = t.shape[0]
-    row_step = max(1, min(rows, chunk_elems // max(1, t.shape[1])))
+    row_step = max(1, min(rows, eff_chunk // max(1, t.shape[1])))
     for r0 in range(0, rows, row_step):
         r1 = min(rows, r0 + row_step)
         sub = t[r0:r1].to(torch.float32)
         blk = sub.reshape(-1, 16)
+        if eff_mode == "mse-4o6":
+            q_val = _quantize_nvfp4_blocks_mse_4o6(
+                blk, t_scl_f, e4m3_vals, e4m3_mids, e2m1_mags, e2m1_mids
+            )
+            out[r0:r1] = q_val.reshape_as(sub).to(orig_dtype)
+            continue
+
         b_amax = blk.abs().amax(dim=-1)
         s_raw = (b_amax / 6.0) / t_scl_f
         s_idx = torch.bucketize(s_raw, e4m3_mids)
@@ -346,7 +429,7 @@ def fake_quant_nvfp4_tensor(
     return out
 
 
-def fake_quant_q8_0_blk32_tensor(t, chunk_elems: int = 16 * 1024 * 1024):
+def fake_quant_q8_0_blk32_tensor(t, chunk_elems: int = 16 * 1024 * 1024, in_place: bool = False):
     """
     Exact Q8_0_BLK32 fake quantization (int8 [-127, 127] + FP16 block-32 scale) along dim -1.
     Matches q4_packer's lm_head (Q8_0_BLK32) and .engram (Q8_0_BLK32 136 B/row) format.
@@ -357,7 +440,7 @@ def fake_quant_q8_0_blk32_tensor(t, chunk_elems: int = 16 * 1024 * 1024):
         return t
 
     orig_dtype = t.dtype
-    out = torch.empty_like(t)
+    out = t if in_place else torch.empty_like(t)
     rows = t.shape[0]
     tail = 1
     for d in t.shape[1:]:
@@ -379,13 +462,17 @@ def fake_quant_q8_0_blk32_tensor(t, chunk_elems: int = 16 * 1024 * 1024):
 def classify_tensor_for_fake_quant(full_key: str, tensor, mode: str) -> str:
     """
     Maps (safetensors_key, tensor, fake_quant_mode) -> action:
-      'none' | 'nvfp4_routed' | 'nvfp4_hc' | 'nvfp4_dense' | 'q8_0_lm_head'
+      'none' | 'nvfp4_routed' | 'nvfp4_hc' | 'nvfp4_dense'
+      | 'q8_0_lm_head' | 'q8_0_hc' | 'q8_0_shared'
     Matches q4_packer_main.cpp residency/precision rules:
-      - Routed MoE experts (`*.mlp.experts.*`, 3D or 2D) -> NVFP4 in routed-nvfp4 / all-nvfp4
-      - 81 HyperConnection mixers (`*hyper_connection*`, 2D) -> NVFP4 in hc-nvfp4 / dense-nvfp4 / all-nvfp4
-      - Other PINNED_STATIC 2D projections (GDN, QSA, shared_expert, L1 PLE key/value) -> NVFP4 in dense-nvfp4 / all-nvfp4
+      - Routed MoE experts (`*.mlp.experts.*`, 3D or 2D) -> NVFP4 in routed-nvfp4 / all-nvfp4 / tier2a-plus-nvfp4
+      - 81 HyperConnection mixers (`*hyper_connection*`, 2D) -> NVFP4 in hc-nvfp4 / dense-nvfp4 / all-nvfp4;
+        Q8_0_BLK32 in tier2a-plus-nvfp4
+      - 40 shared experts (`*.mlp.shared_expert.*`, 2D) -> Q8_0_BLK32 in tier2a-plus-nvfp4; NVFP4 in dense-nvfp4 / all-nvfp4
+      - Other PINNED_STATIC 2D projections (GDN, QSA, L1 PLE key/value) -> NVFP4 in dense-nvfp4 / all-nvfp4 / tier2a-plus-nvfp4
       - Norms, biases, conv1d, A_log, dt_bias, FP16 routers (`mlp.gate`, `shared_expert_gate`), embed_tokens -> never NVFP4
-      - lm_head -> Q8_0_BLK32 in all-nvfp4
+      - `in_proj_a` / `in_proj_b` -> untouched in tier2a-plus-nvfp4
+      - lm_head -> Q8_0_BLK32 in all-nvfp4 / tier2a-plus-nvfp4
     """
     if mode == "none" or not tensor.is_floating_point() or tensor.ndim < 2:
         return "none"
@@ -395,24 +482,33 @@ def classify_tensor_for_fake_quant(full_key: str, tensor, mode: str) -> str:
         return "none"
 
     if k_low.endswith("lm_head.weight") or k_low == "lm_head.weight":
-        return "q8_0_lm_head" if mode == "all-nvfp4" else "none"
+        return "q8_0_lm_head" if mode in ("all-nvfp4", "tier2a-plus-nvfp4") else "none"
 
     # FP16 routers / scalar gates stay unquantized (matches PINNED_STATIC FP16 routers)
     if k_low.endswith(".mlp.gate.weight") or k_low.endswith(".shared_expert_gate.weight"):
+        return "none"
+
+    # Leave GDN in_proj_a / in_proj_b untouched in tier2a-plus-nvfp4 (matching real engine)
+    if mode == "tier2a-plus-nvfp4" and (".in_proj_a." in k_low or ".in_proj_b." in k_low):
         return "none"
 
     if tensor.shape[-1] < 16 or (tensor.shape[-1] % 16) != 0:
         return "none"
 
     if ".mlp.experts." in k_low:
-        return "nvfp4_routed" if mode in ("routed-nvfp4", "all-nvfp4") else "none"
+        return "nvfp4_routed" if mode in ("routed-nvfp4", "all-nvfp4", "tier2a-plus-nvfp4") else "none"
 
     if "hyper_connection" in k_low:
+        if mode == "tier2a-plus-nvfp4":
+            return "q8_0_hc"
         return "nvfp4_hc" if mode in ("hc-nvfp4", "dense-nvfp4", "all-nvfp4") else "none"
+
+    if ".mlp.shared_expert." in k_low and mode == "tier2a-plus-nvfp4":
+        return "q8_0_shared"
 
     # Remaining 2D linear projections in layers (GDN, QSA, shared_expert, PLE key/value, etc.)
     if tensor.ndim == 2:
-        return "nvfp4_dense" if mode in ("dense-nvfp4", "all-nvfp4") else "none"
+        return "nvfp4_dense" if mode in ("dense-nvfp4", "all-nvfp4", "tier2a-plus-nvfp4") else "none"
 
     return "none"
 
@@ -1376,6 +1472,7 @@ def _load_module_weights_from_store(
     layer_idx: Optional[int] = None,
     fake_quant_mode: str = "none",
     nvfp4_two_level: bool = True,
+    nvfp4_scale_mode: Optional[str] = None,
     fq_stats: Optional[Dict[str, Tuple[int, int]]] = None,
     int_hybrid_recipe: Optional[HybridRecipe] = None,
     hot_expert_set: Optional[Set[Tuple[int, int]]] = None,
@@ -1441,17 +1538,20 @@ def _load_module_weights_from_store(
                 state_dict[local_name] = t
         del raw_tensors, q_tensors
     else:
+        eff_nvfp4_mode = nvfp4_scale_mode if nvfp4_scale_mode is not None else (
+            "two-level" if nvfp4_two_level else "unscaled"
+        )
         for local_name, fkey in local_to_full.items():
             if fkey in loaded:
                 t = loaded.pop(fkey)
                 action = classify_tensor_for_fake_quant(fkey, t, fake_quant_mode)
                 if action in ("nvfp4_routed", "nvfp4_hc", "nvfp4_dense"):
-                    t = fake_quant_nvfp4_tensor(t, two_level=nvfp4_two_level)
+                    t = fake_quant_nvfp4_tensor(t, scale_mode=eff_nvfp4_mode, in_place=True)
                     if fq_stats is not None:
                         cnt, ne = fq_stats.get(action, (0, 0))
                         fq_stats[action] = (cnt + 1, ne + int(t.numel()))
-                elif action == "q8_0_lm_head":
-                    t = fake_quant_q8_0_blk32_tensor(t)
+                elif action in ("q8_0_lm_head", "q8_0_hc", "q8_0_shared"):
+                    t = fake_quant_q8_0_blk32_tensor(t, in_place=True)
                     if fq_stats is not None:
                         cnt, ne = fq_stats.get(action, (0, 0))
                         fq_stats[action] = (cnt + 1, ne + int(t.numel()))
@@ -1811,7 +1911,7 @@ def _stream_layer_major_bf16(
                         embedding_dim=e_dim,
                         compute_dtype=compute_dtype,
                         run_device=run_device,
-                        q8_0_rows=(fake_quant_mode == "all-nvfp4"),
+                        q8_0_rows=(fake_quant_mode in ("all-nvfp4", "tier2a-plus-nvfp4")),
                     )
                     giant_orig_map[sub_name] = sub_mod
                     giant_submodules.add(sub_name)
@@ -1830,6 +1930,7 @@ def _stream_layer_major_bf16(
             layer_idx=li,
             fake_quant_mode=fake_quant_mode,
             nvfp4_two_level=nvfp4_two_level,
+            nvfp4_scale_mode=nvfp4_scale_mode,
             fq_stats=fq_stats,
             int_hybrid_recipe=int_hybrid_recipe,
             hot_expert_set=hot_expert_set,
@@ -1897,6 +1998,7 @@ def _stream_layer_major_bf16(
             config_candidates=config_candidates,
             fake_quant_mode=fake_quant_mode,
             nvfp4_two_level=nvfp4_two_level,
+            nvfp4_scale_mode=nvfp4_scale_mode,
             fq_stats=fq_stats,
             int_hybrid_recipe=int_hybrid_recipe,
             hot_expert_set=hot_expert_set,
@@ -1924,6 +2026,7 @@ def _stream_layer_major_bf16(
         config_candidates=config_candidates,
         fake_quant_mode=fake_quant_mode,
         nvfp4_two_level=nvfp4_two_level,
+        nvfp4_scale_mode=nvfp4_scale_mode,
         fq_stats=fq_stats,
         int_hybrid_recipe=int_hybrid_recipe,
         hot_expert_set=hot_expert_set,
@@ -3158,13 +3261,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--fake-quant",
         choices=list(FAKE_QUANT_MODES),
         default="none",
-        help="In-memory fake quantization ablation: none | routed-nvfp4 | dense-nvfp4 | hc-nvfp4 | all-nvfp4",
+        help="In-memory fake quantization ablation: none | routed-nvfp4 | dense-nvfp4 | hc-nvfp4 | all-nvfp4 | tier2a-plus-nvfp4",
     )
     p_ref.add_argument(
         "--nvfp4-scale-mode",
-        choices=["two-level", "unscaled"],
+        choices=["two-level", "unscaled", "mse-4o6"],
         default="two-level",
-        help="NVFP4 block scale mode: two-level (per-tensor scale + e4m3fn) or unscaled (tensor_scale=1.0)",
+        help="NVFP4 block scale mode: two-level (per-tensor scale + e4m3fn), unscaled (tensor_scale=1.0), or mse-4o6 (9-pt bimodal discrete e4m3fn MSE search)",
     )
     p_ref.add_argument(
         "--int-hybrid-recipe",

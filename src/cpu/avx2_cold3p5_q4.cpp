@@ -251,6 +251,201 @@ void cold3p5_phase2_worker(int tid, int num_workers, void* raw_ctx) noexcept {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 1G: vpmaddubsw (Q8_0_BLK16) INT8 Activation Kernels (MC in 1..3)
+// Rodata LUT constants avoid YMM register pressure & guarantee 0 inner-loop spills.
+// ---------------------------------------------------------------------------
+
+alignas(32) constexpr int8_t kQ3LutEven[32] = {
+    0, 4, 9, 16, 0, 4, 9, 16, 0, 4, 9, 16, 0, 4, 9, 16,
+    0, 4, 9, 16, 0, 4, 9, 16, 0, 4, 9, 16, 0, 4, 9, 16,
+};
+alignas(32) constexpr int8_t kQ3LutOdd[32] = {
+    0, 0, 0, 0, 4, 4, 4, 4, 9, 9, 9, 9, 16, 16, 16, 16,
+    0, 0, 0, 0, 4, 4, 4, 4, 9, 9, 9, 9, 16, 16, 16, 16,
+};
+alignas(32) constexpr int8_t kQ3ShufQhi[32] = {
+    0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+    2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3,
+};
+alignas(32) constexpr int8_t kQ3BitMask[32] = {
+    1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+    1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+};
+
+template <int MC>
+static inline void dot_row_q3_i8_mc_inline(const uint8_t* __restrict__ qlo,
+                                           const uint8_t* __restrict__ qhi,
+                                           const uint8_t* __restrict__ scl,
+                                           const float* __restrict__ div16_lut,
+                                           const int8_t* const xq[4],
+                                           const float* const xs[4],
+                                           int K,
+                                           float tensor_scale,
+                                           float out[4]) noexcept {
+    static_assert(MC >= 1 && MC <= 3, "vpmaddubsw Q3 kernel is specialized for MC in 1..3");
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i ones8  = _mm256_set1_epi8(1);
+
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+
+    const int8_t* xq0 = xq[0];
+    const int8_t* xq1 = (MC > 1) ? xq[1] : xq[0];
+    const int8_t* xq2 = (MC > 2) ? xq[2] : xq[0];
+    const float*  xs0 = xs[0];
+    const float*  xs1 = (MC > 1) ? xs[1] : xs[0];
+    const float*  xs2 = (MC > 2) ? xs[2] : xs[0];
+
+    const int nblk = K >> 4;
+    for (int b = 0; b < nblk; b += 2) {
+        uint32_t u0 = 0, u1 = 0, qh32 = 0;
+        std::memcpy(&u0,   qlo + (b << 2),     4);
+        std::memcpy(&u1,   qlo + (b << 2) + 4, 4);
+        std::memcpy(&qh32, qhi + (b << 1),     4);
+
+        const __m256i q        = _mm256_set_m128i(_mm_cvtsi32_si128(static_cast<int>(u1)),
+                                                  _mm_cvtsi32_si128(static_cast<int>(u0)));
+        const __m256i nib16    = _mm256_unpacklo_epi8(_mm256_and_si256(q, mask0f),
+                                                      _mm256_and_si256(_mm256_srli_epi16(q, 4), mask0f));
+        const __m256i lut_even = _mm256_load_si256(reinterpret_cast<const __m256i*>(kQ3LutEven));
+        const __m256i lut_odd  = _mm256_load_si256(reinterpret_cast<const __m256i*>(kQ3LutOdd));
+        const __m256i mag32    = _mm256_unpacklo_epi8(_mm256_shuffle_epi8(lut_even, nib16),
+                                                      _mm256_shuffle_epi8(lut_odd,  nib16));
+        const __m256i qs       = _mm256_broadcastd_epi32(_mm_cvtsi32_si128(static_cast<int>(qh32)));
+        const __m256i rep_s    = _mm256_shuffle_epi8(qs, _mm256_load_si256(reinterpret_cast<const __m256i*>(kQ3ShufQhi)));
+        const __m256i bmask    = _mm256_load_si256(reinterpret_cast<const __m256i*>(kQ3BitMask));
+        const __m256i sgn32    = _mm256_or_si256(
+            _mm256_cmpeq_epi8(_mm256_and_si256(rep_s, bmask), bmask), ones8);
+
+        const float ws0 = div16_lut[scl[b]];
+        const float ws1 = div16_lut[scl[b + 1]];
+        const int   off = b << 4;
+
+        {
+            const __m256i xv  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq0 + off));
+            const __m256i xsv = _mm256_sign_epi8(xv, sgn32);
+            const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(mag32, xsv), ones16);
+            const __m256  vs  = _mm256_set_m128(_mm_set1_ps(ws1 * xs0[b + 1]), _mm_set1_ps(ws0 * xs0[b]));
+            a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), vs, a0);
+        }
+        if constexpr (MC > 1) {
+            const __m256i xv  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq1 + off));
+            const __m256i xsv = _mm256_sign_epi8(xv, sgn32);
+            const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(mag32, xsv), ones16);
+            const __m256  vs  = _mm256_set_m128(_mm_set1_ps(ws1 * xs1[b + 1]), _mm_set1_ps(ws0 * xs1[b]));
+            a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), vs, a1);
+        }
+        if constexpr (MC > 2) {
+            const __m256i xv  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xq2 + off));
+            const __m256i xsv = _mm256_sign_epi8(xv, sgn32);
+            const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(mag32, xsv), ones16);
+            const __m256  vs  = _mm256_set_m128(_mm_set1_ps(ws1 * xs2[b + 1]), _mm_set1_ps(ws0 * xs2[b]));
+            a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), vs, a2);
+        }
+    }
+
+    out[0] = hsum256_ps(a0) * tensor_scale;
+    if constexpr (MC > 1) out[1] = hsum256_ps(a1) * tensor_scale;
+    if constexpr (MC > 2) out[2] = hsum256_ps(a2) * tensor_scale;
+}
+
+struct Cold3p5I8JobCtx {
+    const Q4Cold3p5ExpertSlot* expert;
+    const float*               div16_lut;
+    const int8_t*              x_q[4];
+    const float*               x_s[4];
+    Q8ActInterScratch*         scratch;
+    float*                     y_out;
+    int                        M;
+};
+
+template <int MC>
+__attribute__((noinline))
+void run_gate_up_rows_q3_i8(const Cold3p5I8JobCtx* __restrict__ ctx,
+                            int g_beg,
+                            int g_end) noexcept {
+    const Q4Cold3p5ExpertSlot* e = ctx->expert;
+    const float g_ts = e->meta_tail.tensor_scale[0];
+    const float u_ts = e->meta_tail.tensor_scale[1];
+    for (int r = g_beg; r < g_end; ++r) {
+        float gv[4], uv[4];
+        dot_row_q3_i8_mc_inline<MC>(e->gate_qlo + static_cast<size_t>(r) * (kHidden / 4),
+                                    e->gate_qhi + static_cast<size_t>(r) * (kHidden / 8),
+                                    e->gate_scl + static_cast<size_t>(r) * (kHidden / 16),
+                                    ctx->div16_lut, ctx->x_q, ctx->x_s, kHidden, g_ts, gv);
+        dot_row_q3_i8_mc_inline<MC>(e->up_qlo + static_cast<size_t>(r) * (kHidden / 4),
+                                    e->up_qhi + static_cast<size_t>(r) * (kHidden / 8),
+                                    e->up_scl + static_cast<size_t>(r) * (kHidden / 16),
+                                    ctx->div16_lut, ctx->x_q, ctx->x_s, kHidden, u_ts, uv);
+        for (int k = 0; k < MC; ++k) {
+            const float sig = 1.0f / (1.0f + std::exp(-gv[k]));
+            ctx->scratch->mid_f32[k][r] = (gv[k] * sig) * uv[k];
+        }
+    }
+    for (int k = 0; k < MC; ++k) {
+        quantize_act_q8_blk16(&ctx->scratch->mid_f32[k][g_beg],
+                              g_end - g_beg,
+                              &ctx->scratch->mid_q[k][g_beg],
+                              &ctx->scratch->mid_s[k][g_beg / kActQ8BlkSize]);
+    }
+}
+
+template <int MC>
+__attribute__((noinline))
+void run_down_rows_q3_i8(const Cold3p5I8JobCtx* __restrict__ ctx,
+                         int d_beg,
+                         int d_end) noexcept {
+    const Q4Cold3p5ExpertSlot* e = ctx->expert;
+    const float d_ts = e->meta_tail.tensor_scale[2];
+    const int8_t* mq[4] = {
+        ctx->scratch->mid_q[0],
+        ctx->scratch->mid_q[MC > 1 ? 1 : 0],
+        ctx->scratch->mid_q[MC > 2 ? 2 : 0],
+        ctx->scratch->mid_q[0],
+    };
+    const float* ms[4] = {
+        ctx->scratch->mid_s[0],
+        ctx->scratch->mid_s[MC > 1 ? 1 : 0],
+        ctx->scratch->mid_s[MC > 2 ? 2 : 0],
+        ctx->scratch->mid_s[0],
+    };
+    for (int r = d_beg; r < d_end; ++r) {
+        float dv[4];
+        dot_row_q3_i8_mc_inline<MC>(e->down_qlo + static_cast<size_t>(r) * (kInter / 4),
+                                    e->down_qhi + static_cast<size_t>(r) * (kInter / 8),
+                                    e->down_scl + static_cast<size_t>(r) * (kInter / 16),
+                                    ctx->div16_lut, mq, ms, kInter, d_ts, dv);
+        for (int k = 0; k < MC; ++k) {
+            ctx->y_out[static_cast<size_t>(k) * kHidden + r] = dv[k];
+        }
+    }
+}
+
+void cold3p5_i8_phase1_worker(int tid, int num_workers, void* raw_ctx) noexcept {
+    auto* ctx = static_cast<Cold3p5I8JobCtx*>(raw_ctx);
+    int g_beg = 0, g_end = 0;
+    row_range_blk16(kInter, tid, num_workers, g_beg, g_end);
+    switch (ctx->M) {
+        case 1: run_gate_up_rows_q3_i8<1>(ctx, g_beg, g_end); break;
+        case 2: run_gate_up_rows_q3_i8<2>(ctx, g_beg, g_end); break;
+        default: run_gate_up_rows_q3_i8<3>(ctx, g_beg, g_end); break;
+    }
+}
+
+void cold3p5_i8_phase2_worker(int tid, int num_workers, void* raw_ctx) noexcept {
+    auto* ctx = static_cast<Cold3p5I8JobCtx*>(raw_ctx);
+    int d_beg = 0, d_end = 0;
+    row_range_blk16(kHidden, tid, num_workers, d_beg, d_end);
+    switch (ctx->M) {
+        case 1: run_down_rows_q3_i8<1>(ctx, d_beg, d_end); break;
+        case 2: run_down_rows_q3_i8<2>(ctx, d_beg, d_end); break;
+        default: run_down_rows_q3_i8<3>(ctx, d_beg, d_end); break;
+    }
+}
+
 } // namespace
 
 void avx2_cold3p5_gemv_rows(const uint8_t* qlo,
@@ -326,6 +521,108 @@ void avx2_cold3p5_expert_swiglu_accum(WorkerPool& pool,
     float* mid = (mid_act_scratch != nullptr) ? mid_act_scratch : fallback_mid;
     Cold3p5JobCtx ctx{&expert, get_e4m3_div16_lut(), x_in, router_weights, mid, y_accum, M, true};
     pool.run_two_phase(&cold3p5_phase1_worker, &cold3p5_phase2_worker, &ctx);
+}
+
+void avx2_cold3p5_gemv_rows_i8(const uint8_t* qlo,
+                               const uint8_t* qhi,
+                               const uint8_t* scl,
+                               float tensor_scale,
+                               const int8_t* x_q,
+                               const float* x_s,
+                               int M,
+                               int N,
+                               int K,
+                               float* y_out) noexcept {
+    const float* div16_lut  = get_e4m3_div16_lut();
+    const size_t qlo_stride = static_cast<size_t>(K / 4);
+    const size_t qhi_stride = static_cast<size_t>(K / 8);
+    const size_t scl_stride = static_cast<size_t>(K / 16);
+    const int    nblk       = K / 16;
+
+    for (int m0 = 0; m0 < M; m0 += 3) {
+        const int mc = std::min(3, M - m0);
+        const int8_t* xq[4] = {
+            x_q + static_cast<size_t>(m0 + 0) * K,
+            x_q + static_cast<size_t>(m0 + (mc > 1 ? 1 : 0)) * K,
+            x_q + static_cast<size_t>(m0 + (mc > 2 ? 2 : 0)) * K,
+            x_q + static_cast<size_t>(m0 + 0) * K,
+        };
+        const float* xs[4] = {
+            x_s + static_cast<size_t>(m0 + 0) * nblk,
+            x_s + static_cast<size_t>(m0 + (mc > 1 ? 1 : 0)) * nblk,
+            x_s + static_cast<size_t>(m0 + (mc > 2 ? 2 : 0)) * nblk,
+            x_s + static_cast<size_t>(m0 + 0) * nblk,
+        };
+        for (int r = 0; r < N; ++r) {
+            float out[4];
+            const uint8_t* r_qlo = qlo + static_cast<size_t>(r) * qlo_stride;
+            const uint8_t* r_qhi = qhi + static_cast<size_t>(r) * qhi_stride;
+            const uint8_t* r_scl = scl + static_cast<size_t>(r) * scl_stride;
+            switch (mc) {
+                case 1: dot_row_q3_i8_mc_inline<1>(r_qlo, r_qhi, r_scl, div16_lut, xq, xs, K, tensor_scale, out); break;
+                case 2: dot_row_q3_i8_mc_inline<2>(r_qlo, r_qhi, r_scl, div16_lut, xq, xs, K, tensor_scale, out); break;
+                default: dot_row_q3_i8_mc_inline<3>(r_qlo, r_qhi, r_scl, div16_lut, xq, xs, K, tensor_scale, out); break;
+            }
+            for (int k = 0; k < mc; ++k) {
+                y_out[static_cast<size_t>(m0 + k) * N + r] = out[k];
+            }
+        }
+    }
+}
+
+void avx2_cold3p5_expert_swiglu_i8_st(const Q4Cold3p5ExpertSlot& expert,
+                                      const float* x_in_f32,
+                                      const int8_t* const x_q_ptrs[4],
+                                      const float* const x_s_ptrs[4],
+                                      int M,
+                                      float* y_out) noexcept {
+    if (M <= 0) return;
+    if (M > 3) {
+        avx2_cold3p5_expert_swiglu_st(expert, x_in_f32, M, y_out);
+        return;
+    }
+    Q8ActInterScratch local_scratch;
+    Cold3p5I8JobCtx ctx{};
+    ctx.expert    = &expert;
+    ctx.div16_lut = get_e4m3_div16_lut();
+    for (int i = 0; i < 4; ++i) {
+        ctx.x_q[i] = x_q_ptrs[i < M ? i : 0];
+        ctx.x_s[i] = x_s_ptrs[i < M ? i : 0];
+    }
+    ctx.scratch = &local_scratch;
+    ctx.y_out   = y_out;
+    ctx.M       = M;
+    cold3p5_i8_phase1_worker(0, 1, &ctx);
+    cold3p5_i8_phase2_worker(0, 1, &ctx);
+}
+
+void avx2_cold3p5_expert_swiglu_i8(WorkerPool& pool,
+                                   const Q4Cold3p5ExpertSlot& expert,
+                                   const float* x_in_f32,
+                                   const int8_t* const x_q_ptrs[4],
+                                   const float* const x_s_ptrs[4],
+                                   int M,
+                                   Q8ActInterScratch* scratch,
+                                   float* y_out) noexcept {
+    if (M <= 0) return;
+    if (M > 3) {
+        avx2_cold3p5_expert_swiglu(pool, expert, x_in_f32, M,
+                                   (scratch != nullptr) ? &scratch->mid_f32[0][0] : nullptr,
+                                   y_out);
+        return;
+    }
+    Q8ActInterScratch fallback_scratch;
+    Cold3p5I8JobCtx ctx{};
+    ctx.expert    = &expert;
+    ctx.div16_lut = get_e4m3_div16_lut();
+    for (int i = 0; i < 4; ++i) {
+        ctx.x_q[i] = x_q_ptrs[i < M ? i : 0];
+        ctx.x_s[i] = x_s_ptrs[i < M ? i : 0];
+    }
+    ctx.scratch = (scratch != nullptr) ? scratch : &fallback_scratch;
+    ctx.y_out   = y_out;
+    ctx.M       = M;
+    pool.run_two_phase(&cold3p5_i8_phase1_worker, &cold3p5_i8_phase2_worker, &ctx);
 }
 
 } // namespace qwen4::cpu

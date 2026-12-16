@@ -88,6 +88,41 @@ public:
     const Q4PipelineEntry& prefill_fa2_hd256_fp16() const noexcept { return prefill_fa2_hd256_fp16_; }
     const Q4PipelineEntry& prefill_fa2_hd256_nvfp4() const noexcept { return prefill_fa2_hd256_nvfp4_; }
 
+    // --- Milestone 1G Slice 2 & 4: Planar Q8_0_BLK32 Dense, Fused HC W_up & Shared Expert Pipelines (SPEC_M in {0,1,2,3}) ---
+    const Q4PipelineEntry& dense_q8_gemv(uint32_t spec_m = 0u) const noexcept {
+        return dense_q8_gemv_[spec_m <= 3u ? spec_m : 0u];
+    }
+    const Q4PipelineEntry& dense_q8_gemv_spec(uint32_t spec_m) const noexcept { return dense_q8_gemv(spec_m); }
+
+    const Q4PipelineEntry& hc_wup_combine_q8(uint32_t spec_m = 0u) const noexcept {
+        return hc_wup_combine_q8_[spec_m <= 3u ? spec_m : 0u];
+    }
+    const Q4PipelineEntry& hc_wup_combine_q8_spec(uint32_t spec_m) const noexcept { return hc_wup_combine_q8(spec_m); }
+
+    const Q4PipelineEntry& gdn_inproj_q8(uint32_t spec_m = 0u) const noexcept {
+        return gdn_inproj_q8_[spec_m <= 3u ? spec_m : 0u];
+    }
+    const Q4PipelineEntry& gdn_inproj_q8_spec(uint32_t spec_m) const noexcept { return gdn_inproj_q8(spec_m); }
+
+    const Q4PipelineEntry& qsa_qkv_idx_q8(uint32_t spec_m = 0u) const noexcept {
+        return qsa_qkv_idx_q8_[spec_m <= 3u ? spec_m : 0u];
+    }
+    const Q4PipelineEntry& qsa_qkv_idx_q8_spec(uint32_t spec_m) const noexcept { return qsa_qkv_idx_q8(spec_m); }
+
+    const Q4PipelineEntry& shared_expert_q8_gate_up_swiglu_q4(uint32_t spec_m = 0u) const noexcept {
+        return shared_expert_q8_gate_up_swiglu_q4_[spec_m <= 3u ? spec_m : 0u];
+    }
+    const Q4PipelineEntry& shared_expert_q8_gate_up_spec(uint32_t spec_m) const noexcept {
+        return shared_expert_q8_gate_up_swiglu_q4(spec_m);
+    }
+
+    const Q4PipelineEntry& shared_expert_q8_down_proj_q4(uint32_t spec_m = 0u) const noexcept {
+        return shared_expert_q8_down_proj_q4_[spec_m <= 3u ? spec_m : 0u];
+    }
+    const Q4PipelineEntry& shared_expert_q8_down_spec(uint32_t spec_m) const noexcept {
+        return shared_expert_q8_down_proj_q4(spec_m);
+    }
+
     // Set 0 descriptor set layout for prefill_fa2_hd256 (bindings 0..3: Q, K, V, O storage buffers)
     VkDescriptorSetLayout prefill_fa2_ds_layout() const noexcept { return prefill_fa2_ds_layout_; }
 
@@ -137,6 +172,14 @@ private:
     Q4PipelineEntry qsa_splitk_lse_reduce_{};
     Q4PipelineEntry prefill_fa2_hd256_fp16_{};
     Q4PipelineEntry prefill_fa2_hd256_nvfp4_{};
+
+    // Milestone 1G Slice 2 & 4: Planar Q8_0_BLK32 Dense, Fused HC W_up & Shared Expert families
+    std::array<Q4PipelineEntry, 4u> dense_q8_gemv_{};
+    std::array<Q4PipelineEntry, 4u> hc_wup_combine_q8_{};
+    std::array<Q4PipelineEntry, 4u> gdn_inproj_q8_{};
+    std::array<Q4PipelineEntry, 4u> qsa_qkv_idx_q8_{};
+    std::array<Q4PipelineEntry, 4u> shared_expert_q8_gate_up_swiglu_q4_{};
+    std::array<Q4PipelineEntry, 4u> shared_expert_q8_down_proj_q4_{};
 
     std::vector<Q4IsaAuditReport> audit_reports_;
 };
