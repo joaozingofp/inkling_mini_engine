@@ -212,6 +212,17 @@ public:
                               EngramFetchStats* out_stats = nullptr,
                               std::string* err = nullptr);
 
+    // Phase 2A Slice 3: Batched chunk fetch for arbitrary `count` tokens (dedupes 4 KiB pages across
+    // the chunk and reads in <= 64-page READ_FIXED batches, with O_DIRECT pread fallback if needed).
+    Q4Status fetch_chunk(UringPool& pool,
+                         const uint32_t* token_ids,
+                         uint32_t count,
+                         const uint32_t prev_ctx[2],
+                         float* out_rows_f32, // [count, 2048] FP32
+                         uint32_t out_next_ctx[2] = nullptr,
+                         EngramFetchStats* out_stats = nullptr,
+                         std::string* err = nullptr);
+
 private:
     int fd_ = -1;
     uint64_t file_size_ = 0;

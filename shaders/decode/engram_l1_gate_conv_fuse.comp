@@ -100,20 +100,14 @@ void main() {
             }
             return;
         }
-        for (uint m = 0u; m < pc.active_m; ++m) {
-            for (uint i = 0u; i < 32u; ++i) {
-                uint ch = stream_s * ENGRAM_STREAM_DIM + i * 64u + local_t;
-                float gvn = replay_ro.data[m * ENGRAM_CHANNELS + ch];
-                if (m == 0u) {
-                    for (uint k = 0u; k < state_len - 1u; ++k) {
-                        st_out.data[k * ENGRAM_CHANNELS + ch] = st_in.data[(k + 1u) * ENGRAM_CHANNELS + ch];
-                    }
-                } else {
-                    for (uint k = 0u; k < state_len - 1u; ++k) {
-                        st_out.data[k * ENGRAM_CHANNELS + ch] = st_out.data[(k + 1u) * ENGRAM_CHANNELS + ch];
-                    }
-                }
-                st_out.data[(state_len - 1u) * ENGRAM_CHANNELS + ch] = gvn;
+        // Single-pass 0-ULP state shift by active_m (replaces M sequential shifts)
+        for (uint i = 0u; i < 32u; ++i) {
+            uint ch = stream_s * ENGRAM_STREAM_DIM + i * 64u + local_t;
+            for (uint k = 0u; k < state_len; ++k) {
+                uint src_k = k + pc.active_m;
+                st_out.data[k * ENGRAM_CHANNELS + ch] = (src_k < state_len)
+                    ? st_in.data[src_k * ENGRAM_CHANNELS + ch]
+                    : replay_ro.data[(src_k - state_len) * ENGRAM_CHANNELS + ch];
             }
         }
         return;
@@ -205,23 +199,20 @@ void main() {
                 replay_wo.data[m * ENGRAM_CHANNELS + ch] = gvn;
             }
 
-            float t0, t1, t2;
-            if (m == 0u) {
-                t0 = st_in.data[0u * ENGRAM_CHANNELS + ch];
-                t1 = st_in.data[dil * ENGRAM_CHANNELS + ch];
-                t2 = st_in.data[(2u * dil) * ENGRAM_CHANNELS + ch];
-                for (uint k = 0u; k < state_len - 1u; ++k) {
-                    st_out.data[k * ENGRAM_CHANNELS + ch] = st_in.data[(k + 1u) * ENGRAM_CHANNELS + ch];
-                }
-            } else {
-                t0 = st_out.data[0u * ENGRAM_CHANNELS + ch];
-                t1 = st_out.data[dil * ENGRAM_CHANNELS + ch];
-                t2 = st_out.data[(2u * dil) * ENGRAM_CHANNELS + ch];
-                for (uint k = 0u; k < state_len - 1u; ++k) {
-                    st_out.data[k * ENGRAM_CHANNELS + ch] = st_out.data[(k + 1u) * ENGRAM_CHANNELS + ch];
-                }
-            }
-            st_out.data[(state_len - 1u) * ENGRAM_CHANNELS + ch] = gvn;
+            uint gvn_slot = state_len - pc.active_m + m;
+            uint t0_idx = m;
+            uint t1_idx = m + dil;
+            uint t2_idx = m + 2u * dil;
+            float t0 = (t0_idx < state_len)
+                ? st_in.data[t0_idx * ENGRAM_CHANNELS + ch]
+                : st_out.data[(t0_idx - pc.active_m) * ENGRAM_CHANNELS + ch];
+            float t1 = (t1_idx < state_len)
+                ? st_in.data[t1_idx * ENGRAM_CHANNELS + ch]
+                : st_out.data[(t1_idx - pc.active_m) * ENGRAM_CHANNELS + ch];
+            float t2 = (t2_idx < state_len)
+                ? st_in.data[t2_idx * ENGRAM_CHANNELS + ch]
+                : st_out.data[(t2_idx - pc.active_m) * ENGRAM_CHANNELS + ch];
+            st_out.data[gvn_slot * ENGRAM_CHANNELS + ch] = gvn;
 
             vec4 cw = conv_w.data[ch];
             float conv_sum = fma(cw.w, gvn, fma(cw.z, t2, fma(cw.y, t1, cw.x * t0)));
@@ -229,5 +220,12 @@ void main() {
             x_buf.data[x_base + d] += (gv + conv_out);
         }
         barrier();
+    }
+    // Single-pass final state copy for remaining older taps (0-ULP identical to M sequential shifts!)
+    for (uint i = 0u; i < 32u; ++i) {
+        uint ch = stream_s * ENGRAM_STREAM_DIM + i * 64u + local_t;
+        for (uint k = 0u; k + pc.active_m < state_len; ++k) {
+            st_out.data[k * ENGRAM_CHANNELS + ch] = st_in.data[(k + pc.active_m) * ENGRAM_CHANNELS + ch];
+        }
     }
 }

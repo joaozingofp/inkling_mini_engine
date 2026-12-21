@@ -204,6 +204,38 @@ if(_qwen4_1d_shader_targets)
 endif()
 
 # ============================================================================
+# Phase 2A Slice 1: SPIR-V Prefill Core Kernels (shaders/prefill/)
+# ============================================================================
+set(_qwen4_2a_shader_targets "")
+set(_qwen4_2a_shader_files
+    shaders/prefill/prefill_q8_wmma.comp
+    shaders/prefill/prefill_nvfp4_wmma.comp
+    shaders/prefill/prefill_q3_wmma.comp
+    shaders/prefill/gdn_conv1d_prefill.comp
+    shaders/prefill/gdn_prefill_wy32.comp
+    shaders/prefill/hc_prefill_ops.comp
+    shaders/prefill/ple_prefill_gate_conv.comp
+    shaders/prefill/qsa_rope_kv_nvfp4_prefill.comp
+    shaders/prefill/qsa_indexer_prefill_score_hist.comp
+    shaders/prefill/qsa_indexer_prefill_top512.comp
+    shaders/prefill/qsa_sparse_prefill_nvfp4.comp
+    shaders/prefill/qsa_gate_apply_prefill.comp
+    shaders/prefill/prefill_fp16_gemm.comp
+    shaders/prefill/prefill_moe_aux.comp
+)
+foreach(_comp IN LISTS _qwen4_2a_shader_files)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/${_comp}")
+        get_filename_component(_sname "${_comp}" NAME_WE)
+        qwen4_add_shader("qwen4_spv_${_sname}" "${CMAKE_SOURCE_DIR}/${_comp}")
+        list(APPEND _qwen4_2a_shader_targets "qwen4_spv_${_sname}")
+    endif()
+endforeach()
+
+if(_qwen4_2a_shader_targets)
+    add_custom_target(qwen4_shaders_2a ALL DEPENDS ${_qwen4_2a_shader_targets})
+endif()
+
+# ============================================================================
 # Milestone 1B: Core Libraries (qwen4_cpu, qwen4_io, qwen4_pipelines, qwen4_runtime)
 # ============================================================================
 set(_qwen4_cpu_sources
@@ -250,6 +282,7 @@ set(_qwen4_pipelines_sources
     src/gpu/pipelines/startup_selftest.cpp
     src/gpu/pipelines/single_layer_pipelines.cpp
     src/gpu/pipelines/decode_graph_pipelines.cpp
+    src/gpu/pipelines/prefill_pipelines.cpp
 )
 set(_qwen4_pipelines_existing "")
 foreach(_src IN LISTS _qwen4_pipelines_sources)
@@ -270,6 +303,9 @@ if(_qwen4_pipelines_existing)
     if(TARGET qwen4_shaders_1d)
         add_dependencies(qwen4_pipelines qwen4_shaders_1d)
     endif()
+    if(TARGET qwen4_shaders_2a)
+        add_dependencies(qwen4_pipelines qwen4_shaders_2a)
+    endif()
 endif()
 
 set(_qwen4_runtime_sources
@@ -282,8 +318,11 @@ set(_qwen4_runtime_sources
     src/runtime/ert_table.cpp
     src/runtime/layer_executor.cpp
     src/runtime/decode_scheduler.cpp
+    src/runtime/prefill_orchestrator.cpp
     src/runtime/promo_prefetch.cpp
     src/runtime/mtp_orchestrator.cpp
+    src/runtime/prompt_lookup.cpp
+    src/server/sampler.cpp
 )
 set(_qwen4_runtime_existing "")
 foreach(_src IN LISTS _qwen4_runtime_sources)
@@ -419,6 +458,30 @@ if(_qwen4_cli_src AND TARGET qwen4_runtime)
 endif()
 
 # ============================================================================
+# Phase 2B: Server Sampler Math & Zero-Allocation Gate (-L 2B_CPU)
+# ============================================================================
+if(BUILD_TESTING AND EXISTS "${CMAKE_SOURCE_DIR}/tests/server/test_sampler_math.cpp" AND TARGET qwen4_runtime)
+    add_executable(test_sampler_math "${CMAKE_SOURCE_DIR}/tests/server/test_sampler_math.cpp")
+    target_include_directories(test_sampler_math PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    target_link_libraries(test_sampler_math PRIVATE qwen4_runtime)
+    add_test(NAME test_sampler_math COMMAND test_sampler_math)
+    set_tests_properties(test_sampler_math PROPERTIES LABELS "2B_CPU")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/server/test_tty_two_turn_smoke.py" AND TARGET qwen4_decode)
+        add_test(
+            NAME test_2b_tty_two_turn_smoke
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/server/test_tty_two_turn_smoke.py"
+                    --decode-bin "$<TARGET_FILE:qwen4_decode>"
+        )
+        set_tests_properties(test_2b_tty_two_turn_smoke PROPERTIES
+            LABELS "2B_LIVE"
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "RADV_EXPERIMENTAL=transfer_queue"
+            TIMEOUT 420
+        )
+    endif()
+endif()
+
+# ============================================================================
 # Milestone 1D: Full 40-Layer Real-Weight Parity, MTP, .kvc v2 & Wayland Tests (-L 1D)
 # ============================================================================
 if(BUILD_TESTING)
@@ -532,7 +595,9 @@ if(BUILD_TESTING)
     set(_qwen4_1g_tests
         test_1g_cpu_int8_parity_and_speed
         test_1g_dense_q8_gpu_parity
+        test_1g_moe_nvfp4_and_router
         test_1g_dense8_50tps_gate
+        test_elastic_vram_arena
     )
     foreach(_tname IN LISTS _qwen4_1g_tests)
         set(_tsrc "${CMAKE_SOURCE_DIR}/tests/parity/${_tname}.cpp")
@@ -556,4 +621,44 @@ if(BUILD_TESTING)
             set_tests_properties("${_tname}" PROPERTIES LABELS "1G")
         endif()
     endforeach()
+
+    # ========================================================================
+    # Phase 2A Slice 1: Prefill Core Kernels Parity, ACO ISA & Cold-GDDR6 Gate (-L 2A)
+    # ========================================================================
+    set(_qwen4_2a_tests
+        test_2a_prefill_core_kernels
+        test_2a_qsa_prefill_parity
+        test_2a_40layer_prefill_parity
+    )
+    foreach(_tname IN LISTS _qwen4_2a_tests)
+        set(_tsrc "${CMAKE_SOURCE_DIR}/tests/parity/${_tname}.cpp")
+        if(EXISTS "${_tsrc}" AND TARGET qwen4_runtime)
+            add_executable("${_tname}" "${_tsrc}")
+            target_include_directories("${_tname}" PRIVATE
+                "${CMAKE_SOURCE_DIR}/tests/parity"
+                "${CMAKE_SOURCE_DIR}/src"
+            )
+            target_link_libraries("${_tname}" PRIVATE qwen4_runtime)
+            if(TARGET qwen4_shaders_2a)
+                add_dependencies("${_tname}" qwen4_shaders_2a)
+            endif()
+            add_test(NAME "${_tname}" COMMAND "${_tname}")
+            set_tests_properties("${_tname}" PROPERTIES LABELS "2A")
+        endif()
+    endforeach()
+
+    # Phase 2A Slice 4B: Long-Prefill (4k/32k/264k) & .kvc v2 Exit Gate (-L 2A_LONG)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/parity/test_2a_264k_prefill_gate.cpp" AND TARGET qwen4_runtime)
+        add_executable(test_2a_264k_prefill_gate "${CMAKE_SOURCE_DIR}/tests/parity/test_2a_264k_prefill_gate.cpp")
+        target_include_directories(test_2a_264k_prefill_gate PRIVATE
+            "${CMAKE_SOURCE_DIR}/tests/parity"
+            "${CMAKE_SOURCE_DIR}/src"
+        )
+        target_link_libraries(test_2a_264k_prefill_gate PRIVATE qwen4_runtime)
+        if(TARGET qwen4_shaders_2a)
+            add_dependencies(test_2a_264k_prefill_gate qwen4_shaders_2a)
+        endif()
+        add_test(NAME test_2a_264k_prefill_gate COMMAND test_2a_264k_prefill_gate)
+        set_tests_properties(test_2a_264k_prefill_gate PROPERTIES LABELS "2A_LONG")
+    endif()
 endif()

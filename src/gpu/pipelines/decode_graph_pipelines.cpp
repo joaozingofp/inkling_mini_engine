@@ -288,9 +288,11 @@ Q4Status DecodeGraphPipelines::init(VkDevice device,
             si.pData         = &sm;
             const std::string label = (sm == 0u) ? "lm_head_q8_gemv_q4"
                                                  : ("lm_head_q8_gemv_q4_m" + std::to_string(sm));
-            const Q4IsaAuditThresholds th = (sm == 3u)
-                                                ? make_base_thresholds(/*max_vgprs=*/96u, /*max_lds=*/0u, /*min_waves=*/8u)
-                                                : make_base_thresholds(/*max_vgprs=*/64u, /*max_lds=*/0u, /*min_waves=*/16u);
+            const Q4IsaAuditThresholds th = (sm == 4u)
+                                                ? make_base_thresholds(/*max_vgprs=*/80u, /*max_lds=*/0u, /*min_waves=*/12u)
+                                                : (sm == 3u)
+                                                      ? make_base_thresholds(/*max_vgprs=*/96u, /*max_lds=*/0u, /*min_waves=*/8u)
+                                                      : make_base_thresholds(/*max_vgprs=*/64u, /*max_lds=*/0u, /*min_waves=*/16u);
             Q4Status st = build_bda_entry(
                 compiler,
                 spv("lm_head_q8_gemv_q4.spv"),
@@ -568,10 +570,9 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
             pc.k_dim        = 8192u;
             pc.tensor_scale = lw.attn_hc_wdown_is_q8 ? 0.25f : (lw.attn_hc_wdown_tensor_scale * 0.25f);
             pc.act_mode     = DENSE_ACT_SILU;
-            pc.flags        = lw.attn_hc_wdown_is_q8 ? DENSE_FLAG_X_IS_FP32
-                                                     : (DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG);
+            pc.flags        = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
             const auto& pipe = lw.attn_hc_wdown_is_q8 ? p1c.dense_q8_gemv(spec_m) : p1c.dense_nvfp4_gemv(spec_m);
-            const uint32_t gx = lw.attn_hc_wdown_is_q8 ? dense_q8_grid_x(256u, 8192u) : 256u;
+            const uint32_t gx = 256u;
             cmd_dispatch(cmd, pipe, pc, gx, 1u, 1u, dispatches,
                          params.profile_hook, Q4KernelBucket::HC_WDOWN);
             cmd_compute_barrier(cmd);
@@ -672,13 +673,17 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                 pc.z_addr           = rt.gdn_z_bda;
                 pc.norm_weight_addr = lw.gdn_norm_fp32;
                 pc.norm_eps         = 1e-6f;
-                pc.flags            = GDN_DECODE_FLAG_APPLY_GATED_NORM;
+                const bool gdn_o_f16 = lw.gdn_out_proj_is_q8 && params.gdn_o_fp16;
+                pc.flags            = GDN_DECODE_FLAG_APPLY_GATED_NORM |
+                                      (gdn_o_f16 ? GDN_DECODE_FLAG_OUT_FP16
+                                                 : (lw.gdn_out_proj_is_q8 ? GDN_DECODE_FLAG_OUT_STRIDE_PAD64 : 0u));
                 cmd_dispatch(cmd, p1c.gated_deltanet_decode(), pc, 1u, 32u, 1u, dispatches,
                              params.profile_hook, Q4KernelBucket::GDN_DECODE);
                 cmd_compute_barrier(cmd);
             }
-            // 4d. GDN out_proj (2048 x 4096 Q8 or NVFP4)
+            // 4d. GDN out_proj (2048 x 4096 Q8 or NVFP4; opt-in FP16 gdn_o or +64-float FP32 stride)
             {
+                const bool gdn_o_f16 = lw.gdn_out_proj_is_q8 && params.gdn_o_fp16;
                 PcDenseNvfp4Gemv pc{};
                 pc.x_addr       = rt.gdn_o_bda;
                 pc.w_nib_addr   = lw.gdn_out_proj_nib;
@@ -689,7 +694,9 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                 pc.k_dim        = 4096u;
                 pc.tensor_scale = lw.gdn_out_proj_is_q8 ? 1.0f : lw.gdn_out_proj_tensor_scale;
                 pc.act_mode     = DENSE_ACT_NONE;
-                pc.flags        = DENSE_FLAG_X_IS_FP32;
+                pc.flags        = gdn_o_f16 ? DENSE_FLAG_NONE
+                                            : (DENSE_FLAG_X_IS_FP32 |
+                                               (lw.gdn_out_proj_is_q8 ? DENSE_FLAG_X_STRIDE_PAD64 : 0u));
                 const auto& pipe = lw.gdn_out_proj_is_q8 ? p1c.dense_q8_gemv(spec_m) : p1c.dense_nvfp4_gemv(spec_m);
                 const uint32_t gx = lw.gdn_out_proj_is_q8 ? dense_q8_grid_x(kHiddenDim, 4096u) : (kHiddenDim / 4u);
                 cmd_dispatch(cmd, pipe, pc, gx, 1u, 1u, dispatches,
@@ -900,10 +907,9 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
             pc.k_dim        = 8192u;
             pc.tensor_scale = lw.mlp_hc_wdown_is_q8 ? 0.25f : (lw.mlp_hc_wdown_tensor_scale * 0.25f);
             pc.act_mode     = DENSE_ACT_SILU;
-            pc.flags        = lw.mlp_hc_wdown_is_q8 ? DENSE_FLAG_X_IS_FP32
-                                                    : (DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG);
+            pc.flags        = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
             const auto& pipe = lw.mlp_hc_wdown_is_q8 ? p1c.dense_q8_gemv(spec_m) : p1c.dense_nvfp4_gemv(spec_m);
-            const uint32_t gx = lw.mlp_hc_wdown_is_q8 ? dense_q8_grid_x(256u, 8192u) : 256u;
+            const uint32_t gx = 256u;
             cmd_dispatch(cmd, pipe, pc, gx, 1u, 1u, dispatches,
                          params.profile_hook, Q4KernelBucket::HC_WDOWN);
             cmd_compute_barrier(cmd);
@@ -983,7 +989,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                                       IND_CMD_MOE_GATE_UP, dispatches,
                                       params.profile_hook, Q4KernelBucket::MOE_GATE_UP);
             } else {
-                cmd_dispatch(cmd, p1c.moe_nvfp4_gate_up_swiglu_q4(spec_m), pc, 128u, 9u, 1u, dispatches,
+                cmd_dispatch(cmd, p1c.moe_nvfp4_gate_up_swiglu_q4(spec_m), pc, 512u, 9u, 1u, dispatches,
                              params.profile_hook, Q4KernelBucket::MOE_GATE_UP);
             }
             if (lw.shared_expert_is_q8) {
@@ -998,7 +1004,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                 spc.active_m          = m;
                 spc.flags             = MOE_FLAG_X_IS_FP32;
                 cmd_dispatch(cmd, p1c.shared_expert_q8_gate_up_swiglu_q4(spec_m), spc, 128u, 1u, 1u, dispatches,
-                             params.profile_hook, Q4KernelBucket::MOE_GATE_UP);
+                             params.profile_hook, Q4KernelBucket::SHARED_Q8_GATE_UP);
             }
             cmd_compute_barrier(cmd);
         }
@@ -1031,7 +1037,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                 spc.active_m           = m;
                 spc.flags              = MOE_FLAG_NONE;
                 cmd_dispatch(cmd, p1c.shared_expert_q8_down_proj_q4(spec_m), spc, 256u, 1u, 1u, dispatches,
-                             params.profile_hook, Q4KernelBucket::MOE_DOWN_PROJ);
+                             params.profile_hook, Q4KernelBucket::SHARED_Q8_DOWN_PROJ);
             }
             cmd_compute_barrier(cmd);
         }
@@ -1094,11 +1100,10 @@ Q4Status DecodeGraphPipelines::record_final_head(VkCommandBuffer cmd,
         pc.tensor_scale = weights.global.final_hc_wdown_is_q8 ? 0.25f
                                                               : (weights.global.final_hc_wdown_tensor_scale * 0.25f);
         pc.act_mode     = DENSE_ACT_SILU;
-        pc.flags        = weights.global.final_hc_wdown_is_q8 ? DENSE_FLAG_X_IS_FP32
-                                                              : (DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG);
+        pc.flags        = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
         const auto& pipe = weights.global.final_hc_wdown_is_q8 ? p1c.dense_q8_gemv(spec_m)
                                                                : p1c.dense_nvfp4_gemv(spec_m);
-        const uint32_t gx = weights.global.final_hc_wdown_is_q8 ? dense_q8_grid_x(256u, 8192u) : 256u;
+        const uint32_t gx = 256u;
         cmd_dispatch(cmd, pipe, pc, gx, 1u, 1u, dispatches,
                      params.profile_hook, Q4KernelBucket::HC_WDOWN);
         cmd_compute_barrier(cmd);
@@ -1299,9 +1304,9 @@ Q4Status DecodeGraphPipelines::record_mtp_draft(VkCommandBuffer cmd,
         wd.x_addr = rt.h_norm_bda; wd.w_nib_addr = mw.attn_hc_wdown_nib; wd.w_scl_addr = mw.attn_hc_wdown_scl;
         wd.y_addr = rt.hc_z256_bda; wd.m_count = m; wd.n_dim = 256u; wd.k_dim = 8192u;
         wd.tensor_scale = mw.attn_hc_wdown_is_q8 ? 0.25f : (mw.attn_hc_wdown_tensor_scale * 0.25f);
-        wd.act_mode = DENSE_ACT_SILU; wd.flags = DENSE_FLAG_X_IS_FP32;
+        wd.act_mode = DENSE_ACT_SILU; wd.flags = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
         cmd_dispatch(cmd, mw.attn_hc_wdown_is_q8 ? p1c.dense_q8_gemv(1u) : p1c.dense_nvfp4_gemv(1u),
-                     wd, 256u / 4u, 1u, 1u, dispatches);
+                     wd, 256u, 1u, 1u, dispatches);
         cmd_compute_barrier(cmd);
 
         PcHcWupCombineNvfp4 wuc{};
@@ -1422,7 +1427,7 @@ Q4Status DecodeGraphPipelines::record_mtp_draft(VkCommandBuffer cmd,
         wd.w_nib_addr = mw.mlp_hc_wdown_nib; wd.w_scl_addr = mw.mlp_hc_wdown_scl;
         wd.tensor_scale = mw.mlp_hc_wdown_is_q8 ? 0.25f : (mw.mlp_hc_wdown_tensor_scale * 0.25f);
         cmd_dispatch(cmd, mw.mlp_hc_wdown_is_q8 ? p1c.dense_q8_gemv(1u) : p1c.dense_nvfp4_gemv(1u),
-                     wd, 256u / 4u, 1u, 1u, dispatches);
+                     wd, 256u, 1u, 1u, dispatches);
         cmd_compute_barrier(cmd);
 
         wuc.w_nib_addr = mw.mlp_hc_wup_nib; wuc.w_scl_addr = mw.mlp_hc_wup_scl;
@@ -1462,7 +1467,7 @@ Q4Status DecodeGraphPipelines::record_mtp_draft(VkCommandBuffer cmd,
                                   rt.indirect_block_buffer, rt.indirect_block_offset,
                                   IND_CMD_MOE_GATE_UP, dispatches);
         } else {
-            cmd_dispatch(cmd, p1c.moe_nvfp4_gate_up_swiglu_q4(1u), mg, 128u, 9u, 1u, dispatches);
+            cmd_dispatch(cmd, p1c.moe_nvfp4_gate_up_swiglu_q4(1u), mg, 512u, 9u, 1u, dispatches);
         }
         if (mw.shared_expert_is_q8) {
             PcSharedExpertQ8GateUpSwiglu spc{};
@@ -1507,7 +1512,7 @@ Q4Status DecodeGraphPipelines::record_mtp_draft(VkCommandBuffer cmd,
         wd.w_nib_addr = mw.final_hc_wdown_nib; wd.w_scl_addr = mw.final_hc_wdown_scl;
         wd.tensor_scale = mw.final_hc_wdown_is_q8 ? 0.25f : (mw.final_hc_wdown_tensor_scale * 0.25f);
         cmd_dispatch(cmd, mw.final_hc_wdown_is_q8 ? p1c.dense_q8_gemv(1u) : p1c.dense_nvfp4_gemv(1u),
-                     wd, 256u / 4u, 1u, 1u, dispatches);
+                     wd, 256u, 1u, 1u, dispatches);
         cmd_compute_barrier(cmd);
 
         wuc.w_nib_addr = mw.final_hc_wup_nib; wuc.w_scl_addr = mw.final_hc_wup_scl;
@@ -1517,18 +1522,26 @@ Q4Status DecodeGraphPipelines::record_mtp_draft(VkCommandBuffer cmd,
                      wuc, mw.final_hc_wup_is_q8 ? (kHiddenDim / 4u) : (kHiddenDim / 8u), 1u, 1u, dispatches);
         cmd_compute_barrier(cmd);
 
+        const bool use_shortlist = (params.draft_shortlist_ids_bda != 0ULL &&
+                                    params.draft_shortlist_k > 0u &&
+                                    params.draft_shortlist_k < params.vocab_size);
+        const uint32_t lm_v = use_shortlist ? params.draft_shortlist_k : params.vocab_size;
+
         PcLmHeadQ8Gemv lm{};
         lm.x_addr = rt.h_final_bda; lm.w_q8_addr = weights.global.lm_head_q8_int8;
         lm.w_scl_fp16_addr = weights.global.lm_head_q8_fp16scl; lm.logits_out_addr = rt.lm_logits_bda;
-        lm.active_m = m; lm.vocab_size = params.vocab_size; lm.hidden_dim = kHiddenDim;
-        cmd_dispatch(cmd, lm_head_q8_gemv_q4_[1u], lm, (params.vocab_size + 3u) / 4u, 1u, 1u, dispatches);
+        lm.active_m = m; lm.vocab_size = lm_v; lm.hidden_dim = kHiddenDim;
+        lm.flags = use_shortlist ? LM_HEAD_FLAG_SHORTLIST : LM_HEAD_FLAG_NONE;
+        lm.shortlist_ids_addr = use_shortlist ? params.draft_shortlist_ids_bda : 0ULL;
+        cmd_dispatch(cmd, lm_head_q8_gemv_q4_[1u], lm, (lm_v + 3u) / 4u, 1u, 1u, dispatches);
         cmd_compute_barrier(cmd);
 
         PcLmHeadArgmaxTopk am{};
         am.logits_addr = rt.lm_logits_bda; am.partial_vals_addr = rt.lm_partial_vals_bda;
         am.partial_ids_addr = rt.lm_partial_ids_bda; am.lm_out_addr = rt.rebar_bda + 0x5CF40ULL;
-        am.active_m = m; am.vocab_size = params.vocab_size; am.num_stage1_wgs = kLmHeadStage1Wgs;
+        am.active_m = m; am.vocab_size = lm_v; am.num_stage1_wgs = kLmHeadStage1Wgs;
         am.stage = 0u;
+        am.shortlist_ids_addr = use_shortlist ? params.draft_shortlist_ids_bda : 0ULL;
         cmd_dispatch(cmd, lm_head_argmax_topk_q4_, am, kLmHeadStage1Wgs, m, 1u, dispatches);
         cmd_compute_barrier(cmd);
         am.stage = 1u;

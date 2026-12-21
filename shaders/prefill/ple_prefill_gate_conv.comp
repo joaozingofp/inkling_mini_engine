@@ -1,0 +1,189 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "rmsnorm_common.glslh"
+
+// Phase 2A Slice 1: Batched Multi-Token L1 PLE Gate + Dilated Causal Conv1d (K=4, dilation=3, state_len=9)
+// - Grid: (1, 1, 1), WG=(256, 1, 1) = 8 Wave32s (64 threads/stream x 4 streams = 8,192 channels, 32 ch/thread).
+// - Matches engram_l1_gate_conv_fuse.comp & modeling_qwen4_moe.py:928-989 bit-for-bit:
+//     * Group RMSNorm (+1.0, group_size=2048) on key[4,2048] & query X[4,2048]
+//     * Per-stream dot g[s] = sum_d(key_normed * query_normed) / sqrt(2048)
+//     * Signed-sqrt compression: g = sqrt(max(|g|, 1e-6)) * sign(g)
+//     * gated_val[s,d] = sigmoid(g[s]) * val[d]
+//     * Group RMSNorm (+1.0, group_size=2048) on gated_val -> gvn
+//     * Dilated causal conv1d (K=4, dilation=3, taps -9, -6, -3, 0) + SiLU -> X += gated_val + conv_out
+// - Uses circular ring indexing (t % 9) inside conv_state_out during the t-loop (9x fewer writes than shift-per-token!),
+//   then reorders the final 9-token state cleanly per channel at end (exact for ANY seq_len, including seq_len < 9!).
+// - Target: <= 64 VGPR, >= 16 waves/SIMD, 64 B LDS, 0/0 spills.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define PLE_PREFILL_FLAG_NORM_W_FP16 (1u << 0)
+#define PLE_PREFILL_FLAG_KV_IS_FP16  (1u << 1)
+
+const uint  PLE_CHANNELS    = 8192u;
+const uint  PLE_STREAM_DIM  = 2048u;
+const uint  PLE_STATE_LEN   = 9u;
+const float INV_2048        = 1.0 / 2048.0;
+const float INV_SQRT_2048   = 0.02209708691207961;
+
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer          F32RW  { float     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer F32RO  { float     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer F16RO  { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO { vec4      data[]; };
+
+// Exact mirror of qwen4::PcPlePrefillGateConv (88 B, push_constants_2a.h)
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t ple_key_addr;
+    uint64_t ple_val_addr;
+    uint64_t norm_key_w_addr;
+    uint64_t norm_query_w_addr;
+    uint64_t norm_conv_w_addr;
+    uint64_t conv_w_addr;
+    uint64_t conv_state_in_addr;
+    uint64_t conv_state_out_addr;
+    uint     seq_len;
+    float    norm_eps;
+    uint     flags;
+    uint     pad0;
+} pc;
+
+shared float s_red0[8]; // 32 B
+shared float s_red1[8]; // 32 B (total 64 B LDS)
+
+float load_f(uint64_t addr, uint idx, bool is_f16) {
+    if (is_f16) return float(F16RO(addr).data[idx]);
+    return F32RO(addr).data[idx];
+}
+
+void main() {
+    uint tid      = gl_LocalInvocationID.x; // 0..255
+    uint stream_s = tid >> 6u;              // 0..3
+    uint local_t  = tid & 63u;              // 0..63
+    uint sub_wave = (tid >> 5u) & 1u;       // 0..1
+    uint lane     = tid & 31u;              // 0..31
+
+    bool nw_f16 = (pc.flags & PLE_PREFILL_FLAG_NORM_W_FP16) != 0u;
+    bool kv_f16 = (pc.flags & PLE_PREFILL_FLAG_KV_IS_FP16)  != 0u;
+
+    F32RW  x_buf  = F32RW(pc.x_addr);
+    Vec4RO conv_w = Vec4RO(pc.conv_w_addr);
+    F32RO  st_in  = F32RO(pc.conv_state_in_addr);
+    F32RW  st_out = F32RW(pc.conv_state_out_addr);
+
+    for (uint t = 0u; t < pc.seq_len; ++t) {
+        uint x_base = t * PLE_CHANNELS + stream_s * PLE_STREAM_DIM;
+        uint k_base = t * PLE_CHANNELS + stream_s * PLE_STREAM_DIM;
+        uint v_base = t * PLE_STREAM_DIM;
+
+        // Pass 1: Sum-of-squares for key and query (X) per stream
+        float k_sq = 0.0;
+        float q_sq = 0.0;
+        for (uint i = 0u; i < 32u; ++i) {
+            uint d  = i * 64u + local_t;
+            float kv = load_f(pc.ple_key_addr, k_base + d, kv_f16);
+            float qv = x_buf.data[x_base + d];
+            k_sq = fma(kv, kv, k_sq);
+            q_sq = fma(qv, qv, q_sq);
+        }
+        float wk = subgroupAdd(k_sq);
+        float wq = subgroupAdd(q_sq);
+        if (lane == 0u) {
+            s_red0[stream_s * 2u + sub_wave] = wk;
+            s_red1[stream_s * 2u + sub_wave] = wq;
+        }
+        barrier();
+
+        float inv_rms_k = qwen4_rmsnorm_inv_rms(
+            s_red0[stream_s * 2u + 0u] + s_red0[stream_s * 2u + 1u], INV_2048, pc.norm_eps);
+        float inv_rms_q = qwen4_rmsnorm_inv_rms(
+            s_red1[stream_s * 2u + 0u] + s_red1[stream_s * 2u + 1u], INV_2048, pc.norm_eps);
+
+        // Pass 2: Per-stream dot(key_normed, query_normed)
+        float dot_kq = 0.0;
+        for (uint i = 0u; i < 32u; ++i) {
+            uint d  = i * 64u + local_t;
+            uint ch = stream_s * PLE_STREAM_DIM + d;
+            float kn = qwen4_rmsnorm_weight_plus_one(
+                load_f(pc.ple_key_addr, k_base + d, kv_f16), inv_rms_k, load_f(pc.norm_key_w_addr, ch, nw_f16));
+            float qn = qwen4_rmsnorm_weight_plus_one(
+                x_buf.data[x_base + d], inv_rms_q, load_f(pc.norm_query_w_addr, ch, nw_f16));
+            dot_kq = fma(kn, qn, dot_kq);
+        }
+        float w_dot = subgroupAdd(dot_kq);
+        barrier();
+        if (lane == 0u) s_red0[stream_s * 2u + sub_wave] = w_dot;
+        barrier();
+
+        float g_raw = (s_red0[stream_s * 2u + 0u] + s_red0[stream_s * 2u + 1u]) * INV_SQRT_2048;
+        float g_ss  = sqrt(max(abs(g_raw), 1e-6)) * sign(g_raw);
+        float sig_g = qwen4_sigmoid_f32(g_ss);
+
+        // Pass 3: Sum-of-squares for gated_val = sigmoid(g) * val
+        float gv_sq = 0.0;
+        for (uint i = 0u; i < 32u; ++i) {
+            uint d  = i * 64u + local_t;
+            float gv = sig_g * load_f(pc.ple_val_addr, v_base + d, kv_f16);
+            gv_sq = fma(gv, gv, gv_sq);
+        }
+        float wgv = subgroupAdd(gv_sq);
+        barrier();
+        if (lane == 0u) s_red0[stream_s * 2u + sub_wave] = wgv;
+        barrier();
+
+        float inv_rms_gv = qwen4_rmsnorm_inv_rms(
+            s_red0[stream_s * 2u + 0u] + s_red0[stream_s * 2u + 1u], INV_2048, pc.norm_eps);
+
+        // Pass 4: Group RMSNorm(gated_val) -> circular-ring dilated conv1d (taps -9,-6,-3,0) + SiLU -> X += ple_out
+        uint slot_cur = t % PLE_STATE_LEN;
+        uint slot_m6  = (t >= 6u) ? ((t - 6u) % PLE_STATE_LEN) : (PLE_STATE_LEN + t - 6u);
+        uint slot_m3  = (t >= 3u) ? ((t - 3u) % PLE_STATE_LEN) : (PLE_STATE_LEN + t - 3u);
+
+        for (uint i = 0u; i < 32u; ++i) {
+            uint d  = i * 64u + local_t;
+            uint ch = stream_s * PLE_STREAM_DIM + d;
+            float gv  = sig_g * load_f(pc.ple_val_addr, v_base + d, kv_f16);
+            float gvn = qwen4_rmsnorm_weight_plus_one(gv, inv_rms_gv, load_f(pc.norm_conv_w_addr, ch, nw_f16));
+
+            // Read tap -9 BEFORE overwriting slot_cur (since (t-9)%9 == t%9!)
+            float t0 = (t >= 9u) ? st_out.data[slot_cur * PLE_CHANNELS + ch]
+                                 : st_in.data[t * PLE_CHANNELS + ch];
+            float t1 = (t >= 6u) ? st_out.data[slot_m6 * PLE_CHANNELS + ch]
+                                 : st_in.data[slot_m6 * PLE_CHANNELS + ch];
+            float t2 = (t >= 3u) ? st_out.data[slot_m3 * PLE_CHANNELS + ch]
+                                 : st_in.data[slot_m3 * PLE_CHANNELS + ch];
+
+            st_out.data[slot_cur * PLE_CHANNELS + ch] = gvn;
+
+            vec4 cw = conv_w.data[ch];
+            float conv_sum = fma(cw.w, gvn, fma(cw.z, t2, fma(cw.y, t1, cw.x * t0)));
+            float conv_out = conv_sum * qwen4_sigmoid_f32(conv_sum);
+            x_buf.data[x_base + d] += (gv + conv_out);
+        }
+        barrier();
+    }
+
+    // Reorder circular ring in conv_state_out into canonical chronological order [0..8] = [seq_len-9 .. seq_len-1]
+    for (uint i = 0u; i < 32u; ++i) {
+        uint ch = stream_s * PLE_STREAM_DIM + i * 64u + local_t;
+        float ordered[9];
+        [[unroll]] for (uint k = 0u; k < 9u; ++k) {
+            int idx = int(pc.seq_len) - 9 + int(k);
+            if (idx < 0) {
+                ordered[k] = st_in.data[uint(9 + idx) * PLE_CHANNELS + ch];
+            } else {
+                ordered[k] = st_out.data[(uint(idx) % PLE_STATE_LEN) * PLE_CHANNELS + ch];
+            }
+        }
+        [[unroll]] for (uint k = 0u; k < 9u; ++k) {
+            st_out.data[k * PLE_CHANNELS + ch] = ordered[k];
+        }
+    }
+}

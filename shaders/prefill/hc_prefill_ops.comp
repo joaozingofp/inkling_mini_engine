@@ -1,0 +1,195 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "rmsnorm_common.glslh"
+
+// Phase 2A Slice 1: Batched Multi-Token HyperConnection Ops (ADD_MIXER, NORM_AND_INJ, COMBINE_WUP)
+// - Grid: (seq_len, 1, 1), WG=(256, 1, 1) = 8 Wave32s (64 threads/stream x 4 streams).
+// - Vectorized vec4 loads/stores (8 vec4s = 32 floats per thread -> 2,048 dims/stream).
+// - Matches hc_pre_mix_rebar_merge.comp & hc_post_mixer_pre_moe.comp math bit-for-bit.
+// - Target: <= 64 VGPR, >= 16 waves/SIMD, 128 B LDS, 0/0 spills.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define HC_PREFILL_FLAG_ADD_MIXER    (1u << 0)
+#define HC_PREFILL_FLAG_NORM_AND_INJ (1u << 1)
+#define HC_PREFILL_FLAG_COMBINE_WUP  (1u << 2)
+#define HC_PREFILL_FLAG_OUT_FP16     (1u << 3)
+#define HC_PREFILL_FLAG_MIXER_FP16   (1u << 4)
+#define HC_PREFILL_FLAG_NORM_W_FP16  (1u << 5)
+
+const float INV_2048 = 1.0 / 2048.0;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer          Vec4RW  { vec4  data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO  { vec4  data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer Uvec2RO { uvec2 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  writeonly buffer Uvec2WO{ uvec2 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer          F32RW   { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer F32RO   { float data[]; };
+
+// Exact mirror of qwen4::PcHcPrefillOps (72 B, push_constants_2a.h)
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t h_norm_addr;
+    uint64_t norm_w_addr;
+    uint64_t w_inj_or_wup_addr;
+    uint64_t mixer_out_addr;
+    uint64_t inj_addr;
+    uint64_t mixed_out_addr;
+    uint     seq_len;
+    float    norm_eps;
+    uint     flags;
+    uint     pad0;
+} pc;
+
+shared float s_wave[32]; // 128 B LDS
+
+vec4 unpack_f16x4(uvec2 u) {
+    f16vec2 a = unpackFloat2x16(u.x);
+    f16vec2 b = unpackFloat2x16(u.y);
+    return vec4(float(a.x), float(a.y), float(b.x), float(b.y));
+}
+
+uvec2 pack_f16x4(vec4 v) {
+    return uvec2(packFloat2x16(f16vec2(float16_t(v.x), float16_t(v.y))),
+                 packFloat2x16(f16vec2(float16_t(v.z), float16_t(v.w))));
+}
+
+vec4 load_norm_w4(uint idx4, bool is_f16) {
+    if (is_f16) return unpack_f16x4(Uvec2RO(pc.norm_w_addr).data[idx4]);
+    return Vec4RO(pc.norm_w_addr).data[idx4];
+}
+
+vec4 load_mixer4(uint idx4, bool is_f16) {
+    if (is_f16) return unpack_f16x4(Uvec2RO(pc.mixer_out_addr).data[idx4]);
+    return Vec4RO(pc.mixer_out_addr).data[idx4];
+}
+
+float wg_reduce_sum(float val, uint wave_id, uint lane) {
+    float ws = subgroupAdd(val);
+    if (lane == 0u) s_wave[wave_id] = ws;
+    barrier();
+    float tot = 0.0;
+    [[unroll]] for (uint w = 0u; w < 8u; ++w) tot += s_wave[w];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= pc.seq_len) return;
+
+    uint tid      = gl_LocalInvocationID.x; // 0..255
+    uint wave_id  = tid >> 5u;              // 0..7
+    uint lane     = tid & 31u;              // 0..31
+    uint stream_s = tid >> 6u;              // 0..3
+    uint local_t  = tid & 63u;              // 0..63 (64 threads/stream -> 8 vec4s/thread)
+    uint sub_wave = (tid >> 5u) & 1u;       // 0..1
+
+    bool do_add  = (pc.flags & HC_PREFILL_FLAG_ADD_MIXER)    != 0u;
+    bool do_norm = (pc.flags & HC_PREFILL_FLAG_NORM_AND_INJ) != 0u;
+    bool do_comb = (pc.flags & HC_PREFILL_FLAG_COMBINE_WUP)  != 0u;
+    bool out_f16 = (pc.flags & HC_PREFILL_FLAG_OUT_FP16)     != 0u;
+    bool mix_f16 = (pc.flags & HC_PREFILL_FLAG_MIXER_FP16)   != 0u;
+    bool nw_f16  = (pc.flags & HC_PREFILL_FLAG_NORM_W_FP16)  != 0u;
+
+    uint tok_base4 = t * 2048u; // 8,192 floats = 2,048 vec4s
+
+    // 1. Optional ADD_MIXER: X[t, s, d] += inj[t, s] * mixer_out[t, d]
+    //    Fused with NORM_AND_INJ sum-of-squares to avoid re-reading X!
+    float sq_sum = 0.0;
+    if (do_add) {
+        Vec4RW x_rw = Vec4RW(pc.x_addr);
+        float inj_s = F32RO(pc.inj_addr).data[t * 4u + stream_s];
+        uint mix_base4 = t * 512u; // 2,048 floats = 512 vec4s
+        uint x_s_base4 = tok_base4 + stream_s * 512u;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            uint d4 = i * 64u + local_t;
+            vec4 xv = x_rw.data[x_s_base4 + d4];
+            vec4 mv = load_mixer4(mix_base4 + d4, mix_f16);
+            xv = fma(vec4(inj_s), mv, xv);
+            x_rw.data[x_s_base4 + d4] = xv;
+            if (do_norm) sq_sum += dot(xv, xv);
+        }
+    } else if (do_norm) {
+        Vec4RO x_ro = Vec4RO(pc.x_addr);
+        uint x_s_base4 = tok_base4 + stream_s * 512u;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            uint d4 = i * 64u + local_t;
+            vec4 xv = x_ro.data[x_s_base4 + d4];
+            sq_sum += dot(xv, xv);
+        }
+    }
+
+    // 2. Optional NORM_AND_INJ: group RMSNorm(+1.0, group_size=2048) -> h_norm, plus inj[t, 0..3] = 2*sigmoid((W_inj @ h_norm)/4)
+    if (do_norm) {
+        float wsq = subgroupAdd(sq_sum);
+        if (lane == 0u) s_wave[stream_s * 2u + sub_wave] = wsq;
+        barrier();
+        float s_tot = s_wave[stream_s * 2u + 0u] + s_wave[stream_s * 2u + 1u];
+        float inv_rms = qwen4_rmsnorm_inv_rms(s_tot, INV_2048, pc.norm_eps);
+        barrier();
+
+        Vec4RO x_ro  = Vec4RO(pc.x_addr);
+        Vec4RW hn_rw = Vec4RW(pc.h_norm_addr);
+        uint x_s_base4 = tok_base4 + stream_s * 512u;
+        uint nw_s_base4 = stream_s * 512u;
+
+        bool compute_inj = (pc.w_inj_or_wup_addr != 0ul) && (pc.inj_addr != 0ul);
+        float dot_inj[4] = float[4](0.0, 0.0, 0.0, 0.0);
+        Uvec2RO winj = Uvec2RO(pc.w_inj_or_wup_addr);
+
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            uint d4 = i * 64u + local_t;
+            uint ch4 = nw_s_base4 + d4;
+            vec4 xv = x_ro.data[x_s_base4 + d4];
+            vec4 nw = load_norm_w4(ch4, nw_f16);
+            vec4 hn = qwen4_rmsnorm_weight_plus_one_v4(xv, inv_rms, nw);
+            hn_rw.data[x_s_base4 + d4] = hn;
+            if (compute_inj) {
+                [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                    vec4 wv = unpack_f16x4(winj.data[k * 2048u + ch4]);
+                    dot_inj[k] += dot(hn, wv);
+                }
+            }
+        }
+
+        if (compute_inj) {
+            F32RW inj_rw = F32RW(pc.inj_addr);
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                float sum_k = wg_reduce_sum(dot_inj[k], wave_id, lane);
+                if (tid == 0u) {
+                    inj_rw.data[t * 4u + k] = 2.0 * qwen4_sigmoid_f32(sum_k * 0.25);
+                }
+            }
+        }
+    }
+
+    // 3. Optional COMBINE_WUP: mixed_out[t, d] = 0.25 * sum_{s=0..3} (w_up[t, s, d] * h_norm[t, s, d])
+    //    (w_up_addr already has sigmoid applied by prefill_q8_wmma with PREFILL_ACT_SIGMOID!)
+    if (do_comb) {
+        Vec4RO hn_ro  = Vec4RO(pc.h_norm_addr);
+        Vec4RO wup_ro = Vec4RO(pc.w_inj_or_wup_addr);
+        uint out_base4 = t * 512u; // 2,048 floats = 512 vec4s -> 2 vec4s/thread across 256 threads
+        [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+            uint d4 = i * 256u + tid;
+            vec4 acc = vec4(0.0);
+            [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+                uint idx4 = tok_base4 + s * 512u + d4;
+                acc = fma(wup_ro.data[idx4], hn_ro.data[idx4], acc);
+            }
+            acc *= 0.25;
+            if (out_f16) {
+                Uvec2WO(pc.mixed_out_addr).data[out_base4 + d4] = pack_f16x4(acc);
+            } else {
+                Vec4RW(pc.mixed_out_addr).data[out_base4 + d4] = acc;
+            }
+        }
+    }
+}

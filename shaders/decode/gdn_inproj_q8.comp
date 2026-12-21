@@ -136,33 +136,109 @@ void main() {
     uint row = local_wg * 4u + wave_id;
     if (row >= act_n_dim) return;
 
-    Q8Uvec4RO w_q8  = Q8Uvec4RO(act_w_q8);
-    Q8F16RO   w_scl = Q8F16RO(act_w_scl);
     F32WO     y_out = F32WO(act_y_out);
 
-    uint num_blocks   = pc.k_dim >> 5;
-    uint w_row_u4     = row * (pc.k_dim >> 4);
-    uint scl_row_base = row * num_blocks;
+    uint num_blocks       = pc.k_dim >> 5;
+    uint64_t w_row_addr   = act_w_q8  + uint64_t(row) * uint64_t(pc.k_dim);
+    uint64_t scl_row_addr = act_w_scl + uint64_t(row) * uint64_t(num_blocks) * 2ul;
 
     if (SPEC_M == 1u || (SPEC_M == 0u && pc.active_m == 1u)) {
         float acc = 0.0;
-        for (uint b = lane; b < num_blocks; b += 32u) {
-            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
-            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
-            float sc   = float(w_scl.data[scl_row_base + b]);
-            acc = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, b * 32u, x_is_fp32), sc, acc);
+        if (x_is_fp32) {
+            if (num_blocks == 64u) {
+                uint64_t w0_p = w_row_addr + uint64_t(lane) * 32ul;
+                uint64_t w1_p = w0_p + 1024ul;
+                uint64_t s0_p = scl_row_addr + uint64_t(lane) * 2ul;
+                uvec4 w0_lo = Q8Uvec4RO(w0_p).data[0u];
+                uvec4 w0_hi = Q8Uvec4RO(w0_p).data[1u];
+                uvec4 w1_lo = Q8Uvec4RO(w1_p).data[0u];
+                uvec4 w1_hi = Q8Uvec4RO(w1_p).data[1u];
+                float s0    = float(Q8F16RO(s0_p).data[0u]);
+                float s1    = float(Q8F16RO(s0_p).data[32u]);
+                uint64_t x0_p = pc.x_addr + uint64_t(lane) * 128ul;
+                float d0    = q8_dot32_f32_blk(w0_lo, w0_hi, Q8Vec4RO(x0_p));
+                float d1    = q8_dot32_f32_blk(w1_lo, w1_hi, Q8Vec4RO(x0_p + 4096ul));
+                acc = fma(d1, s1, d0 * s0);
+            } else {
+                uint64_t w_p = w_row_addr + uint64_t(lane) * 32ul;
+                uint64_t s_p = scl_row_addr + uint64_t(lane) * 2ul;
+                uint64_t x_p = pc.x_addr + uint64_t(lane) * 128ul;
+                for (uint b = lane; b < num_blocks; b += 32u) {
+                    uvec4 w_lo = Q8Uvec4RO(w_p).data[0u];
+                    uvec4 w_hi = Q8Uvec4RO(w_p).data[1u];
+                    float sc   = float(Q8F16RO(s_p).data[0u]);
+                    acc = fma(q8_dot32_f32_blk(w_lo, w_hi, Q8Vec4RO(x_p)), sc, acc);
+                    w_p += 1024ul; s_p += 64ul; x_p += 4096ul;
+                }
+            }
+        } else {
+            uint64_t w_p = w_row_addr + uint64_t(lane) * 32ul;
+            uint64_t s_p = scl_row_addr + uint64_t(lane) * 2ul;
+            uint64_t x_p = pc.x_addr + uint64_t(lane) * 64ul;
+            for (uint b = lane; b < num_blocks; b += 32u) {
+                uvec4 w_lo = Q8Uvec4RO(w_p).data[0u];
+                uvec4 w_hi = Q8Uvec4RO(w_p).data[1u];
+                float sc   = float(Q8F16RO(s_p).data[0u]);
+                acc = fma(q8_dot32_f16_blk(w_lo, w_hi, Q8Uvec4RO(x_p)), sc, acc);
+                w_p += 1024ul; s_p += 64ul; x_p += 2048ul;
+            }
         }
         acc = subgroupAdd(acc) * act_scale;
         if (lane == 0u) y_out.data[row] = acc;
     } else if (SPEC_M == 2u) {
         float m0 = 0.0, m1 = 0.0;
-        for (uint b = lane; b < num_blocks; b += 32u) {
-            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
-            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
-            float sc   = float(w_scl.data[scl_row_base + b]);
-            uint  koff = b * 32u;
-            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_fp32), sc, m0);
-            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_fp32), sc, m1);
+        if (x_is_fp32) {
+            uint64_t row_bytes = uint64_t(pc.k_dim) * 4ul;
+            if (num_blocks == 64u) {
+                uint64_t w0_p = w_row_addr + uint64_t(lane) * 32ul;
+                uint64_t s0_p = scl_row_addr + uint64_t(lane) * 2ul;
+                uint64_t x0_p = pc.x_addr + uint64_t(lane) * 128ul;
+                {
+                    uvec4 w_lo = Q8Uvec4RO(w0_p).data[0u];
+                    uvec4 w_hi = Q8Uvec4RO(w0_p).data[1u];
+                    float sc   = float(Q8F16RO(s0_p).data[0u]);
+                    vec2  d    = q8_dot32_f32_m2_blk(w_lo, w_hi, Q8Vec4RO(x0_p), Q8Vec4RO(x0_p + row_bytes));
+                    m0 = d.x * sc;
+                    m1 = d.y * sc;
+                }
+                {
+                    uint64_t w1_p = w0_p + 1024ul;
+                    uint64_t x1_p = x0_p + 4096ul;
+                    uvec4 w_lo = Q8Uvec4RO(w1_p).data[0u];
+                    uvec4 w_hi = Q8Uvec4RO(w1_p).data[1u];
+                    float sc   = float(Q8F16RO(s0_p).data[32u]);
+                    vec2  d    = q8_dot32_f32_m2_blk(w_lo, w_hi, Q8Vec4RO(x1_p), Q8Vec4RO(x1_p + row_bytes));
+                    m0 = fma(d.x, sc, m0);
+                    m1 = fma(d.y, sc, m1);
+                }
+            } else {
+                uint64_t w_p = w_row_addr + uint64_t(lane) * 32ul;
+                uint64_t s_p = scl_row_addr + uint64_t(lane) * 2ul;
+                uint64_t x_p = pc.x_addr + uint64_t(lane) * 128ul;
+                for (uint b = lane; b < num_blocks; b += 32u) {
+                    uvec4 w_lo = Q8Uvec4RO(w_p).data[0u];
+                    uvec4 w_hi = Q8Uvec4RO(w_p).data[1u];
+                    float sc   = float(Q8F16RO(s_p).data[0u]);
+                    vec2  d    = q8_dot32_f32_m2_blk(w_lo, w_hi, Q8Vec4RO(x_p), Q8Vec4RO(x_p + row_bytes));
+                    m0 = fma(d.x, sc, m0);
+                    m1 = fma(d.y, sc, m1);
+                    w_p += 1024ul; s_p += 64ul; x_p += 4096ul;
+                }
+            }
+        } else {
+            uint64_t row_bytes = uint64_t(pc.k_dim) * 2ul;
+            uint64_t w_p = w_row_addr + uint64_t(lane) * 32ul;
+            uint64_t s_p = scl_row_addr + uint64_t(lane) * 2ul;
+            uint64_t x_p = pc.x_addr + uint64_t(lane) * 64ul;
+            for (uint b = lane; b < num_blocks; b += 32u) {
+                uvec4 w_lo = Q8Uvec4RO(w_p).data[0u];
+                uvec4 w_hi = Q8Uvec4RO(w_p).data[1u];
+                float sc   = float(Q8F16RO(s_p).data[0u]);
+                vec2  d    = q8_dot32_f16_m2_blk(w_lo, w_hi, Q8Uvec4RO(x_p), Q8Uvec4RO(x_p + row_bytes));
+                m0 = fma(d.x, sc, m0);
+                m1 = fma(d.y, sc, m1);
+                w_p += 1024ul; s_p += 64ul; x_p += 2048ul;
+            }
         }
         m0 = subgroupAdd(m0) * act_scale;
         m1 = subgroupAdd(m1) * act_scale;
@@ -172,14 +248,62 @@ void main() {
         }
     } else if (SPEC_M == 3u) {
         float m0 = 0.0, m1 = 0.0, m2 = 0.0;
-        for (uint b = lane; b < num_blocks; b += 32u) {
-            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
-            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
-            float sc   = float(w_scl.data[scl_row_base + b]);
-            uint  koff = b * 32u;
-            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_fp32), sc, m0);
-            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_fp32), sc, m1);
-            m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_fp32), sc, m2);
+        if (x_is_fp32) {
+            uint64_t row_bytes = uint64_t(pc.k_dim) * 4ul;
+            if (num_blocks == 64u) {
+                uint64_t w0_p = w_row_addr + uint64_t(lane) * 32ul;
+                uint64_t s0_p = scl_row_addr + uint64_t(lane) * 2ul;
+                uint64_t x0_p = pc.x_addr + uint64_t(lane) * 128ul;
+                {
+                    uvec4 w_lo = Q8Uvec4RO(w0_p).data[0u];
+                    uvec4 w_hi = Q8Uvec4RO(w0_p).data[1u];
+                    float sc   = float(Q8F16RO(s0_p).data[0u]);
+                    vec3  d    = q8_dot32_f32_m3_blk(w_lo, w_hi, Q8Vec4RO(x0_p), Q8Vec4RO(x0_p + row_bytes), Q8Vec4RO(x0_p + row_bytes * 2ul));
+                    m0 = d.x * sc;
+                    m1 = d.y * sc;
+                    m2 = d.z * sc;
+                }
+                {
+                    uint64_t w1_p = w0_p + 1024ul;
+                    uint64_t x1_p = x0_p + 4096ul;
+                    uvec4 w_lo = Q8Uvec4RO(w1_p).data[0u];
+                    uvec4 w_hi = Q8Uvec4RO(w1_p).data[1u];
+                    float sc   = float(Q8F16RO(s0_p).data[32u]);
+                    vec3  d    = q8_dot32_f32_m3_blk(w_lo, w_hi, Q8Vec4RO(x1_p), Q8Vec4RO(x1_p + row_bytes), Q8Vec4RO(x1_p + row_bytes * 2ul));
+                    m0 = fma(d.x, sc, m0);
+                    m1 = fma(d.y, sc, m1);
+                    m2 = fma(d.z, sc, m2);
+                }
+            } else {
+                uint64_t w_p = w_row_addr + uint64_t(lane) * 32ul;
+                uint64_t s_p = scl_row_addr + uint64_t(lane) * 2ul;
+                uint64_t x_p = pc.x_addr + uint64_t(lane) * 128ul;
+                for (uint b = lane; b < num_blocks; b += 32u) {
+                    uvec4 w_lo = Q8Uvec4RO(w_p).data[0u];
+                    uvec4 w_hi = Q8Uvec4RO(w_p).data[1u];
+                    float sc   = float(Q8F16RO(s_p).data[0u]);
+                    vec3  d    = q8_dot32_f32_m3_blk(w_lo, w_hi, Q8Vec4RO(x_p), Q8Vec4RO(x_p + row_bytes), Q8Vec4RO(x_p + row_bytes * 2ul));
+                    m0 = fma(d.x, sc, m0);
+                    m1 = fma(d.y, sc, m1);
+                    m2 = fma(d.z, sc, m2);
+                    w_p += 1024ul; s_p += 64ul; x_p += 4096ul;
+                }
+            }
+        } else {
+            uint64_t row_bytes = uint64_t(pc.k_dim) * 2ul;
+            uint64_t w_p = w_row_addr + uint64_t(lane) * 32ul;
+            uint64_t s_p = scl_row_addr + uint64_t(lane) * 2ul;
+            uint64_t x_p = pc.x_addr + uint64_t(lane) * 64ul;
+            for (uint b = lane; b < num_blocks; b += 32u) {
+                uvec4 w_lo = Q8Uvec4RO(w_p).data[0u];
+                uvec4 w_hi = Q8Uvec4RO(w_p).data[1u];
+                float sc   = float(Q8F16RO(s_p).data[0u]);
+                vec3  d    = q8_dot32_f16_m3_blk(w_lo, w_hi, Q8Uvec4RO(x_p), Q8Uvec4RO(x_p + row_bytes), Q8Uvec4RO(x_p + row_bytes * 2ul));
+                m0 = fma(d.x, sc, m0);
+                m1 = fma(d.y, sc, m1);
+                m2 = fma(d.z, sc, m2);
+                w_p += 1024ul; s_p += 64ul; x_p += 2048ul;
+            }
         }
         m0 = subgroupAdd(m0) * act_scale;
         m1 = subgroupAdd(m1) * act_scale;
@@ -189,7 +313,37 @@ void main() {
             y_out.data[1u * act_n_dim + row] = m1;
             y_out.data[2u * act_n_dim + row] = m2;
         }
+    } else if (SPEC_M == 4u) {
+        Q8Uvec4RO w_q8    = Q8Uvec4RO(act_w_q8);
+        Q8F16RO   w_scl   = Q8F16RO(act_w_scl);
+        uint w_row_u4     = row * (pc.k_dim >> 4);
+        uint scl_row_base = row * num_blocks;
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+        for (uint b = lane; b < num_blocks; b += 32u) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            uint  koff = b * 32u;
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_fp32), sc, m0);
+            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_fp32), sc, m1);
+            m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_fp32), sc, m2);
+            m3 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 3u * pc.k_dim + koff, x_is_fp32), sc, m3);
+        }
+        m0 = subgroupAdd(m0) * act_scale;
+        m1 = subgroupAdd(m1) * act_scale;
+        m2 = subgroupAdd(m2) * act_scale;
+        m3 = subgroupAdd(m3) * act_scale;
+        if (lane == 0u) {
+            y_out.data[0u * act_n_dim + row] = m0;
+            y_out.data[1u * act_n_dim + row] = m1;
+            y_out.data[2u * act_n_dim + row] = m2;
+            y_out.data[3u * act_n_dim + row] = m3;
+        }
     } else {
+        Q8Uvec4RO w_q8  = Q8Uvec4RO(act_w_q8);
+        Q8F16RO   w_scl = Q8F16RO(act_w_scl);
+        uint w_row_u4     = row * (pc.k_dim >> 4);
+        uint scl_row_base = row * num_blocks;
         float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
         for (uint b = lane; b < num_blocks; b += 32u) {
             uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];

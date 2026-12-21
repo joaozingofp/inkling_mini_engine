@@ -1,15 +1,19 @@
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_set>
 #include <vector>
 
@@ -33,28 +37,43 @@ struct PackerCliOptions {
     std::string    output_path;
     std::string    engram_output_path;
     std::string    existing_engram_path;
-    bool           synthetic          = false;
-    bool           fp8_block128       = false;
-    bool           dense_q8           = false;
-    bool           slab_mse_clip      = false;
-    bool           allow_cow_dev      = false;
-    bool           overwrite          = true;
-    uint32_t       num_layers         = kNumLayers;
-    uint32_t       experts_per_layer  = kExpertsPerLayer;
-    uint32_t       threads            = 1u;
-    uint64_t       engram_rows        = 4096ULL;
-    uint64_t       seed               = 0x20261206ULL;
-    EngramRowDtype engram_dtype       = EngramRowDtype::Q8_0_BLK32;
+    std::string    graft_mtp_dir;
+    std::string    restore_mtp_path;
+    std::string    target_q4k_path;
+    std::string    backup_out_path;
+    bool           force_backup          = false;
+    bool           synthetic             = false;
+    bool           fp8_block128          = false;
+    bool           dense_q8              = false;
+    bool           slab_mse_clip         = false;
+    bool           slab_mse_clip_set     = false;
+    bool           allow_cow_dev         = false;
+    bool           overwrite             = true;
+    uint32_t       num_layers            = kNumLayers;
+    uint32_t       experts_per_layer     = kExpertsPerLayer;
+    uint32_t       threads               = 1u;
+    bool           threads_set           = false;
+    uint64_t       engram_rows           = 4096ULL;
+    uint64_t       seed                  = 0x20261206ULL;
+    EngramRowDtype engram_dtype          = EngramRowDtype::Q8_0_BLK32;
 };
 
 void print_usage(const char* prog) {
     std::fprintf(stderr,
         "Usage: %s --output <out.q4k> [options]\n"
+        "   or: %s --graft-mtp <mtp_shards_dir> --target-q4k <path.q4k> --backup-out <mtp_orig.bak> [--force-backup]\n"
+        "   or: %s --restore-mtp <mtp_orig.bak> --target-q4k <path.q4k>\n"
         "Options:\n"
         "  --input <hf_dir|file.safetensors>  Pack from HF safetensors (BF16 default)\n"
         "  --fp8-block128                     Enable 128x128 block-FP8 expert dequantization\n"
         "  --dense-q8                         Pack all PINNED_STATIC 2D dense matrices as planar Q8_0_BLK32\n"
-        "  --slab-mse-clip                    Enable 4/6+MSE (slab_4p5 + MTP) & 7-pt MSE (slab_3p5) scale search\n"
+        "  --slab-mse-clip / --4o6-mse        Enable 4/6+MSE (slab_4p5 + MTP) & 7-pt MSE (slab_3p5) scale search\n"
+        "  --no-slab-mse-clip                 Disable 4/6+MSE search (for --graft-mtp override)\n"
+        "  --graft-mtp <dir>                  In-place reversible graft of Section 4 MTP_HEAD only\n"
+        "  --restore-mtp <bak>                Restore original header + dense_manifest + MTP_HEAD from backup\n"
+        "  --target-q4k <path.q4k>            Target .q4k file for --graft-mtp / --restore-mtp\n"
+        "  --backup-out <bak>                 Compact (~464 MiB) backup output for --graft-mtp\n"
+        "  --force-backup                     Allow overwriting an existing --backup-out file\n"
         "  --synthetic                        Generate deterministic synthetic dual-slab .q4k\n"
         "  --num-layers <N>                   Layer count (default 40; supports 1..64)\n"
         "  --experts-per-layer <E>            Experts per layer (default 256)\n"
@@ -66,7 +85,7 @@ void print_usage(const char* prog) {
         "  --seed <u64>                       Synthetic RNG seed\n"
         "  --allow-cow-dev                    Allow COW filesystem when FS_NOCOW_FL unsupported\n"
         "  --no-overwrite                     Refuse to overwrite existing output files\n",
-        prog);
+        prog, prog, prog);
 }
 
 bool parse_engram_dtype(const std::string& s, EngramRowDtype& out) {
@@ -140,18 +159,41 @@ bool parse_args(int argc, char** argv, PackerCliOptions& opts) {
             opts.threads = static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
             if (opts.threads < 1u) opts.threads = 1u;
             if (opts.threads > 16u) opts.threads = 16u;
+            opts.threads_set = true;
         } else if (arg == "--seed") {
             const char* v = need_val("--seed");
             if (!v) return false;
             opts.seed = std::strtoull(v, nullptr, 0);
+        } else if (arg == "--graft-mtp") {
+            const char* v = need_val("--graft-mtp");
+            if (!v) return false;
+            opts.graft_mtp_dir = v;
+        } else if (arg == "--restore-mtp") {
+            const char* v = need_val("--restore-mtp");
+            if (!v) return false;
+            opts.restore_mtp_path = v;
+        } else if (arg == "--target-q4k") {
+            const char* v = need_val("--target-q4k");
+            if (!v) return false;
+            opts.target_q4k_path = v;
+        } else if (arg == "--backup-out") {
+            const char* v = need_val("--backup-out");
+            if (!v) return false;
+            opts.backup_out_path = v;
+        } else if (arg == "--force-backup") {
+            opts.force_backup = true;
         } else if (arg == "--synthetic") {
             opts.synthetic = true;
         } else if (arg == "--fp8-block128") {
             opts.fp8_block128 = true;
         } else if (arg == "--dense-q8") {
             opts.dense_q8 = true;
-        } else if (arg == "--slab-mse-clip") {
+        } else if (arg == "--slab-mse-clip" || arg == "--4o6-mse") {
             opts.slab_mse_clip = true;
+            opts.slab_mse_clip_set = true;
+        } else if (arg == "--no-slab-mse-clip") {
+            opts.slab_mse_clip = false;
+            opts.slab_mse_clip_set = true;
         } else if (arg == "--allow-cow-dev") {
             opts.allow_cow_dev = true;
         } else if (arg == "--no-overwrite") {
@@ -163,6 +205,38 @@ bool parse_args(int argc, char** argv, PackerCliOptions& opts) {
             std::fprintf(stderr, "Unknown argument: %s\n", arg.c_str());
             return false;
         }
+    }
+
+    const bool is_graft = !opts.graft_mtp_dir.empty();
+    const bool is_restore = !opts.restore_mtp_path.empty();
+    if (is_graft && is_restore) {
+        std::fprintf(stderr, "Error: --graft-mtp and --restore-mtp are mutually exclusive\n");
+        return false;
+    }
+    if (is_graft) {
+        if (opts.target_q4k_path.empty()) {
+            std::fprintf(stderr, "Error: --graft-mtp requires --target-q4k <path.q4k>\n");
+            return false;
+        }
+        if (opts.backup_out_path.empty()) {
+            std::fprintf(stderr, "Error: --graft-mtp requires --backup-out <mtp_orig.bak>\n");
+            return false;
+        }
+        if (!opts.slab_mse_clip_set) {
+            opts.slab_mse_clip = true; // Default 4/6+MSE for Dense8_4o6 MTP grafts
+        }
+        if (!opts.threads_set) {
+            const uint32_t hw = std::thread::hardware_concurrency();
+            opts.threads = std::max(1u, std::min(hw > 0u ? hw : 4u, 6u));
+        }
+        return true;
+    }
+    if (is_restore) {
+        if (opts.target_q4k_path.empty()) {
+            std::fprintf(stderr, "Error: --restore-mtp requires --target-q4k <path.q4k>\n");
+            return false;
+        }
+        return true;
     }
 
     if (opts.output_path.empty()) {
@@ -251,7 +325,8 @@ bool read_existing_engram_sha256(const std::string& path,
     return true;
 }
 
-bool align_section_offset(NoCowFileWriter& writer,
+template <typename Writer>
+bool align_section_offset(Writer& writer,
                           Sha256Hasher& model_sha,
                           uint64_t section_start_offset,
                           uint64_t alignment,
@@ -267,7 +342,8 @@ bool align_section_offset(NoCowFileWriter& writer,
     return true;
 }
 
-bool write_dense_blob(NoCowFileWriter& writer,
+template <typename Writer>
+bool write_dense_blob(Writer& writer,
                       Sha256Hasher& model_sha,
                       uint64_t section_start_offset,
                       uint32_t tensor_id,
@@ -307,7 +383,8 @@ bool write_dense_blob(NoCowFileWriter& writer,
     return true;
 }
 
-bool pad_section_4k_hashed(NoCowFileWriter& writer, Sha256Hasher& model_sha, std::string* err) {
+template <typename Writer>
+bool pad_section_4k_hashed(Writer& writer, Sha256Hasher& model_sha, std::string* err) {
     uint64_t cur = writer.offset();
     uint64_t aligned = align_up_4k(cur);
     if (aligned > cur) {
@@ -389,12 +466,13 @@ int load_dense_f32(const SafeTensorsReader* reader,
     return 1;
 }
 
+template <typename Writer>
 bool emit_fp32_tensor(const SafeTensorsReader* reader,
                       KeyTracker* tracker,
                       bool synthetic,
                       bool strict_real,
                       bool emit_in_synthetic,
-                      NoCowFileWriter& writer,
+                      Writer& writer,
                       Sha256Hasher& model_sha,
                       uint64_t section_start_offset,
                       uint32_t& next_tid,
@@ -424,12 +502,13 @@ bool emit_fp32_tensor(const SafeTensorsReader* reader,
                             descs, err);
 }
 
+template <typename Writer>
 bool emit_fp16_tensor(const SafeTensorsReader* reader,
                       KeyTracker* tracker,
                       bool synthetic,
                       bool strict_real,
                       bool emit_in_synthetic,
-                      NoCowFileWriter& writer,
+                      Writer& writer,
                       Sha256Hasher& model_sha,
                       uint64_t section_start_offset,
                       uint32_t& next_tid,
@@ -461,12 +540,13 @@ bool emit_fp16_tensor(const SafeTensorsReader* reader,
                             descs, err);
 }
 
+template <typename Writer>
 bool emit_nvfp4_matrix(const SafeTensorsReader* reader,
                        KeyTracker* tracker,
                        bool synthetic,
                        bool strict_real,
                        bool emit_in_synthetic,
-                       NoCowFileWriter& writer,
+                       Writer& writer,
                        Sha256Hasher& model_sha,
                        uint64_t section_start_offset,
                        uint32_t& next_tid,
@@ -507,12 +587,13 @@ bool emit_nvfp4_matrix(const SafeTensorsReader* reader,
                             scl.data(), scl.size(), descs, err, tscale);
 }
 
+template <typename Writer>
 bool emit_q8_0_blk32_matrix(const SafeTensorsReader* reader,
                             KeyTracker* tracker,
                             bool synthetic,
                             bool strict_real,
                             bool emit_in_synthetic,
-                            NoCowFileWriter& writer,
+                            Writer& writer,
                             Sha256Hasher& model_sha,
                             uint64_t section_start_offset,
                             uint32_t& next_tid,
@@ -553,13 +634,14 @@ bool emit_q8_0_blk32_matrix(const SafeTensorsReader* reader,
                             scl.data(), scl.size() * sizeof(uint16_t), descs, err, 1.0f);
 }
 
+template <typename Writer>
 bool emit_dense_2d_matrix(const SafeTensorsReader* reader,
                           KeyTracker* tracker,
                           bool synthetic,
                           bool strict_real,
                           bool emit_in_synthetic,
                           bool use_q8,
-                          NoCowFileWriter& writer,
+                          Writer& writer,
                           Sha256Hasher& model_sha,
                           uint64_t section_start_offset,
                           uint32_t& next_tid,
@@ -587,6 +669,7 @@ bool emit_dense_2d_matrix(const SafeTensorsReader* reader,
 }
 
 // Packs a 4-stream HC mixer (attn_hyper_connection, mlp_hyper_connection, or final hyper_connection_mixer).
+template <typename Writer>
 bool emit_hc_mixer(const SafeTensorsReader* reader,
                    KeyTracker* tracker,
                    bool synthetic,
@@ -594,7 +677,7 @@ bool emit_hc_mixer(const SafeTensorsReader* reader,
                    bool emit_wdown_in_synthetic,
                    bool has_block_inject,
                    bool use_q8,
-                   NoCowFileWriter& writer,
+                   Writer& writer,
                    Sha256Hasher& model_sha,
                    uint64_t section_start_offset,
                    uint32_t& next_tid,
@@ -1028,6 +1111,672 @@ bool is_ignored_safetensors_key(const std::string& key) noexcept {
     return false;
 }
 
+class MemSectionWriter {
+public:
+    explicit MemSectionWriter(uint64_t base_offset, size_t reserve_bytes = 0)
+        : base_offset_(base_offset) {
+        if (reserve_bytes > 0) buf_.reserve(reserve_bytes);
+    }
+
+    uint64_t offset() const noexcept { return base_offset_ + buf_.size(); }
+
+    bool write_all(const void* data, size_t len, std::string* /*err*/) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        buf_.insert(buf_.end(), p, p + len);
+        return true;
+    }
+
+    const std::vector<uint8_t>& buffer() const noexcept { return buf_; }
+
+private:
+    uint64_t             base_offset_ = 0;
+    std::vector<uint8_t> buf_;
+};
+
+struct alignas(64) MtpBackupHeader {
+    char     magic[8];                  // "Q4MTPBAK"
+    uint32_t version;                   // 1
+    uint32_t header_crc32c;             // CRC32C of Q4kFileHeader
+    uint64_t dense_manifest_offset;
+    uint64_t dense_manifest_bytes;
+    uint64_t mtp_head_offset;
+    uint64_t mtp_head_bytes;
+    uint32_t payload_crc32c;            // CRC32C over (Q4kFileHeader || dense_manifest || mtp_head)
+    uint32_t reserved[3];
+};
+static_assert(sizeof(MtpBackupHeader) == 64u);
+
+bool pread_all_fd(int fd, uint64_t offset, void* dst, size_t len, std::string* err) {
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::pread(fd, p + done, len - done, static_cast<off_t>(offset + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (err) *err = std::string("pread failed: ") + std::strerror(errno);
+            return false;
+        }
+        if (n == 0) {
+            if (err) *err = "Unexpected EOF in pread";
+            return false;
+        }
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool pwrite_all_fd(int fd, uint64_t offset, const void* src, size_t len, std::string* err) {
+    const auto* p = static_cast<const uint8_t*>(src);
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::pwrite(fd, p + done, len - done, static_cast<off_t>(offset + done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (err) *err = std::string("pwrite failed: ") + std::strerror(errno);
+            return false;
+        }
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+int run_graft_mtp(const PackerCliOptions& opts) {
+    std::string err;
+
+    // 1. Refuse to overwrite an existing backup unless --force-backup is explicitly passed.
+    {
+        struct stat bak_st{};
+        if (!opts.force_backup && ::stat(opts.backup_out_path.c_str(), &bak_st) == 0) {
+            std::fprintf(stderr,
+                         "[q4_packer] Refusing to overwrite existing backup '%s' (pass --force-backup to overwrite)\n",
+                         opts.backup_out_path.c_str());
+            return 1;
+        }
+    }
+
+    // 2. Open target .q4k in-place (O_RDWR, preserving inode and FS_NOCOW_FL).
+    int fd = ::open(opts.target_q4k_path.c_str(), O_RDWR);
+    if (fd < 0) {
+        std::fprintf(stderr, "[q4_packer] Failed to open target .q4k '%s': %s\n",
+                     opts.target_q4k_path.c_str(), std::strerror(errno));
+        return 1;
+    }
+    auto close_fd = [&]() {
+        if (fd >= 0) { ::close(fd); fd = -1; }
+    };
+
+    struct stat tgt_st{};
+    if (::fstat(fd, &tgt_st) != 0) {
+        std::fprintf(stderr, "[q4_packer] fstat failed: %s\n", std::strerror(errno));
+        close_fd();
+        return 1;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(tgt_st.st_size);
+
+    bool ioctl_supported = false;
+    const bool nocow_before = check_fd_nocow(fd, &ioctl_supported, nullptr);
+
+    Q4kFileHeader orig_hdr{};
+    if (!pread_all_fd(fd, 0, &orig_hdr, sizeof(orig_hdr), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed reading Q4kFileHeader: %s\n", err.c_str());
+        close_fd();
+        return 1;
+    }
+    if (!has_valid_q4k_magic(orig_hdr)) {
+        std::fprintf(stderr, "[q4_packer] Invalid .q4k magic in '%s'\n", opts.target_q4k_path.c_str());
+        close_fd();
+        return 1;
+    }
+    const uint32_t orig_hdr_crc = crc32c_bytes(&orig_hdr, offsetof(Q4kFileHeader, header_crc32c));
+    if (orig_hdr_crc != orig_hdr.header_crc32c) {
+        std::fprintf(stderr, "[q4_packer] Target header_crc32c mismatch (hdr=0x%08x calc=0x%08x)\n",
+                     orig_hdr.header_crc32c, orig_hdr_crc);
+        close_fd();
+        return 1;
+    }
+    if ((orig_hdr.flags & Q4K_FLAG_HAS_MTP) == 0u || orig_hdr.mtp_head_bytes == 0ULL ||
+        orig_hdr.dense_manifest_bytes == 0ULL) {
+        std::fprintf(stderr, "[q4_packer] Target .q4k has no valid MTP_HEAD section\n");
+        close_fd();
+        return 1;
+    }
+
+    // 3. Read original dense_manifest and MTP_HEAD bytes.
+    std::vector<uint8_t> dm_bytes(static_cast<size_t>(orig_hdr.dense_manifest_bytes));
+    if (!pread_all_fd(fd, orig_hdr.dense_manifest_offset, dm_bytes.data(), dm_bytes.size(), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed reading dense_manifest: %s\n", err.c_str());
+        close_fd();
+        return 1;
+    }
+    std::vector<uint8_t> orig_mtp_bytes(static_cast<size_t>(orig_hdr.mtp_head_bytes));
+    if (!pread_all_fd(fd, orig_hdr.mtp_head_offset, orig_mtp_bytes.data(), orig_mtp_bytes.size(), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed reading original MTP_HEAD: %s\n", err.c_str());
+        close_fd();
+        return 1;
+    }
+
+    // 4. Write reversible compact backup BEFORE touching a single byte of target .q4k.
+    {
+        MtpBackupHeader bhdr{};
+        std::memcpy(bhdr.magic, "Q4MTPBAK", 8);
+        bhdr.version               = 1u;
+        bhdr.header_crc32c         = orig_hdr.header_crc32c;
+        bhdr.dense_manifest_offset = orig_hdr.dense_manifest_offset;
+        bhdr.dense_manifest_bytes  = orig_hdr.dense_manifest_bytes;
+        bhdr.mtp_head_offset       = orig_hdr.mtp_head_offset;
+        bhdr.mtp_head_bytes        = orig_hdr.mtp_head_bytes;
+        uint32_t pcrc = crc32c_init();
+        pcrc = crc32c_update(pcrc, &orig_hdr, sizeof(orig_hdr));
+        pcrc = crc32c_update(pcrc, dm_bytes.data(), dm_bytes.size());
+        pcrc = crc32c_update(pcrc, orig_mtp_bytes.data(), orig_mtp_bytes.size());
+        bhdr.payload_crc32c = crc32c_final(pcrc);
+
+        int bfd = ::open(opts.backup_out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (bfd < 0) {
+            std::fprintf(stderr, "[q4_packer] Failed creating backup '%s': %s\n",
+                         opts.backup_out_path.c_str(), std::strerror(errno));
+            close_fd();
+            return 1;
+        }
+        uint64_t boff = 0;
+        bool bok = pwrite_all_fd(bfd, boff, &bhdr, sizeof(bhdr), &err);
+        boff += sizeof(bhdr);
+        if (bok) { bok = pwrite_all_fd(bfd, boff, &orig_hdr, sizeof(orig_hdr), &err); boff += sizeof(orig_hdr); }
+        if (bok) { bok = pwrite_all_fd(bfd, boff, dm_bytes.data(), dm_bytes.size(), &err); boff += dm_bytes.size(); }
+        if (bok) { bok = pwrite_all_fd(bfd, boff, orig_mtp_bytes.data(), orig_mtp_bytes.size(), &err); boff += orig_mtp_bytes.size(); }
+        if (bok && ::fsync(bfd) != 0) {
+            err = std::string("fsync backup failed: ") + std::strerror(errno);
+            bok = false;
+        }
+        ::close(bfd);
+        if (!bok) {
+            std::fprintf(stderr, "[q4_packer] Failed writing backup '%s': %s\n",
+                         opts.backup_out_path.c_str(), err.c_str());
+            close_fd();
+            return 1;
+        }
+        std::printf("[q4_packer] Saved reversible MTP backup: %s (%.2f MiB, payload_crc=0x%08x)\n",
+                    opts.backup_out_path.c_str(),
+                    static_cast<double>(boff) / (1024.0 * 1024.0),
+                    bhdr.payload_crc32c);
+        std::fflush(stdout);
+    }
+    // Free original MTP bytes RAM before packing new MTP_HEAD.
+    orig_mtp_bytes.clear();
+    orig_mtp_bytes.shrink_to_fit();
+
+    // 5. Locate existing MTP_HEAD descriptors in dense_manifest.
+    const size_t total_dm_slots = dm_bytes.size() / sizeof(Q4kDenseTensorDesc);
+    auto* dm_descs = reinterpret_cast<Q4kDenseTensorDesc*>(dm_bytes.data());
+    std::vector<size_t> orig_mtp_indices;
+    for (size_t i = 0; i < total_dm_slots; ++i) {
+        if (dm_descs[i].byte_size == 0ULL && dm_descs[i].dim0 == 0u) break;
+        if (dm_descs[i].residency == static_cast<uint8_t>(Q4kDenseResidency::MTP_HEAD)) {
+            orig_mtp_indices.push_back(i);
+        }
+    }
+    if (orig_mtp_indices.empty()) {
+        std::fprintf(stderr, "[q4_packer] No MTP_HEAD descriptors found in dense_manifest\n");
+        close_fd();
+        return 1;
+    }
+    uint32_t next_tid = dm_descs[orig_mtp_indices.front()].tensor_id;
+
+    // 6. Open staged 1207 mtp.* safetensors shards (partial shard directory supported).
+    SafeTensorsReader reader;
+    if (!reader.open(opts.graft_mtp_dir, &err, /*allow_partial_shards=*/true)) {
+        std::fprintf(stderr, "[q4_packer] Failed to open --graft-mtp '%s': %s\n",
+                     opts.graft_mtp_dir.c_str(), err.c_str());
+        close_fd();
+        return 1;
+    }
+    if (!reader.has_tensor("mtp.pre_fc_norm_embedding.weight")) {
+        std::fprintf(stderr, "[q4_packer] Missing mtp.pre_fc_norm_embedding.weight in '%s'\n",
+                     opts.graft_mtp_dir.c_str());
+        close_fd();
+        return 1;
+    }
+    std::printf("[q4_packer] Graft MTP: indexed %zu tensors from %s (threads=%u, slab_mse_clip=%d)\n",
+                reader.tensor_count(), opts.graft_mtp_dir.c_str(),
+                opts.threads, opts.slab_mse_clip ? 1 : 0);
+    std::fflush(stdout);
+
+    // 7. Pack ONLY Section 4 MTP_HEAD into memory using exact Dense8_4o6 layout.
+    MemSectionWriter mwriter(orig_hdr.mtp_head_offset, static_cast<size_t>(orig_hdr.mtp_head_bytes));
+    Sha256Hasher dummy_sha;
+    KeyTracker tracker;
+    std::vector<Q4kDenseTensorDesc> new_mtp_descs;
+    new_mtp_descs.reserve(orig_mtp_indices.size());
+
+    constexpr uint16_t kMtpLid = 40u;
+    const uint64_t mseed = opts.seed ^ 0x4D545000ULL;
+    const std::string ml = "mtp.layers.0";
+
+    if (!emit_fp32_tensor(&reader, &tracker, false, true, false,
+                          mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                          kMtpLid, 0u, Q4kDenseResidency::MTP_HEAD,
+                          "mtp.pre_fc_norm_embedding.weight", "",
+                          kHiddenDim, 1u, 1u, mseed ^ 1ULL, new_mtp_descs, &err) ||
+        !emit_fp32_tensor(&reader, &tracker, false, true, false,
+                          mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                          kMtpLid, 1u, Q4kDenseResidency::MTP_HEAD,
+                          "mtp.pre_fc_norm_hidden.weight", "",
+                          8192u, 1u, 1u, mseed ^ 2ULL, new_mtp_descs, &err) ||
+        !emit_nvfp4_matrix(&reader, &tracker, false, true, false,
+                           mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                           kMtpLid, 2u, 3u, Q4kDenseResidency::MTP_HEAD,
+                           "mtp.fc_embedding.weight", "",
+                           kHiddenDim, kHiddenDim, mseed ^ 3ULL, new_mtp_descs, &err) ||
+        !emit_nvfp4_matrix(&reader, &tracker, false, true, false,
+                           mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                           kMtpLid, 4u, 5u, Q4kDenseResidency::MTP_HEAD,
+                           "mtp.fc_hidden.weight", "",
+                           kHiddenDim, kHiddenDim, mseed ^ 4ULL, new_mtp_descs, &err) ||
+        !emit_hc_mixer(&reader, &tracker, false, true, false, false, false,
+                       mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                       kMtpLid, 10u, Q4kDenseResidency::MTP_HEAD,
+                       "mtp.hyper_connection_mixer", "",
+                       mseed ^ 0x10ULL, new_mtp_descs, &err) ||
+        !emit_hc_mixer(&reader, &tracker, false, true, false, true, false,
+                       mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                       kMtpLid, 20u, Q4kDenseResidency::MTP_HEAD,
+                       ml + ".attn_hyper_connection", "",
+                       mseed ^ 0x20ULL, new_mtp_descs, &err) ||
+        !emit_hc_mixer(&reader, &tracker, false, true, false, true, false,
+                       mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                       kMtpLid, 30u, Q4kDenseResidency::MTP_HEAD,
+                       ml + ".mlp_hyper_connection", "",
+                       mseed ^ 0x30ULL, new_mtp_descs, &err) ||
+        !emit_nvfp4_matrix(&reader, &tracker, false, true, false,
+                           mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                           kMtpLid, 40u, 41u, Q4kDenseResidency::MTP_HEAD,
+                           ml + ".self_attn.q_proj.weight", "",
+                           8192u, kHiddenDim, mseed ^ 0x41ULL, new_mtp_descs, &err) ||
+        !emit_nvfp4_matrix(&reader, &tracker, false, true, false,
+                           mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                           kMtpLid, 42u, 43u, Q4kDenseResidency::MTP_HEAD,
+                           ml + ".self_attn.k_proj.weight", "",
+                           512u, kHiddenDim, mseed ^ 0x42ULL, new_mtp_descs, &err) ||
+        !emit_nvfp4_matrix(&reader, &tracker, false, true, false,
+                           mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                           kMtpLid, 44u, 45u, Q4kDenseResidency::MTP_HEAD,
+                           ml + ".self_attn.v_proj.weight", "",
+                           512u, kHiddenDim, mseed ^ 0x43ULL, new_mtp_descs, &err) ||
+        !emit_nvfp4_matrix(&reader, &tracker, false, true, false,
+                           mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                           kMtpLid, 46u, 47u, Q4kDenseResidency::MTP_HEAD,
+                           ml + ".self_attn.o_proj.weight", "",
+                           kHiddenDim, 4096u, mseed ^ 0x44ULL, new_mtp_descs, &err) ||
+        !emit_nvfp4_matrix(&reader, &tracker, false, true, false,
+                           mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                           kMtpLid, 48u, 49u, Q4kDenseResidency::MTP_HEAD,
+                           ml + ".self_attn.indexer.index_qk_proj.weight", "",
+                           640u, kHiddenDim, mseed ^ 0x45ULL, new_mtp_descs, &err) ||
+        !emit_fp32_tensor(&reader, &tracker, false, true, false,
+                          mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                          kMtpLid, 50u, Q4kDenseResidency::MTP_HEAD,
+                          ml + ".self_attn.q_norm.weight", "",
+                          kQsaHeadDim, 1u, 1u, mseed ^ 0x46ULL, new_mtp_descs, &err) ||
+        !emit_fp32_tensor(&reader, &tracker, false, true, false,
+                          mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                          kMtpLid, 51u, Q4kDenseResidency::MTP_HEAD,
+                          ml + ".self_attn.k_norm.weight", "",
+                          kQsaHeadDim, 1u, 1u, mseed ^ 0x47ULL, new_mtp_descs, &err) ||
+        !emit_fp32_tensor(&reader, &tracker, false, true, false,
+                          mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                          kMtpLid, 52u, Q4kDenseResidency::MTP_HEAD,
+                          ml + ".self_attn.indexer.q_layernorm.weight", "",
+                          kIndexerHeadDim, 1u, 1u, mseed ^ 0x48ULL, new_mtp_descs, &err) ||
+        !emit_fp32_tensor(&reader, &tracker, false, true, false,
+                          mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                          kMtpLid, 53u, Q4kDenseResidency::MTP_HEAD,
+                          ml + ".self_attn.indexer.k_layernorm.weight", "",
+                          kIndexerHeadDim, 1u, 1u, mseed ^ 0x49ULL, new_mtp_descs, &err) ||
+        !emit_fp16_tensor(&reader, &tracker, false, true, false,
+                          mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                          kMtpLid, 60u, Q4kDenseResidency::MTP_HEAD,
+                          ml + ".mlp.gate.weight", "",
+                          kExpertsPerLayer, kHiddenDim, 1u, mseed ^ 0x60ULL, new_mtp_descs, &err) ||
+        !emit_nvfp4_matrix(&reader, &tracker, false, true, false,
+                           mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                           kMtpLid, 61u, 62u, Q4kDenseResidency::MTP_HEAD,
+                           ml + ".mlp.shared_expert.gate_proj.weight", "",
+                           kMoeInterDim, kHiddenDim, mseed ^ 0x61ULL, new_mtp_descs, &err) ||
+        !emit_nvfp4_matrix(&reader, &tracker, false, true, false,
+                           mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                           kMtpLid, 63u, 64u, Q4kDenseResidency::MTP_HEAD,
+                           ml + ".mlp.shared_expert.up_proj.weight", "",
+                           kMoeInterDim, kHiddenDim, mseed ^ 0x62ULL, new_mtp_descs, &err) ||
+        !emit_nvfp4_matrix(&reader, &tracker, false, true, false,
+                           mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                           kMtpLid, 65u, 66u, Q4kDenseResidency::MTP_HEAD,
+                           ml + ".mlp.shared_expert.down_proj.weight", "",
+                           kHiddenDim, kMoeInterDim, mseed ^ 0x63ULL, new_mtp_descs, &err) ||
+        !emit_fp32_tensor(&reader, &tracker, false, true, false,
+                          mwriter, dummy_sha, orig_hdr.mtp_head_offset, next_tid,
+                          kMtpLid, 67u, Q4kDenseResidency::MTP_HEAD,
+                          ml + ".mlp.shared_expert_gate.weight", "",
+                          1u, kHiddenDim, 1u, mseed ^ 0x64ULL, new_mtp_descs, &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed packing grafted MTP dense weights: %s\n", err.c_str());
+        close_fd();
+        return 1;
+    }
+
+    const SafeTensorMeta* mtp_gu = reader.find_tensor(ml + ".mlp.experts.gate_up_proj");
+    const SafeTensorMeta* mtp_dn = reader.find_tensor(ml + ".mlp.experts.down_proj");
+    if (!mtp_gu || !mtp_dn) {
+        std::fprintf(stderr, "[q4_packer] Missing mandatory MTP 3D expert tensors (%s.mlp.experts.*)\n", ml.c_str());
+        close_fd();
+        return 1;
+    }
+
+    if (!align_section_offset(mwriter, dummy_sha, orig_hdr.mtp_head_offset, kPageAlignBytes, &err)) {
+        std::fprintf(stderr, "[q4_packer] Align MTP experts failed: %s\n", err.c_str());
+        close_fd();
+        return 1;
+    }
+    const uint64_t mtp_exp_rel_off = mwriter.offset() - orig_hdr.mtp_head_offset;
+    uint32_t mtp_exp_crc = crc32c_init();
+    const uint32_t mtp_num_exp = static_cast<uint32_t>(mtp_gu->shape[0]);
+    const uint32_t nthreads = std::max(1u, std::min(opts.threads, 16u));
+
+    struct GraftWorker {
+        std::unique_ptr<Q4Nvfp4ExpertSlot> slot_4p5 = std::make_unique<Q4Nvfp4ExpertSlot>();
+        std::vector<float> gate_f32;
+        std::vector<float> up_f32;
+        std::vector<float> down_f32;
+        uint32_t           crc = 0;
+        bool               ok = false;
+        std::string        err;
+    };
+    std::vector<GraftWorker> workers(nthreads);
+
+    for (uint32_t e_base = 0; e_base < mtp_num_exp; e_base += nthreads) {
+        const uint32_t batch = std::min(nthreads, mtp_num_exp - e_base);
+        auto run_mtp = [&](uint32_t ti) {
+            const uint32_t e = e_base + ti;
+            GraftWorker& ws = workers[ti];
+            ws.ok = false;
+            ws.err.clear();
+            ws.crc = 0;
+            if (!load_fused_3d_expert_f32(reader, *mtp_gu, *mtp_dn, e,
+                                          ws.gate_f32, ws.up_f32, ws.down_f32, &ws.err)) {
+                return;
+            }
+            Q4Error perr = pack_nvfp4_expert_slot(ws.gate_f32.data(), ws.up_f32.data(),
+                                                  ws.down_f32.data(), *ws.slot_4p5, &ws.crc, opts.slab_mse_clip);
+            if (perr != Q4Error::OK) {
+                ws.err = "pack_nvfp4_expert_slot failed on MTP expert";
+                return;
+            }
+            ws.ok = true;
+        };
+        if (batch == 1u) {
+            run_mtp(0);
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(batch);
+            for (uint32_t ti = 0; ti < batch; ++ti) ths.emplace_back(run_mtp, ti);
+            for (auto& th : ths) th.join();
+        }
+        for (uint32_t ti = 0; ti < batch; ++ti) {
+            GraftWorker& ws = workers[ti];
+            if (!ws.ok) {
+                std::fprintf(stderr, "[q4_packer] Failed packing grafted MTP expert E%u: %s\n",
+                             e_base + ti, ws.err.c_str());
+                close_fd();
+                return 1;
+            }
+            mtp_exp_crc = crc32c_update(mtp_exp_crc, ws.slot_4p5.get(), sizeof(Q4Nvfp4ExpertSlot));
+            mwriter.write_all(ws.slot_4p5.get(), sizeof(Q4Nvfp4ExpertSlot), &err);
+        }
+    }
+
+    Q4kDenseTensorDesc mtp_exp_desc{};
+    mtp_exp_desc.tensor_id          = next_tid++;
+    mtp_exp_desc.layer_id           = kMtpLid;
+    mtp_exp_desc.sub_idx            = 70u;
+    mtp_exp_desc.dtype              = static_cast<uint8_t>(Q4kDenseDtype::NVFP4_NIB);
+    mtp_exp_desc.residency          = static_cast<uint8_t>(Q4kDenseResidency::MTP_HEAD);
+    mtp_exp_desc.dim0               = mtp_num_exp;
+    mtp_exp_desc.dim1               = kSlot4p5Bytes;
+    mtp_exp_desc.dim2               = 1u;
+    mtp_exp_desc.section_rel_offset = mtp_exp_rel_off;
+    mtp_exp_desc.byte_size          = static_cast<uint64_t>(mtp_num_exp) * sizeof(Q4Nvfp4ExpertSlot);
+    mtp_exp_desc.crc32c             = crc32c_final(mtp_exp_crc);
+    new_mtp_descs.push_back(mtp_exp_desc);
+
+    if (!pad_section_4k_hashed(mwriter, dummy_sha, &err)) {
+        std::fprintf(stderr, "[q4_packer] Pad grafted MTP_HEAD failed: %s\n", err.c_str());
+        close_fd();
+        return 1;
+    }
+
+    // 8. Strict layout assertion against original MTP_HEAD descriptors and byte size.
+    const std::vector<uint8_t>& new_mtp_buf = mwriter.buffer();
+    if (new_mtp_buf.size() != orig_hdr.mtp_head_bytes) {
+        std::fprintf(stderr, "[q4_packer] Graft MTP size mismatch: new=%zu != orig=%llu\n",
+                     new_mtp_buf.size(), static_cast<unsigned long long>(orig_hdr.mtp_head_bytes));
+        close_fd();
+        return 1;
+    }
+    if (new_mtp_descs.size() != orig_mtp_indices.size()) {
+        std::fprintf(stderr, "[q4_packer] Graft MTP descriptor count mismatch: new=%zu != orig=%zu\n",
+                     new_mtp_descs.size(), orig_mtp_indices.size());
+        close_fd();
+        return 1;
+    }
+    for (size_t i = 0; i < orig_mtp_indices.size(); ++i) {
+        const Q4kDenseTensorDesc& od = dm_descs[orig_mtp_indices[i]];
+        const Q4kDenseTensorDesc& nd = new_mtp_descs[i];
+        if (od.tensor_id != nd.tensor_id || od.layer_id != nd.layer_id ||
+            od.sub_idx != nd.sub_idx || od.dtype != nd.dtype || od.residency != nd.residency ||
+            od.dim0 != nd.dim0 || od.dim1 != nd.dim1 || od.dim2 != nd.dim2 ||
+            od.section_rel_offset != nd.section_rel_offset || od.byte_size != nd.byte_size) {
+            std::fprintf(stderr,
+                         "[q4_packer] Graft MTP descriptor %zu layout mismatch (orig tid=%u sub=%u off=%llu sz=%llu vs new tid=%u sub=%u off=%llu sz=%llu)\n",
+                         i, od.tensor_id, od.sub_idx,
+                         static_cast<unsigned long long>(od.section_rel_offset),
+                         static_cast<unsigned long long>(od.byte_size),
+                         nd.tensor_id, nd.sub_idx,
+                         static_cast<unsigned long long>(nd.section_rel_offset),
+                         static_cast<unsigned long long>(nd.byte_size));
+            close_fd();
+            return 1;
+        }
+        dm_descs[orig_mtp_indices[i]] = nd;
+    }
+
+    // 9. Patch ONLY Section 4 (MTP_HEAD) and Section 2 (dense_manifest) in-place.
+    if (!pwrite_all_fd(fd, orig_hdr.mtp_head_offset, new_mtp_buf.data(), new_mtp_buf.size(), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed writing grafted MTP_HEAD: %s\n", err.c_str());
+        close_fd();
+        return 1;
+    }
+    if (!pwrite_all_fd(fd, orig_hdr.dense_manifest_offset, dm_bytes.data(), dm_bytes.size(), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed writing updated dense_manifest: %s\n", err.c_str());
+        close_fd();
+        return 1;
+    }
+    if (::fdatasync(fd) != 0) {
+        std::fprintf(stderr, "[q4_packer] fdatasync failed: %s\n", std::strerror(errno));
+        close_fd();
+        return 1;
+    }
+    ::posix_fadvise(fd, static_cast<off_t>(orig_hdr.mtp_head_offset),
+                    static_cast<off_t>(new_mtp_buf.size()), POSIX_FADV_DONTNEED);
+
+    // 10. Refresh model_sha256 over Sections 3..7 via O_DIRECT streaming reads (0 page-cache growth).
+    Q4kFileHeader new_hdr = orig_hdr;
+    if ((new_hdr.flags & Q4K_FLAG_HAS_SHA256) != 0u) {
+        std::printf("[q4_packer] Recomputing model_sha256 over Sections 3..7 (O_DIRECT)...\n");
+        std::fflush(stdout);
+        DirectFileReader dreader;
+        if (!dreader.open(opts.target_q4k_path, &err)) {
+            std::fprintf(stderr, "[q4_packer] DirectFileReader open failed: %s\n", err.c_str());
+            close_fd();
+            return 1;
+        }
+        constexpr size_t kChunkBytes = 4ULL * 1024ULL * 1024ULL;
+        AlignedBuffer chunk;
+        if (!chunk.allocate(kChunkBytes, kPage4K)) {
+            std::fprintf(stderr, "[q4_packer] SHA chunk alloc failed\n");
+            close_fd();
+            return 1;
+        }
+        Sha256Hasher sha;
+        uint64_t off = new_hdr.pinned_static_offset;
+        while (off < file_size) {
+            const size_t take = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, file_size - off));
+            if (!dreader.pread_aligned(off, chunk.data(), take, &err)) {
+                std::fprintf(stderr, "[q4_packer] O_DIRECT SHA read failed at 0x%llx: %s\n",
+                             static_cast<unsigned long long>(off), err.c_str());
+                close_fd();
+                return 1;
+            }
+            sha.update(chunk.data(), take);
+            off += take;
+        }
+        sha.finalize(new_hdr.model_sha256);
+    }
+
+    new_hdr.header_crc32c = crc32c_bytes(&new_hdr, offsetof(Q4kFileHeader, header_crc32c));
+    if (!pwrite_all_fd(fd, 0, &new_hdr, sizeof(new_hdr), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed writing updated Q4kFileHeader: %s\n", err.c_str());
+        close_fd();
+        return 1;
+    }
+    if (::fsync(fd) != 0) {
+        std::fprintf(stderr, "[q4_packer] fsync failed: %s\n", std::strerror(errno));
+        close_fd();
+        return 1;
+    }
+    const bool nocow_after = check_fd_nocow(fd, &ioctl_supported, nullptr);
+    close_fd();
+
+    std::printf("[q4_packer] GRAFT MTP SUCCESS: %s\n"
+                "  mtp_tensors=%zu mtp_bytes=%llu B (%.2f MiB) nocow=%d->%d\n"
+                "  old_model_sha256=%s\n"
+                "  new_model_sha256=%s\n",
+                opts.target_q4k_path.c_str(),
+                new_mtp_descs.size(),
+                static_cast<unsigned long long>(new_mtp_buf.size()),
+                static_cast<double>(new_mtp_buf.size()) / (1024.0 * 1024.0),
+                nocow_before ? 1 : 0, nocow_after ? 1 : 0,
+                sha256_to_hex(orig_hdr.model_sha256).c_str(),
+                sha256_to_hex(new_hdr.model_sha256).c_str());
+    return 0;
+}
+
+int run_restore_mtp(const PackerCliOptions& opts) {
+    std::string err;
+
+    int bfd = ::open(opts.restore_mtp_path.c_str(), O_RDONLY);
+    if (bfd < 0) {
+        std::fprintf(stderr, "[q4_packer] Failed to open backup '%s': %s\n",
+                     opts.restore_mtp_path.c_str(), std::strerror(errno));
+        return 1;
+    }
+    auto close_bfd = [&]() {
+        if (bfd >= 0) { ::close(bfd); bfd = -1; }
+    };
+
+    MtpBackupHeader bhdr{};
+    if (!pread_all_fd(bfd, 0, &bhdr, sizeof(bhdr), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed reading backup header: %s\n", err.c_str());
+        close_bfd();
+        return 1;
+    }
+    if (std::memcmp(bhdr.magic, "Q4MTPBAK", 8) != 0 || bhdr.version != 1u) {
+        std::fprintf(stderr, "[q4_packer] Invalid backup magic/version in '%s'\n",
+                     opts.restore_mtp_path.c_str());
+        close_bfd();
+        return 1;
+    }
+
+    Q4kFileHeader orig_hdr{};
+    std::vector<uint8_t> dm_bytes(static_cast<size_t>(bhdr.dense_manifest_bytes));
+    std::vector<uint8_t> orig_mtp_bytes(static_cast<size_t>(bhdr.mtp_head_bytes));
+    uint64_t boff = sizeof(bhdr);
+    if (!pread_all_fd(bfd, boff, &orig_hdr, sizeof(orig_hdr), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed reading backup Q4kFileHeader: %s\n", err.c_str());
+        close_bfd();
+        return 1;
+    }
+    boff += sizeof(orig_hdr);
+    if (!pread_all_fd(bfd, boff, dm_bytes.data(), dm_bytes.size(), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed reading backup dense_manifest: %s\n", err.c_str());
+        close_bfd();
+        return 1;
+    }
+    boff += dm_bytes.size();
+    if (!pread_all_fd(bfd, boff, orig_mtp_bytes.data(), orig_mtp_bytes.size(), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed reading backup MTP_HEAD: %s\n", err.c_str());
+        close_bfd();
+        return 1;
+    }
+    close_bfd();
+
+    uint32_t pcrc = crc32c_init();
+    pcrc = crc32c_update(pcrc, &orig_hdr, sizeof(orig_hdr));
+    pcrc = crc32c_update(pcrc, dm_bytes.data(), dm_bytes.size());
+    pcrc = crc32c_update(pcrc, orig_mtp_bytes.data(), orig_mtp_bytes.size());
+    pcrc = crc32c_final(pcrc);
+    if (pcrc != bhdr.payload_crc32c) {
+        std::fprintf(stderr, "[q4_packer] Backup payload CRC mismatch (hdr=0x%08x calc=0x%08x)\n",
+                     bhdr.payload_crc32c, pcrc);
+        return 1;
+    }
+
+    int fd = ::open(opts.target_q4k_path.c_str(), O_RDWR);
+    if (fd < 0) {
+        std::fprintf(stderr, "[q4_packer] Failed to open target .q4k '%s': %s\n",
+                     opts.target_q4k_path.c_str(), std::strerror(errno));
+        return 1;
+    }
+    auto close_fd = [&]() {
+        if (fd >= 0) { ::close(fd); fd = -1; }
+    };
+
+    Q4kFileHeader cur_hdr{};
+    if (!pread_all_fd(fd, 0, &cur_hdr, sizeof(cur_hdr), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed reading target header: %s\n", err.c_str());
+        close_fd();
+        return 1;
+    }
+    if (cur_hdr.mtp_head_offset != orig_hdr.mtp_head_offset ||
+        cur_hdr.mtp_head_bytes != orig_hdr.mtp_head_bytes ||
+        cur_hdr.dense_manifest_offset != orig_hdr.dense_manifest_offset ||
+        cur_hdr.dense_manifest_bytes != orig_hdr.dense_manifest_bytes ||
+        std::memcmp(cur_hdr.engram_sha256, orig_hdr.engram_sha256, 32) != 0) {
+        std::fprintf(stderr, "[q4_packer] Backup does not match target .q4k layout/engram_sha256\n");
+        close_fd();
+        return 1;
+    }
+
+    if (!pwrite_all_fd(fd, orig_hdr.mtp_head_offset, orig_mtp_bytes.data(), orig_mtp_bytes.size(), &err) ||
+        !pwrite_all_fd(fd, orig_hdr.dense_manifest_offset, dm_bytes.data(), dm_bytes.size(), &err) ||
+        !pwrite_all_fd(fd, 0, &orig_hdr, sizeof(orig_hdr), &err)) {
+        std::fprintf(stderr, "[q4_packer] Failed restoring backup to target .q4k: %s\n", err.c_str());
+        close_fd();
+        return 1;
+    }
+    if (::fsync(fd) != 0) {
+        std::fprintf(stderr, "[q4_packer] fsync failed: %s\n", std::strerror(errno));
+        close_fd();
+        return 1;
+    }
+    ::posix_fadvise(fd, static_cast<off_t>(orig_hdr.mtp_head_offset),
+                    static_cast<off_t>(orig_mtp_bytes.size()), POSIX_FADV_DONTNEED);
+    const bool nocow = check_fd_nocow(fd, nullptr, nullptr);
+    close_fd();
+
+    std::printf("[q4_packer] RESTORE MTP SUCCESS: %s <- %s (nocow=%d, model_sha256=%s)\n",
+                opts.target_q4k_path.c_str(), opts.restore_mtp_path.c_str(),
+                nocow ? 1 : 0, sha256_to_hex(orig_hdr.model_sha256).c_str());
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1035,6 +1784,12 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, opts)) {
         print_usage(argv[0]);
         return 1;
+    }
+    if (!opts.graft_mtp_dir.empty()) {
+        return run_graft_mtp(opts);
+    }
+    if (!opts.restore_mtp_path.empty()) {
+        return run_restore_mtp(opts);
     }
 
     const MemorySnapshot mem_before = sample_memory_snapshot();

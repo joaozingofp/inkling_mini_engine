@@ -1,0 +1,327 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// ============================================================================
+// Phase 2A Slice 4A: Cold-Slab Q3_SYM_E4M3 Coop-LDS WMMA GEMM (RDNA 3 Wave32)
+//
+// HQ-2 BOUNDARY INVARIANT:
+//   Strictly for reading cold Q3_SYM_E4M3 (format_id == 1) experts streamed
+//   into a TRANSIENT prefill staging ring during Phase 2A prefill.
+//   Q3_SYM_E4M3 slots are NEVER entered into decode ERT VRAM slots!
+//
+//   - Bank-conflict-free STRIDE_U32=18, E_lds aliased into B_lds -> 9.00 KiB (M=64) / 6.75 KiB (M=32) LDS.
+//   - SPEC_M_TILE = 64 (2x2 waves, 4 accs/wave, <= 112 VGPR, 8 waves)
+//   - SPEC_M_TILE = 32 (1x4 waves, 2 accs/wave, <= 80 VGPR, 12+ waves)
+//   - Fused FLAG_GATHER_X & FLAG_SCATTER_ADD (0 atomics).
+//   - Exact zero-preserving dyadic codebook {0.0, 0.25, 0.5625, 1.0} with canonical +0.0.
+// ============================================================================
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_M_TILE = 64u;
+
+#define PREFILL_ACT_NONE    0u
+#define PREFILL_ACT_SILU    1u
+#define PREFILL_ACT_SIGMOID 2u
+
+#define PREFILL_WMMA_FLAG_X_IS_FP32   (1u << 0)
+#define PREFILL_WMMA_FLAG_OUT_IS_FP16 (1u << 1)
+#define PREFILL_WMMA_FLAG_ACCUM_ADD   (1u << 2)
+#define PREFILL_WMMA_FLAG_GATHER_X    (1u << 3)
+#define PREFILL_WMMA_FLAG_SCATTER_ADD (1u << 4)
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO { uvec4   data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO  { vec4    data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32RO   { uint    data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer U16RO   { uint16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1)  readonly buffer U8RO    { uint8_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer F32RO   { float   data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer          F32RW   { float     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  buffer          F16RW   { float16_t data[]; };
+
+// Exact mirror of qwen4::PcPrefillWmma (80 B, push_constants_2a.h)
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t w_quant_addr;
+    uint64_t w_qhi_addr;
+    uint64_t w_scl_addr;
+    uint64_t y_addr;
+    uint     m_dim;
+    uint     n_dim;
+    uint     k_dim;
+    float    output_scale;
+    uint     act_mode;
+    uint     flags;
+    uint64_t tok_ids_addr;
+    uint64_t weights_addr;
+} pc;
+
+#define TILE_N 64u
+#define TILE_K 32u
+#define STRIDE_U32 18u
+
+shared uint A_lds[SPEC_M_TILE * STRIDE_U32];
+shared uint B_lds[TILE_N * STRIDE_U32];
+
+const float16_t kQ3MagDiv16[4] = float16_t[4](
+    float16_t(0.0),
+    float16_t(0.015625),
+    float16_t(0.03515625),
+    float16_t(0.0625)
+);
+
+f16vec2 unpack_1_e4m3_scale_x16_f16v2(uint b) {
+    uint mag = b & 0x7Fu;
+    uint h = (mag == 0x7Fu) ? 0u : (mag << 7u);
+    return unpackFloat2x16(h | (h << 16u)) * f16vec2(float16_t(4096.0));
+}
+
+f16vec2 unpack_2_q3_div16(uint qlo_nibble, uint qhi_2bits) {
+    uint m0 = qlo_nibble & 3u;
+    uint m1 = (qlo_nibble >> 2u) & 3u;
+    float16_t v0 = kQ3MagDiv16[m0];
+    float16_t v1 = kQ3MagDiv16[m1];
+    if (m0 != 0u && ((qhi_2bits & 1u) != 0u)) v0 = -v0;
+    if (m1 != 0u && ((qhi_2bits & 2u) != 0u)) v1 = -v1;
+    return f16vec2(v0, v1);
+}
+
+uvec4 load_x8_as_f16_uvec4(uint src_row, bool valid, uint k0_elem, uint c4, bool x_is_f32) {
+    if (!valid) return uvec4(0u);
+    if (x_is_f32) {
+        Vec4RO x32 = Vec4RO(pc.x_addr);
+        uint base4 = (src_row * pc.k_dim + k0_elem) >> 2u;
+        vec4 v0 = x32.data[base4 + c4 * 2u + 0u];
+        vec4 v1 = x32.data[base4 + c4 * 2u + 1u];
+        return uvec4(
+            packFloat2x16(f16vec2(float16_t(v0.x), float16_t(v0.y))),
+            packFloat2x16(f16vec2(float16_t(v0.z), float16_t(v0.w))),
+            packFloat2x16(f16vec2(float16_t(v1.x), float16_t(v1.y))),
+            packFloat2x16(f16vec2(float16_t(v1.z), float16_t(v1.w)))
+        );
+    }
+    Uvec4RO x16 = Uvec4RO(pc.x_addr);
+    return x16.data[src_row * (pc.k_dim >> 3u) + (k0_elem >> 3u) + c4];
+}
+
+float apply_act(float v, uint mode) {
+    if (mode == PREFILL_ACT_SILU) {
+        return v / (1.0 + exp(-v));
+    } else if (mode == PREFILL_ACT_SIGMOID) {
+        return 1.0 / (1.0 + exp(-v));
+    }
+    return v;
+}
+
+void store_subtile_epilogue(uint e_base, uint lane, uint m_base, uint n_base,
+                            uint act_mode, bool out_f16, bool accum_add, bool scatter_add) {
+    subgroupMemoryBarrierShared();
+    F32RW y32 = F32RW(pc.y_addr);
+    F16RW y16 = F16RW(pc.y_addr);
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane + e * 32u;
+        uint gm  = m_base + (idx >> 4u);
+        uint gn  = n_base + (idx & 15u);
+        if (gm < pc.m_dim && gn < pc.n_dim) {
+            float val = apply_act(uintBitsToFloat(B_lds[e_base + idx]), act_mode);
+            if (scatter_add) {
+                uint dst_gm = U32RO(pc.tok_ids_addr).data[gm];
+                float w_gm  = F32RO(pc.weights_addr).data[gm];
+                uint y_idx  = dst_gm * pc.n_dim + gn;
+                y32.data[y_idx] = fma(w_gm, val, y32.data[y_idx]);
+            } else {
+                uint y_idx = gm * pc.n_dim + gn;
+                if (out_f16) {
+                    if (accum_add) val += float(y16.data[y_idx]);
+                    y16.data[y_idx] = float16_t(val);
+                } else {
+                    if (accum_add) val += y32.data[y_idx];
+                    y32.data[y_idx] = val;
+                }
+            }
+        }
+    }
+    subgroupMemoryBarrierShared();
+}
+
+void main() {
+    uint tile_n  = gl_WorkGroupID.x;
+    uint tile_m  = gl_WorkGroupID.y;
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5u;
+    uint lane    = tid & 31u;
+
+    uint m_wg = tile_m * SPEC_M_TILE;
+    uint n_wg = tile_n * TILE_N;
+
+    bool x_is_f32    = (pc.flags & PREFILL_WMMA_FLAG_X_IS_FP32)   != 0u;
+    bool out_f16     = (pc.flags & PREFILL_WMMA_FLAG_OUT_IS_FP16) != 0u;
+    bool accum_add   = (pc.flags & PREFILL_WMMA_FLAG_ACCUM_ADD)   != 0u;
+    bool gather_x    = (pc.flags & PREFILL_WMMA_FLAG_GATHER_X)    != 0u;
+    bool scatter_add = (pc.flags & PREFILL_WMMA_FLAG_SCATTER_ADD) != 0u;
+
+    U32RO wqlo = U32RO(pc.w_quant_addr);
+    U16RO wqhi = U16RO(pc.w_qhi_addr);
+    U8RO  wscl = U8RO(pc.w_scl_addr);
+    uint k_blk16 = pc.k_dim >> 4u;
+
+    uint a_r0 = tid >> 2u;
+    uint a_r1 = a_r0 + 32u;
+    uint a_c4 = tid & 3u;
+    uint gm0  = m_wg + a_r0;
+    uint gm1  = m_wg + a_r1;
+    bool v0   = (gm0 < pc.m_dim);
+    bool v1   = (SPEC_M_TILE == 64u) && (gm1 < pc.m_dim);
+    uint src_gm0 = (gather_x && v0) ? U32RO(pc.tok_ids_addr).data[gm0] : gm0;
+    uint src_gm1 = (gather_x && v1) ? U32RO(pc.tok_ids_addr).data[gm1] : gm1;
+
+    uint b_r  = tid >> 1u;
+    uint b_hk = tid & 1u;
+    uint gn   = n_wg + b_r;
+
+    if (SPEC_M_TILE == 32u) {
+        uint m_wave = m_wg;
+        uint n_wave = n_wg + wave_id * 16u;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        for (uint k0 = 0u; k0 < pc.k_dim; k0 += TILE_K) {
+            uvec4 xv0 = load_x8_as_f16_uvec4(src_gm0, v0, k0, a_c4, x_is_f32);
+            uint dst_a0 = a_r0 * STRIDE_U32 + a_c4 * 4u;
+            A_lds[dst_a0 + 0u] = xv0.x; A_lds[dst_a0 + 1u] = xv0.y;
+            A_lds[dst_a0 + 2u] = xv0.z; A_lds[dst_a0 + 3u] = xv0.w;
+
+            uint dst_b = b_r * STRIDE_U32 + b_hk * 8u;
+            if (gn < pc.n_dim) {
+                uint blk_idx = gn * k_blk16 + (k0 >> 4u) + b_hk;
+                uint qlo = wqlo.data[blk_idx];
+                uint qhi = uint(wqhi.data[blk_idx]);
+                f16vec2 scl = unpack_1_e4m3_scale_x16_f16v2(uint(wscl.data[blk_idx]));
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    B_lds[dst_b + j] = packFloat2x16(
+                        unpack_2_q3_div16((qlo >> (j * 4u)) & 0xFu, (qhi >> (j * 2u)) & 3u) * scl);
+                }
+            } else {
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) B_lds[dst_b + j] = 0u;
+            }
+            barrier();
+
+            [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
+                uint k_u32 = kk * 8u;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+                coopMatLoad(a0, A_lds,  0u * STRIDE_U32 + k_u32, STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a1, A_lds, 16u * STRIDE_U32 + k_u32, STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b0, B_lds, (wave_id * 16u) * STRIDE_U32 + k_u32, STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                acc00 = coopMatMulAdd(a0, b0, acc00);
+                acc10 = coopMatMulAdd(a1, b0, acc10);
+            }
+            barrier();
+        }
+
+        float s = pc.output_scale;
+        if (s != 1.0) { acc00 *= s; acc10 *= s; }
+
+        if (m_wave + 32u <= pc.m_dim && n_wave + 16u <= pc.n_dim &&
+            pc.act_mode == PREFILL_ACT_NONE && !out_f16 && !accum_add && !scatter_add) {
+            F32RW y32 = F32RW(pc.y_addr);
+            coopMatStore(acc00, y32.data, (m_wave +  0u) * pc.n_dim + n_wave, pc.n_dim, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc10, y32.data, (m_wave + 16u) * pc.n_dim + n_wave, pc.n_dim, gl_CooperativeMatrixLayoutRowMajor);
+        } else {
+            uint e_base = wave_id * 256u;
+            coopMatStore(acc00, B_lds, e_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            store_subtile_epilogue(e_base, lane, m_wave +  0u, n_wave, pc.act_mode, out_f16, accum_add, scatter_add);
+            coopMatStore(acc10, B_lds, e_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            store_subtile_epilogue(e_base, lane, m_wave + 16u, n_wave, pc.act_mode, out_f16, accum_add, scatter_add);
+        }
+    } else {
+        uint wm     = wave_id >> 1u;
+        uint wn     = wave_id & 1u;
+        uint m_wave = m_wg + wm * 32u;
+        uint n_wave = n_wg + wn * 32u;
+
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        for (uint k0 = 0u; k0 < pc.k_dim; k0 += TILE_K) {
+            uvec4 xv0 = load_x8_as_f16_uvec4(src_gm0, v0, k0, a_c4, x_is_f32);
+            uvec4 xv1 = load_x8_as_f16_uvec4(src_gm1, v1, k0, a_c4, x_is_f32);
+            uint dst_a0 = a_r0 * STRIDE_U32 + a_c4 * 4u;
+            uint dst_a1 = a_r1 * STRIDE_U32 + a_c4 * 4u;
+            A_lds[dst_a0 + 0u] = xv0.x; A_lds[dst_a0 + 1u] = xv0.y;
+            A_lds[dst_a0 + 2u] = xv0.z; A_lds[dst_a0 + 3u] = xv0.w;
+            A_lds[dst_a1 + 0u] = xv1.x; A_lds[dst_a1 + 1u] = xv1.y;
+            A_lds[dst_a1 + 2u] = xv1.z; A_lds[dst_a1 + 3u] = xv1.w;
+
+            uint dst_b = b_r * STRIDE_U32 + b_hk * 8u;
+            if (gn < pc.n_dim) {
+                uint blk_idx = gn * k_blk16 + (k0 >> 4u) + b_hk;
+                uint qlo = wqlo.data[blk_idx];
+                uint qhi = uint(wqhi.data[blk_idx]);
+                f16vec2 scl = unpack_1_e4m3_scale_x16_f16v2(uint(wscl.data[blk_idx]));
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    B_lds[dst_b + j] = packFloat2x16(
+                        unpack_2_q3_div16((qlo >> (j * 4u)) & 0xFu, (qhi >> (j * 2u)) & 3u) * scl);
+                }
+            } else {
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) B_lds[dst_b + j] = 0u;
+            }
+            barrier();
+
+            [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
+                uint k_u32 = kk * 8u;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+                coopMatLoad(a0, A_lds, (wm * 32u +  0u) * STRIDE_U32 + k_u32, STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a1, A_lds, (wm * 32u + 16u) * STRIDE_U32 + k_u32, STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b0, B_lds, (wn * 32u +  0u) * STRIDE_U32 + k_u32, STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b1, B_lds, (wn * 32u + 16u) * STRIDE_U32 + k_u32, STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+                acc00 = coopMatMulAdd(a0, b0, acc00);
+                acc01 = coopMatMulAdd(a0, b1, acc01);
+                acc10 = coopMatMulAdd(a1, b0, acc10);
+                acc11 = coopMatMulAdd(a1, b1, acc11);
+            }
+            barrier();
+        }
+
+        float s = pc.output_scale;
+        if (s != 1.0) { acc00 *= s; acc01 *= s; acc10 *= s; acc11 *= s; }
+
+        if (m_wave + 32u <= pc.m_dim && n_wave + 32u <= pc.n_dim &&
+            pc.act_mode == PREFILL_ACT_NONE && !out_f16 && !accum_add && !scatter_add) {
+            F32RW y32 = F32RW(pc.y_addr);
+            coopMatStore(acc00, y32.data, (m_wave +  0u) * pc.n_dim + (n_wave +  0u), pc.n_dim, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc01, y32.data, (m_wave +  0u) * pc.n_dim + (n_wave + 16u), pc.n_dim, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc10, y32.data, (m_wave + 16u) * pc.n_dim + (n_wave +  0u), pc.n_dim, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc11, y32.data, (m_wave + 16u) * pc.n_dim + (n_wave + 16u), pc.n_dim, gl_CooperativeMatrixLayoutRowMajor);
+        } else {
+            uint e_base = wave_id * 256u;
+            coopMatStore(acc00, B_lds, e_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            store_subtile_epilogue(e_base, lane, m_wave +  0u, n_wave +  0u, pc.act_mode, out_f16, accum_add, scatter_add);
+            coopMatStore(acc01, B_lds, e_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            store_subtile_epilogue(e_base, lane, m_wave +  0u, n_wave + 16u, pc.act_mode, out_f16, accum_add, scatter_add);
+            coopMatStore(acc10, B_lds, e_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            store_subtile_epilogue(e_base, lane, m_wave + 16u, n_wave +  0u, pc.act_mode, out_f16, accum_add, scatter_add);
+            coopMatStore(acc11, B_lds, e_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            store_subtile_epilogue(e_base, lane, m_wave + 16u, n_wave + 16u, pc.act_mode, out_f16, accum_add, scatter_add);
+        }
+    }
+}

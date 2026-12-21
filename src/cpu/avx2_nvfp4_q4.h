@@ -38,16 +38,18 @@ void avx2_nvfp4_expert_swiglu(WorkerPool& pool,
                               const float* x_in,
                               int M,
                               float* mid_act_scratch,
-                              float* y_out) noexcept;
+                              float* y_out,
+                              bool caller_participates = false) noexcept;
 
-// 5-core No-SMT AVX2 SwiGLU expert evaluation accumulating router_weights[m] * out[m] into y_accum[m, 2048].
+// 5-core/6-core No-SMT AVX2 SwiGLU expert evaluation accumulating router_weights[m] * out[m] into y_accum[m, 2048].
 void avx2_nvfp4_expert_swiglu_accum(WorkerPool& pool,
                                     const Q4Nvfp4ExpertSlot& expert,
                                     const float* x_in,
                                     const float* router_weights,
                                     int M,
                                     float* mid_act_scratch,
-                                    float* y_accum) noexcept;
+                                    float* y_accum,
+                                    bool caller_participates = false) noexcept;
 
 // ---------------------------------------------------------------------------
 // Milestone 1G: vpmaddubsw (Q8_0_BLK16) INT8 Activation Kernels (MC in 1..3;
@@ -83,7 +85,8 @@ void avx2_nvfp4_expert_swiglu_i8(WorkerPool& pool,
                                  const float* const x_s_ptrs[4],
                                  int M,
                                  Q8ActInterScratch* scratch,
-                                 float* y_out) noexcept;
+                                 float* y_out,
+                                 bool caller_participates = false) noexcept;
 
 // Convenience overload for contiguous Q8ActHiddenBuf (tokens 0..M-1).
 inline void avx2_nvfp4_expert_swiglu_i8(WorkerPool& pool,
@@ -92,7 +95,8 @@ inline void avx2_nvfp4_expert_swiglu_i8(WorkerPool& pool,
                                         const Q8ActHiddenBuf& x_q8,
                                         int M,
                                         Q8ActInterScratch* scratch,
-                                        float* y_out) noexcept {
+                                        float* y_out,
+                                        bool caller_participates = false) noexcept {
     const int8_t* xq[4] = {
         x_q8.q[0],
         x_q8.q[M > 1 ? 1 : 0],
@@ -105,7 +109,7 @@ inline void avx2_nvfp4_expert_swiglu_i8(WorkerPool& pool,
         x_q8.s[M > 2 ? 2 : 0],
         x_q8.s[M > 3 ? 3 : 0],
     };
-    avx2_nvfp4_expert_swiglu_i8(pool, expert, x_in_f32, xq, xs, M, scratch, y_out);
+    avx2_nvfp4_expert_swiglu_i8(pool, expert, x_in_f32, xq, xs, M, scratch, y_out, caller_participates);
 }
 
 } // namespace qwen4::cpu

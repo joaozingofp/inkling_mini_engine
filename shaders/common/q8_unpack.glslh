@@ -1,13 +1,17 @@
 #ifndef QWEN4_Q8_UNPACK_GLSLH
 #define QWEN4_Q8_UNPACK_GLSLH
 
-// Milestone 1G Slice 2: Planar Q8_0_BLK32 Unpack & FP32 Dot-Product Helpers
+// Milestone 1G / Decode Step 4: Planar Q8_0_BLK32 Unpack & FP32 Dot-Product Helpers
 // Matches lm_head_q8_gemv_q4.comp and q4k_format.h (Q8_0_INT8 = 5, Q8_0_FP16SCL = 6):
 //   - Quant plane: [N, K] signed int8_t (row stride = K bytes = K/16 uvec4s)
 //   - Scale plane: [N, K/32] IEEE FP16 (row stride = K/32 float16_t)
 //   - Dequantization: w_hat[r, k] = float(w_q8[r, k]) * float(w_scl_fp16[r, k / 32])
-//   - Pure FP32 accumulation: zero FP16 overflow even for large outlier |x| >= 500,
-//     minimal VGPR footprint (streams 4-element chunks without holding xv[16] live).
+//   - Pure FP32 accumulation: zero FP16 overflow even for large outlier |x| >= 500.
+//   - Decode Step 4:
+//       * v_cvt_f32_ubyte0..3 via (packed_i8 ^ 0x80808080u) - 128.0 (0-ULP exact!)
+//       * Hoisted 4-weight unpack shared across M=2/3 tokens (2x-3x less unpack VALU)
+//       * Block-base 64-bit BDA pointers so .data[0..7] folds into global_load_b128 offset:0..112!
+//       * Independent 4-element dot4 partial sums for ILP + <= 3.1e-5 parity accuracy.
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Q8Uvec4RO {
     uvec4 data[];
@@ -19,37 +23,449 @@ layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Q8F
     float16_t data[];
 };
 
-float q8_dot4_vec4(uint packed_i8, vec4 x) {
-    float w0 = float(bitfieldExtract(int(packed_i8),  0, 8));
-    float w1 = float(bitfieldExtract(int(packed_i8),  8, 8));
-    float w2 = float(bitfieldExtract(int(packed_i8), 16, 8));
-    float w3 = float(bitfieldExtract(int(packed_i8), 24, 8));
-    return fma(w3, x.w, fma(w2, x.z, fma(w1, x.y, w0 * x.x)));
+vec4 q8_unpack4(uint packed_i8) {
+    uint u = packed_i8 ^ 0x80808080u;
+    return vec4(
+        float(u & 0xFFu),
+        float((u >> 8u) & 0xFFu),
+        float((u >> 16u) & 0xFFu),
+        float(u >> 24u)
+    ) - vec4(128.0);
 }
 
+float q8_dot4_vec4(uint packed_i8, vec4 x) {
+    vec4 w = q8_unpack4(packed_i8);
+    return fma(w.w, x.w, fma(w.z, x.z, fma(w.y, x.y, w.x * x.x)));
+}
+
+float q8_dot4_w(vec4 w, vec4 x) {
+    return fma(w.w, x.w, fma(w.z, x.z, fma(w.y, x.y, w.x * x.x)));
+}
+
+// Block-base FP32 dot32 (x0 points to start of the 32-element FP32 block -> offset:0..112)
+float q8_dot32_f32_blk(uvec4 w_lo, uvec4 w_hi, Q8Vec4RO x0) {
+    vec4 a0 = x0.data[0u];
+    vec4 a1 = x0.data[1u];
+    vec4 a2 = x0.data[2u];
+    vec4 a3 = x0.data[3u];
+    float s = q8_dot4_vec4(w_lo.x, a0);
+    s += q8_dot4_vec4(w_lo.y, a1);
+    s += q8_dot4_vec4(w_lo.z, a2);
+    s += q8_dot4_vec4(w_lo.w, a3);
+    vec4 a4 = x0.data[4u];
+    vec4 a5 = x0.data[5u];
+    vec4 a6 = x0.data[6u];
+    vec4 a7 = x0.data[7u];
+    float t = q8_dot4_vec4(w_hi.x, a4);
+    t += q8_dot4_vec4(w_hi.y, a5);
+    t += q8_dot4_vec4(w_hi.z, a6);
+    t += q8_dot4_vec4(w_hi.w, a7);
+    return s + t;
+}
+
+vec2 q8_dot32_f32_m2_blk(uvec4 w_lo, uvec4 w_hi, Q8Vec4RO x0, Q8Vec4RO x1) {
+    float s0, s1;
+    {
+        vec4 w = q8_unpack4(w_lo.x);
+        s0 = q8_dot4_w(w, x0.data[0u]);
+        s1 = q8_dot4_w(w, x1.data[0u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.y);
+        s0 += q8_dot4_w(w, x0.data[1u]);
+        s1 += q8_dot4_w(w, x1.data[1u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.z);
+        s0 += q8_dot4_w(w, x0.data[2u]);
+        s1 += q8_dot4_w(w, x1.data[2u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.w);
+        s0 += q8_dot4_w(w, x0.data[3u]);
+        s1 += q8_dot4_w(w, x1.data[3u]);
+    }
+    float t0, t1;
+    {
+        vec4 w = q8_unpack4(w_hi.x);
+        t0 = q8_dot4_w(w, x0.data[4u]);
+        t1 = q8_dot4_w(w, x1.data[4u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.y);
+        t0 += q8_dot4_w(w, x0.data[5u]);
+        t1 += q8_dot4_w(w, x1.data[5u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.z);
+        t0 += q8_dot4_w(w, x0.data[6u]);
+        t1 += q8_dot4_w(w, x1.data[6u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.w);
+        t0 += q8_dot4_w(w, x0.data[7u]);
+        t1 += q8_dot4_w(w, x1.data[7u]);
+    }
+    return vec2(s0 + t0, s1 + t1);
+}
+
+vec3 q8_dot32_f32_m3_blk(uvec4 w_lo, uvec4 w_hi, Q8Vec4RO x0, Q8Vec4RO x1, Q8Vec4RO x2) {
+    float s0, s1, s2;
+    {
+        vec4 w = q8_unpack4(w_lo.x);
+        s0 = q8_dot4_w(w, x0.data[0u]);
+        s1 = q8_dot4_w(w, x1.data[0u]);
+        s2 = q8_dot4_w(w, x2.data[0u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.y);
+        s0 += q8_dot4_w(w, x0.data[1u]);
+        s1 += q8_dot4_w(w, x1.data[1u]);
+        s2 += q8_dot4_w(w, x2.data[1u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.z);
+        s0 += q8_dot4_w(w, x0.data[2u]);
+        s1 += q8_dot4_w(w, x1.data[2u]);
+        s2 += q8_dot4_w(w, x2.data[2u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.w);
+        s0 += q8_dot4_w(w, x0.data[3u]);
+        s1 += q8_dot4_w(w, x1.data[3u]);
+        s2 += q8_dot4_w(w, x2.data[3u]);
+    }
+    float t0, t1, t2;
+    {
+        vec4 w = q8_unpack4(w_hi.x);
+        t0 = q8_dot4_w(w, x0.data[4u]);
+        t1 = q8_dot4_w(w, x1.data[4u]);
+        t2 = q8_dot4_w(w, x2.data[4u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.y);
+        t0 += q8_dot4_w(w, x0.data[5u]);
+        t1 += q8_dot4_w(w, x1.data[5u]);
+        t2 += q8_dot4_w(w, x2.data[5u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.z);
+        t0 += q8_dot4_w(w, x0.data[6u]);
+        t1 += q8_dot4_w(w, x1.data[6u]);
+        t2 += q8_dot4_w(w, x2.data[6u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.w);
+        t0 += q8_dot4_w(w, x0.data[7u]);
+        t1 += q8_dot4_w(w, x1.data[7u]);
+        t2 += q8_dot4_w(w, x2.data[7u]);
+    }
+    return vec3(s0 + t0, s1 + t1, s2 + t2);
+}
+
+vec4 q8_dot32_f32_m4_blk(uvec4 w_lo, uvec4 w_hi, Q8Vec4RO x0, Q8Vec4RO x1, Q8Vec4RO x2, Q8Vec4RO x3) {
+    float s0, s1, s2, s3;
+    {
+        vec4 w = q8_unpack4(w_lo.x);
+        s0 = q8_dot4_w(w, x0.data[0u]);
+        s1 = q8_dot4_w(w, x1.data[0u]);
+        s2 = q8_dot4_w(w, x2.data[0u]);
+        s3 = q8_dot4_w(w, x3.data[0u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.y);
+        s0 += q8_dot4_w(w, x0.data[1u]);
+        s1 += q8_dot4_w(w, x1.data[1u]);
+        s2 += q8_dot4_w(w, x2.data[1u]);
+        s3 += q8_dot4_w(w, x3.data[1u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.z);
+        s0 += q8_dot4_w(w, x0.data[2u]);
+        s1 += q8_dot4_w(w, x1.data[2u]);
+        s2 += q8_dot4_w(w, x2.data[2u]);
+        s3 += q8_dot4_w(w, x3.data[2u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.w);
+        s0 += q8_dot4_w(w, x0.data[3u]);
+        s1 += q8_dot4_w(w, x1.data[3u]);
+        s2 += q8_dot4_w(w, x2.data[3u]);
+        s3 += q8_dot4_w(w, x3.data[3u]);
+    }
+    float t0, t1, t2, t3;
+    {
+        vec4 w = q8_unpack4(w_hi.x);
+        t0 = q8_dot4_w(w, x0.data[4u]);
+        t1 = q8_dot4_w(w, x1.data[4u]);
+        t2 = q8_dot4_w(w, x2.data[4u]);
+        t3 = q8_dot4_w(w, x3.data[4u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.y);
+        t0 += q8_dot4_w(w, x0.data[5u]);
+        t1 += q8_dot4_w(w, x1.data[5u]);
+        t2 += q8_dot4_w(w, x2.data[5u]);
+        t3 += q8_dot4_w(w, x3.data[5u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.z);
+        t0 += q8_dot4_w(w, x0.data[6u]);
+        t1 += q8_dot4_w(w, x1.data[6u]);
+        t2 += q8_dot4_w(w, x2.data[6u]);
+        t3 += q8_dot4_w(w, x3.data[6u]);
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.w);
+        t0 += q8_dot4_w(w, x0.data[7u]);
+        t1 += q8_dot4_w(w, x1.data[7u]);
+        t2 += q8_dot4_w(w, x2.data[7u]);
+        t3 += q8_dot4_w(w, x3.data[7u]);
+    }
+    return vec4(s0 + t0, s1 + t1, s2 + t2, s3 + t3);
+}
+
+vec4 q8_unpack_f16_pair(uint u0, uint u1) {
+    f16vec2 h0 = unpackFloat2x16(u0);
+    f16vec2 h1 = unpackFloat2x16(u1);
+    return vec4(float(h0.x), float(h0.y), float(h1.x), float(h1.y));
+}
+
+// Block-base FP16 dot32 (x0 points to start of 32-element FP16 block = 4 uvec4s -> offset:0..48)
+float q8_dot32_f16_blk(uvec4 w_lo, uvec4 w_hi, Q8Uvec4RO x0) {
+    uvec4 xa = x0.data[0u];
+    uvec4 xb = x0.data[1u];
+    float s = q8_dot4_vec4(w_lo.x, q8_unpack_f16_pair(xa.x, xa.y));
+    s += q8_dot4_vec4(w_lo.y, q8_unpack_f16_pair(xa.z, xa.w));
+    s += q8_dot4_vec4(w_lo.z, q8_unpack_f16_pair(xb.x, xb.y));
+    s += q8_dot4_vec4(w_lo.w, q8_unpack_f16_pair(xb.z, xb.w));
+    uvec4 xc = x0.data[2u];
+    uvec4 xd = x0.data[3u];
+    float t = q8_dot4_vec4(w_hi.x, q8_unpack_f16_pair(xc.x, xc.y));
+    t += q8_dot4_vec4(w_hi.y, q8_unpack_f16_pair(xc.z, xc.w));
+    t += q8_dot4_vec4(w_hi.z, q8_unpack_f16_pair(xd.x, xd.y));
+    t += q8_dot4_vec4(w_hi.w, q8_unpack_f16_pair(xd.z, xd.w));
+    return s + t;
+}
+
+vec2 q8_dot32_f16_m2_blk(uvec4 w_lo, uvec4 w_hi, Q8Uvec4RO x0, Q8Uvec4RO x1) {
+    uvec4 a0 = x0.data[0u];
+    uvec4 b0 = x1.data[0u];
+    float s0, s1;
+    {
+        vec4 w = q8_unpack4(w_lo.x);
+        s0 = q8_dot4_w(w, q8_unpack_f16_pair(a0.x, a0.y));
+        s1 = q8_dot4_w(w, q8_unpack_f16_pair(b0.x, b0.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.y);
+        s0 += q8_dot4_w(w, q8_unpack_f16_pair(a0.z, a0.w));
+        s1 += q8_dot4_w(w, q8_unpack_f16_pair(b0.z, b0.w));
+    }
+    uvec4 a1 = x0.data[1u];
+    uvec4 b1 = x1.data[1u];
+    {
+        vec4 w = q8_unpack4(w_lo.z);
+        s0 += q8_dot4_w(w, q8_unpack_f16_pair(a1.x, a1.y));
+        s1 += q8_dot4_w(w, q8_unpack_f16_pair(b1.x, b1.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.w);
+        s0 += q8_dot4_w(w, q8_unpack_f16_pair(a1.z, a1.w));
+        s1 += q8_dot4_w(w, q8_unpack_f16_pair(b1.z, b1.w));
+    }
+    uvec4 a2 = x0.data[2u];
+    uvec4 b2 = x1.data[2u];
+    float t0, t1;
+    {
+        vec4 w = q8_unpack4(w_hi.x);
+        t0 = q8_dot4_w(w, q8_unpack_f16_pair(a2.x, a2.y));
+        t1 = q8_dot4_w(w, q8_unpack_f16_pair(b2.x, b2.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.y);
+        t0 += q8_dot4_w(w, q8_unpack_f16_pair(a2.z, a2.w));
+        t1 += q8_dot4_w(w, q8_unpack_f16_pair(b2.z, b2.w));
+    }
+    uvec4 a3 = x0.data[3u];
+    uvec4 b3 = x1.data[3u];
+    {
+        vec4 w = q8_unpack4(w_hi.z);
+        t0 += q8_dot4_w(w, q8_unpack_f16_pair(a3.x, a3.y));
+        t1 += q8_dot4_w(w, q8_unpack_f16_pair(b3.x, b3.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.w);
+        t0 += q8_dot4_w(w, q8_unpack_f16_pair(a3.z, a3.w));
+        t1 += q8_dot4_w(w, q8_unpack_f16_pair(b3.z, b3.w));
+    }
+    return vec2(s0 + t0, s1 + t1);
+}
+
+vec3 q8_dot32_f16_m3_blk(uvec4 w_lo, uvec4 w_hi, Q8Uvec4RO x0, Q8Uvec4RO x1, Q8Uvec4RO x2) {
+    uvec4 a0 = x0.data[0u];
+    uvec4 b0 = x1.data[0u];
+    uvec4 c0 = x2.data[0u];
+    float s0, s1, s2;
+    {
+        vec4 w = q8_unpack4(w_lo.x);
+        s0 = q8_dot4_w(w, q8_unpack_f16_pair(a0.x, a0.y));
+        s1 = q8_dot4_w(w, q8_unpack_f16_pair(b0.x, b0.y));
+        s2 = q8_dot4_w(w, q8_unpack_f16_pair(c0.x, c0.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.y);
+        s0 += q8_dot4_w(w, q8_unpack_f16_pair(a0.z, a0.w));
+        s1 += q8_dot4_w(w, q8_unpack_f16_pair(b0.z, b0.w));
+        s2 += q8_dot4_w(w, q8_unpack_f16_pair(c0.z, c0.w));
+    }
+    uvec4 a1 = x0.data[1u];
+    uvec4 b1 = x1.data[1u];
+    uvec4 c1 = x2.data[1u];
+    {
+        vec4 w = q8_unpack4(w_lo.z);
+        s0 += q8_dot4_w(w, q8_unpack_f16_pair(a1.x, a1.y));
+        s1 += q8_dot4_w(w, q8_unpack_f16_pair(b1.x, b1.y));
+        s2 += q8_dot4_w(w, q8_unpack_f16_pair(c1.x, c1.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.w);
+        s0 += q8_dot4_w(w, q8_unpack_f16_pair(a1.z, a1.w));
+        s1 += q8_dot4_w(w, q8_unpack_f16_pair(b1.z, b1.w));
+        s2 += q8_dot4_w(w, q8_unpack_f16_pair(c1.z, c1.w));
+    }
+    uvec4 a2 = x0.data[2u];
+    uvec4 b2 = x1.data[2u];
+    uvec4 c2 = x2.data[2u];
+    float t0, t1, t2;
+    {
+        vec4 w = q8_unpack4(w_hi.x);
+        t0 = q8_dot4_w(w, q8_unpack_f16_pair(a2.x, a2.y));
+        t1 = q8_dot4_w(w, q8_unpack_f16_pair(b2.x, b2.y));
+        t2 = q8_dot4_w(w, q8_unpack_f16_pair(c2.x, c2.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.y);
+        t0 += q8_dot4_w(w, q8_unpack_f16_pair(a2.z, a2.w));
+        t1 += q8_dot4_w(w, q8_unpack_f16_pair(b2.z, b2.w));
+        t2 += q8_dot4_w(w, q8_unpack_f16_pair(c2.z, c2.w));
+    }
+    uvec4 a3 = x0.data[3u];
+    uvec4 b3 = x1.data[3u];
+    uvec4 c3 = x2.data[3u];
+    {
+        vec4 w = q8_unpack4(w_hi.z);
+        t0 += q8_dot4_w(w, q8_unpack_f16_pair(a3.x, a3.y));
+        t1 += q8_dot4_w(w, q8_unpack_f16_pair(b3.x, b3.y));
+        t2 += q8_dot4_w(w, q8_unpack_f16_pair(c3.x, c3.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.w);
+        t0 += q8_dot4_w(w, q8_unpack_f16_pair(a3.z, a3.w));
+        t1 += q8_dot4_w(w, q8_unpack_f16_pair(b3.z, b3.w));
+        t2 += q8_dot4_w(w, q8_unpack_f16_pair(c3.z, c3.w));
+    }
+    return vec3(s0 + t0, s1 + t1, s2 + t2);
+}
+
+vec4 q8_dot32_f16_m4_blk(uvec4 w_lo, uvec4 w_hi, Q8Uvec4RO x0, Q8Uvec4RO x1, Q8Uvec4RO x2, Q8Uvec4RO x3) {
+    uvec4 a0 = x0.data[0u];
+    uvec4 b0 = x1.data[0u];
+    uvec4 c0 = x2.data[0u];
+    uvec4 d0 = x3.data[0u];
+    float s0, s1, s2, s3;
+    {
+        vec4 w = q8_unpack4(w_lo.x);
+        s0 = q8_dot4_w(w, q8_unpack_f16_pair(a0.x, a0.y));
+        s1 = q8_dot4_w(w, q8_unpack_f16_pair(b0.x, b0.y));
+        s2 = q8_dot4_w(w, q8_unpack_f16_pair(c0.x, c0.y));
+        s3 = q8_dot4_w(w, q8_unpack_f16_pair(d0.x, d0.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.y);
+        s0 += q8_dot4_w(w, q8_unpack_f16_pair(a0.z, a0.w));
+        s1 += q8_dot4_w(w, q8_unpack_f16_pair(b0.z, b0.w));
+        s2 += q8_dot4_w(w, q8_unpack_f16_pair(c0.z, c0.w));
+        s3 += q8_dot4_w(w, q8_unpack_f16_pair(d0.z, d0.w));
+    }
+    uvec4 a1 = x0.data[1u];
+    uvec4 b1 = x1.data[1u];
+    uvec4 c1 = x2.data[1u];
+    uvec4 d1 = x3.data[1u];
+    {
+        vec4 w = q8_unpack4(w_lo.z);
+        s0 += q8_dot4_w(w, q8_unpack_f16_pair(a1.x, a1.y));
+        s1 += q8_dot4_w(w, q8_unpack_f16_pair(b1.x, b1.y));
+        s2 += q8_dot4_w(w, q8_unpack_f16_pair(c1.x, c1.y));
+        s3 += q8_dot4_w(w, q8_unpack_f16_pair(d1.x, d1.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_lo.w);
+        s0 += q8_dot4_w(w, q8_unpack_f16_pair(a1.z, a1.w));
+        s1 += q8_dot4_w(w, q8_unpack_f16_pair(b1.z, b1.w));
+        s2 += q8_dot4_w(w, q8_unpack_f16_pair(c1.z, c1.w));
+        s3 += q8_dot4_w(w, q8_unpack_f16_pair(d1.z, d1.w));
+    }
+    uvec4 a2 = x0.data[2u];
+    uvec4 b2 = x1.data[2u];
+    uvec4 c2 = x2.data[2u];
+    uvec4 d2 = x3.data[2u];
+    float t0, t1, t2, t3;
+    {
+        vec4 w = q8_unpack4(w_hi.x);
+        t0 = q8_dot4_w(w, q8_unpack_f16_pair(a2.x, a2.y));
+        t1 = q8_dot4_w(w, q8_unpack_f16_pair(b2.x, b2.y));
+        t2 = q8_dot4_w(w, q8_unpack_f16_pair(c2.x, c2.y));
+        t3 = q8_dot4_w(w, q8_unpack_f16_pair(d2.x, d2.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.y);
+        t0 += q8_dot4_w(w, q8_unpack_f16_pair(a2.z, a2.w));
+        t1 += q8_dot4_w(w, q8_unpack_f16_pair(b2.z, b2.w));
+        t2 += q8_dot4_w(w, q8_unpack_f16_pair(c2.z, c2.w));
+        t3 += q8_dot4_w(w, q8_unpack_f16_pair(d2.z, d2.w));
+    }
+    uvec4 a3 = x0.data[3u];
+    uvec4 b3 = x1.data[3u];
+    uvec4 c3 = x2.data[3u];
+    uvec4 d3 = x3.data[3u];
+    {
+        vec4 w = q8_unpack4(w_hi.z);
+        t0 += q8_dot4_w(w, q8_unpack_f16_pair(a3.x, a3.y));
+        t1 += q8_dot4_w(w, q8_unpack_f16_pair(b3.x, b3.y));
+        t2 += q8_dot4_w(w, q8_unpack_f16_pair(c3.x, c3.y));
+        t3 += q8_dot4_w(w, q8_unpack_f16_pair(d3.x, d3.y));
+    }
+    {
+        vec4 w = q8_unpack4(w_hi.w);
+        t0 += q8_dot4_w(w, q8_unpack_f16_pair(a3.z, a3.w));
+        t1 += q8_dot4_w(w, q8_unpack_f16_pair(b3.z, b3.w));
+        t2 += q8_dot4_w(w, q8_unpack_f16_pair(c3.z, c3.w));
+        t3 += q8_dot4_w(w, q8_unpack_f16_pair(d3.z, d3.w));
+    }
+    return vec4(s0 + t0, s1 + t1, s2 + t2, s3 + t3);
+}
+
+// Legacy index-based helpers (for dynamic SPEC_M == 0 fallback & shared_q8_* untouched shaders)
 float q8_dot16_f32(uvec4 wq, Q8Vec4RO x32, uint x_v4_base) {
-    float s = q8_dot4_vec4(wq.x, x32.data[x_v4_base + 0u]);
-    s += q8_dot4_vec4(wq.y, x32.data[x_v4_base + 1u]);
-    s += q8_dot4_vec4(wq.z, x32.data[x_v4_base + 2u]);
-    s += q8_dot4_vec4(wq.w, x32.data[x_v4_base + 3u]);
+    vec4 x0 = x32.data[x_v4_base + 0u];
+    vec4 x1 = x32.data[x_v4_base + 1u];
+    vec4 x2 = x32.data[x_v4_base + 2u];
+    vec4 x3 = x32.data[x_v4_base + 3u];
+    float s = q8_dot4_vec4(wq.x, x0);
+    s += q8_dot4_vec4(wq.y, x1);
+    s += q8_dot4_vec4(wq.z, x2);
+    s += q8_dot4_vec4(wq.w, x3);
     return s;
 }
 
 float q8_dot16_f16(uvec4 wq, Q8Uvec4RO x16, uint x_u4_base) {
     uvec4 xa = x16.data[x_u4_base + 0u];
     uvec4 xb = x16.data[x_u4_base + 1u];
-    f16vec2 a0 = unpackFloat2x16(xa.x);
-    f16vec2 a1 = unpackFloat2x16(xa.y);
-    f16vec2 a2 = unpackFloat2x16(xa.z);
-    f16vec2 a3 = unpackFloat2x16(xa.w);
-    f16vec2 b0 = unpackFloat2x16(xb.x);
-    f16vec2 b1 = unpackFloat2x16(xb.y);
-    f16vec2 b2 = unpackFloat2x16(xb.z);
-    f16vec2 b3 = unpackFloat2x16(xb.w);
-    float s = q8_dot4_vec4(wq.x, vec4(float(a0.x), float(a0.y), float(a1.x), float(a1.y)));
-    s += q8_dot4_vec4(wq.y, vec4(float(a2.x), float(a2.y), float(a3.x), float(a3.y)));
-    s += q8_dot4_vec4(wq.z, vec4(float(b0.x), float(b0.y), float(b1.x), float(b1.y)));
-    s += q8_dot4_vec4(wq.w, vec4(float(b2.x), float(b2.y), float(b3.x), float(b3.y)));
+    float s = q8_dot4_vec4(wq.x, q8_unpack_f16_pair(xa.x, xa.y));
+    s += q8_dot4_vec4(wq.y, q8_unpack_f16_pair(xa.z, xa.w));
+    s += q8_dot4_vec4(wq.z, q8_unpack_f16_pair(xb.x, xb.y));
+    s += q8_dot4_vec4(wq.w, q8_unpack_f16_pair(xb.z, xb.w));
     return s;
 }
 
@@ -66,9 +482,9 @@ float q8_dot32_f16(uvec4 w_lo, uvec4 w_hi, Q8Uvec4RO x16, uint x_u4_base) {
 // Compute unscaled 32-element dot product from x_addr starting at element x_elem_base (multiple of 32).
 float q8_dot32_x(uvec4 w_lo, uvec4 w_hi, uint64_t x_addr, uint x_elem_base, bool x_is_f32) {
     if (x_is_f32) {
-        return q8_dot32_f32(w_lo, w_hi, Q8Vec4RO(x_addr), x_elem_base >> 2);
+        return q8_dot32_f32_blk(w_lo, w_hi, Q8Vec4RO(x_addr + uint64_t(x_elem_base) * 4ul));
     } else {
-        return q8_dot32_f16(w_lo, w_hi, Q8Uvec4RO(x_addr), x_elem_base >> 3);
+        return q8_dot32_f16_blk(w_lo, w_hi, Q8Uvec4RO(x_addr + uint64_t(x_elem_base) * 2ul));
     }
 }
 

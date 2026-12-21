@@ -30,6 +30,7 @@ public:
 
     bool is_initialized() const noexcept { return buffer_ != VK_NULL_HANDLE; }
     VkBuffer buffer() const noexcept { return buffer_; }
+    VkDeviceMemory memory() const noexcept { return memory_; }
     VkDeviceAddress bda() const noexcept { return bda_; }
     void* mapped_ptr() const noexcept { return mapped_; }
     uint64_t allocated_gtt_bytes() const noexcept { return is_initialized() ? kGttStagingTotalBytes : 0ULL; }

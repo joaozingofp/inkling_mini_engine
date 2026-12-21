@@ -1,0 +1,68 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "rmsnorm_common.glslh"
+
+// Phase 2A Slice 2: Post-FA2 Sigmoid Gate Apply (+ optional head-major -> token-major transpose)
+// - WG=(256, 1, 1), grid=(16, q_len_dispatch, 1), 0 B LDS, <= 32 VGPR, 16 waves/SIMD.
+// - Reads o_in (head-major [16, seq_len, 256] FP16 from prefill_fa2_hd256, or token-major [seq_len, 16, 256]),
+//   multiplies by sigmoid(gate), writes token-major [seq_len, 16, 256] FP16 or FP32 o_out.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define QSA_GATE_APPLY_FLAG_O_IN_HEAD_MAJOR  (1u << 0)
+#define QSA_GATE_APPLY_FLAG_O_IN_FP32        (1u << 1)
+#define QSA_GATE_APPLY_FLAG_GATE_IS_FP16     (1u << 2)
+#define QSA_GATE_APPLY_FLAG_OUT_FP16         (1u << 3)
+#define QSA_GATE_APPLY_FLAG_GATE_INTERLEAVED (1u << 4)
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32RO { float     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly  buffer F16RO { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO { float     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16WO { float16_t data[]; };
+
+// Exact mirror of qwen4::PcQsaGateApplyPrefill (40 B, push_constants_2a.h)
+layout(push_constant) uniform PC {
+    uint64_t o_in_addr;
+    uint64_t gate_addr;
+    uint64_t o_out_addr;
+    uint     seq_len;
+    uint     q_sub_offset;
+    uint     gate_stride;
+    uint     flags;
+} pc;
+
+void main() {
+    uint q_head = gl_WorkGroupID.x;       // 0..15
+    uint t      = pc.q_sub_offset + gl_WorkGroupID.y;
+    if (t >= pc.seq_len) return;
+    uint d      = gl_LocalInvocationID.x; // 0..255
+
+    bool head_major = (pc.flags & QSA_GATE_APPLY_FLAG_O_IN_HEAD_MAJOR)  != 0u;
+    bool o_in_f32   = (pc.flags & QSA_GATE_APPLY_FLAG_O_IN_FP32)        != 0u;
+    bool gate_f16   = (pc.flags & QSA_GATE_APPLY_FLAG_GATE_IS_FP16)     != 0u;
+    bool out_f16    = (pc.flags & QSA_GATE_APPLY_FLAG_OUT_FP16)         != 0u;
+    bool gate_inter = (pc.flags & QSA_GATE_APPLY_FLAG_GATE_INTERLEAVED) != 0u;
+
+    uint in_idx = head_major ? ((q_head * pc.seq_len + t) * 256u + d)
+                             : ((t * 16u + q_head) * 256u + d);
+    float ov = o_in_f32 ? F32RO(pc.o_in_addr).data[in_idx]
+                        : float(F16RO(pc.o_in_addr).data[in_idx]);
+
+    uint g_idx = t * pc.gate_stride + (gate_inter ? (q_head * 512u + 256u) : (q_head * 256u)) + d;
+    float gv = gate_f16 ? float(F16RO(pc.gate_addr).data[g_idx])
+                        : F32RO(pc.gate_addr).data[g_idx];
+
+    float res = ov * qwen4_sigmoid_f32(gv);
+    uint out_idx = (t * 16u + q_head) * 256u + d;
+    if (out_f16) {
+        F16WO(pc.o_out_addr).data[out_idx] = float16_t(res);
+    } else {
+        F32WO(pc.o_out_addr).data[out_idx] = res;
+    }
+}

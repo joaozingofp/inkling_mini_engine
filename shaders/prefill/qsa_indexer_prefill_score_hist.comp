@@ -1,0 +1,192 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Phase 2A Slice 2: Bandwidth-Amortized Batched QSA FP8 Block-4 Indexer — Stage 1 (Score + 11-bit Histogram)
+// - WG=(256, 1, 1) = 8 Wave32s, grid=(num_page_wgs, ceil(q_batch / 16), 1), 16.0 KiB LDS (s_q[16][4][64] f16vec2).
+// - Each WG loads up to Q_TILE=16 queries into LDS (pre-scaled by 8.0) and amortizes every FP8 k_idx block load
+//   across all 16 queries (16x GDDR6 BW reduction vs. decode M=1!).
+// - Strict Probe 2A-1 upstream contract (modeling_qwen4_moe.py:1218-1222, 1356-1359):
+//     * ZERO hardcoded sink_blocks or local_blocks!
+//     * For query at global pos_q: complete_groups = (pos_q + 1) >> 2.
+//     * Blocks gb >= complete_groups receive 0u (-INF sentinel) and are excluded from histogram/Top-512.
+//     * Canonicalizes -0.0f -> +0.0f before monotonic FP32->uint32 radix.
+// - Target: <= 64 VGPR, >= 16 waves/SIMD, 16.0 KiB LDS, 0/0 spills.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer U64RO     { uint64_t  data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer Uvec4RO   { uvec4     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly  buffer F16RO     { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer F16Vec2RO { f16vec2   data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer U32WO     { uint      data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer          U32RW     { uint      data[]; };
+
+// Exact mirror of qwen4::PcQsaIndexerPrefillScoreHist (56 B, push_constants_2a.h)
+layout(push_constant) uniform PC {
+    uint64_t idx_page_bda_addr;
+    uint64_t q_idx_rot_addr;
+    uint64_t scores_u32_addr;
+    uint64_t hist_global_addr;
+    uint     pos_base;
+    uint     q_sub_offset;
+    uint     q_batch;
+    uint     num_blocks;
+    uint     score_stride;
+    uint     pad0;
+} pc;
+
+#define Q_TILE 16u
+const float INV_SQRT_128 = 0.08838834764831845;
+
+// 16 queries x 4 heads x 64 f16vec2 = 4,096 f16vec2 = 16,384 B (exact 16.0 KiB LDS)
+shared f16vec2 s_q[Q_TILE * 4u * 64u];
+
+uint float_to_ordered_u32(float x) {
+    if (isnan(x)) return 0u;
+    if (x == 0.0) x = 0.0; // Canonicalize -0.0f -> +0.0f
+    uint u = floatBitsToUint(x);
+    uint mask = ((u & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+uint coarse_bin_11(uint su) {
+    if ((su & 0x80000000u) == 0u) return 0u;
+    uint b = ((su >> 20u) & 0x7FFu);
+    return (b == 0u) ? 1u : b;
+}
+
+f16vec2 unpack_2_e4m3_signed_raw(uint u16_val) {
+    uint b0 = u16_val & 0xFFu;
+    uint b1 = (u16_val >> 8u) & 0xFFu;
+    uint m0 = b0 & 0x7Fu;
+    uint m1 = b1 & 0x7Fu;
+    uint h0 = (m0 == 0x7Fu) ? 0u : ((m0 << 7u) | ((b0 & 0x80u) << 8u));
+    uint h1 = (m1 == 0x7Fu) ? 0u : ((m1 << 7u) | ((b1 & 0x80u) << 8u));
+    return unpackFloat2x16(h0 | (h1 << 16u));
+}
+
+void main() {
+    uint tid      = gl_LocalInvocationID.x;
+    uint wave_id  = tid >> 5u;  // 0..7
+    uint lane     = tid & 31u;  // 0..31
+    uint sub_id   = lane >> 3u; // 0..3 (4 blocks simultaneously per Wave32)
+    uint sub_lane = lane & 7u;  // 0..7 (16 FP8 bytes = 1 uvec4 per lane)
+
+    uint q_tile_base = gl_WorkGroupID.y * Q_TILE;
+    if (q_tile_base >= pc.q_batch) return;
+    uint q_cnt = min(Q_TILE, pc.q_batch - q_tile_base);
+
+    // 1. Cooperatively load q_cnt x 4 x 64 f16vec2 into s_q (pre-scaled by 8.0 once)
+    F16Vec2RO q_buf = F16Vec2RO(pc.q_idx_rot_addr);
+    const f16vec2 Q_SCALE_8 = f16vec2(float16_t(8.0));
+    uint total_q_v2 = q_cnt * 256u;
+    for (uint idx = tid; idx < total_q_v2; idx += 256u) {
+        uint qt = idx >> 8u;
+        uint rem = idx & 255u;
+        uint gq = pc.q_sub_offset + q_tile_base + qt;
+        s_q[idx] = q_buf.data[gq * 256u + rem] * Q_SCALE_8;
+    }
+    barrier();
+
+    U64RO pg_tb = U64RO(pc.idx_page_bda_addr);
+    U32WO sc_wo = U32WO(pc.scores_u32_addr);
+    U32RW hg_rw = U32RW(pc.hist_global_addr);
+
+    uint num_pages = (pc.num_blocks + 511u) >> 9u;
+    uint q_lane_off = sub_lane * 8u;
+
+    uint bin1_cnt[Q_TILE];
+    [[unroll]] for (uint qt = 0u; qt < Q_TILE; ++qt) bin1_cnt[qt] = 0u;
+
+    // 2. Stream FP8 k_idx pages once across all q_cnt queries in the tile
+    for (uint pg = gl_WorkGroupID.x; pg < num_pages; pg += gl_NumWorkGroups.x) {
+        uint64_t page_bda = pg_tb.data[pg];
+        Uvec4RO k_buf4  = Uvec4RO(page_bda);
+        F16RO   scl_buf = F16RO(page_bda + 65536ul);
+
+        uint pg_blk_base = pg * 512u;
+        uint pg_rem = (pc.num_blocks > pg_blk_base) ? min(512u, pc.num_blocks - pg_blk_base) : 0u;
+
+        for (uint step = 0u; step < pg_rem; step += 32u) {
+            uint b = step + wave_id * 4u + sub_id;
+            bool valid_b = (b < pg_rem);
+            if (!valid_b) continue;
+
+            uvec4 kw = k_buf4.data[b * 8u + sub_lane];
+            float ks = float(scl_buf.data[b]) * 32.0;
+
+            f16vec2 k0 = unpack_2_e4m3_signed_raw(kw.x & 0xFFFFu);
+            f16vec2 k1 = unpack_2_e4m3_signed_raw(kw.x >> 16u);
+            f16vec2 k2 = unpack_2_e4m3_signed_raw(kw.y & 0xFFFFu);
+            f16vec2 k3 = unpack_2_e4m3_signed_raw(kw.y >> 16u);
+            f16vec2 k4 = unpack_2_e4m3_signed_raw(kw.z & 0xFFFFu);
+            f16vec2 k5 = unpack_2_e4m3_signed_raw(kw.z >> 16u);
+            f16vec2 k6 = unpack_2_e4m3_signed_raw(kw.w & 0xFFFFu);
+            f16vec2 k7 = unpack_2_e4m3_signed_raw(kw.w >> 16u);
+
+            uint gb = pg_blk_base + b;
+
+            [[dont_unroll]] for (uint qt = 0u; qt < q_cnt; ++qt) {
+                uint q_local = q_tile_base + qt;
+                uint pos_q   = pc.pos_base + pc.q_sub_offset + q_local;
+                uint complete_groups = (pos_q + 1u) >> 2u;
+
+                if (gb >= complete_groups) {
+                    if (sub_lane == 0u) {
+                        sc_wo.data[q_local * pc.score_stride + gb] = 0u;
+                    }
+                    continue;
+                }
+
+                float s_tot = 0.0;
+                uint qb = qt * 256u + q_lane_off;
+                [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+                    uint ho = qb + h * 64u;
+                    f16vec2 a = fma(k0, s_q[ho + 0u], f16vec2(float16_t(0.0)));
+                    a = fma(k1, s_q[ho + 1u], a);
+                    a = fma(k2, s_q[ho + 2u], a);
+                    a = fma(k3, s_q[ho + 3u], a);
+                    a = fma(k4, s_q[ho + 4u], a);
+                    a = fma(k5, s_q[ho + 5u], a);
+                    a = fma(k6, s_q[ho + 6u], a);
+                    a = fma(k7, s_q[ho + 7u], a);
+                    float d = float(a.x) + float(a.y);
+                    d += subgroupShuffleXor(d, 1u);
+                    d += subgroupShuffleXor(d, 2u);
+                    d += subgroupShuffleXor(d, 4u);
+                    s_tot += max(0.0, d * ks);
+                }
+                s_tot *= INV_SQRT_128;
+
+                if (sub_lane == 0u) {
+                    uint su = float_to_ordered_u32(s_tot);
+                    sc_wo.data[q_local * pc.score_stride + gb] = su;
+                    uint bin = coarse_bin_11(su);
+                    if (bin == 1u) {
+                        bin1_cnt[qt] += 1u;
+                    } else {
+                        atomicAdd(hg_rw.data[q_local * 2048u + bin], 1u);
+                    }
+                }
+            }
+        }
+    }
+
+    // Flush per-query bin-1 (zero-score) counts once per sub-block lane 0
+    if (sub_lane == 0u) {
+        [[dont_unroll]] for (uint qt = 0u; qt < q_cnt; ++qt) {
+            if (bin1_cnt[qt] != 0u) {
+                atomicAdd(hg_rw.data[(q_tile_base + qt) * 2048u + 1u], bin1_cnt[qt]);
+            }
+        }
+    }
+}

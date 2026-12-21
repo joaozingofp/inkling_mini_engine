@@ -380,6 +380,8 @@ enum class Q4KernelBucket : uint32_t {
     ROUTER_TOP8,               // router_top8_ert_dispatch_q4 (40x)
     MOE_GATE_UP,               // moe_nvfp4_gate_up_swiglu_q4 (40x)
     MOE_DOWN_PROJ,             // moe_nvfp4_down_proj_q4 (40x)
+    SHARED_Q8_GATE_UP,         // shared_expert_q8_gate_up_swiglu_q4 (40x, Dense8 Q8)
+    SHARED_Q8_DOWN_PROJ,       // shared_expert_q8_down_proj_q4 (40x, Dense8 Q8)
     ENGRAM_L1_PLE,             // engram_l1_poll_wait + key/val + gate_conv_fuse
     FINAL_HC_COLLAPSE,         // final_hc_collapse_q4 (1x, raw incl. spin)
     LM_HEAD_Q8,                // lm_head_q8_gemv_q4 (1x, 515 MiB)
@@ -424,6 +426,9 @@ struct Q4CbRecordParams {
     uint32_t       rollback_num_qsa_layers    = 11u;         // 10 when MTP inactive, 11 when MTP active
     bool           use_static_cb_runtime_state = false;      // M1E Slice 2: read per-step dynamic fields from M_REBAR host_in
     Q4DispatchProfileHook* profile_hook        = nullptr;    // M1E Slice 4.5: opt-in per-dispatch timestamp profiler
+    uint64_t       draft_shortlist_ids_bda     = 0ULL;       // Slice 4A: draft-only [K] uint32 vocab IDs (0 = full vocab)
+    uint32_t       draft_shortlist_k           = 0u;         // Slice 4A: shortlist count K (e.g. 49152)
+    bool           gdn_o_fp16                  = false;      // Slice 7C: opt-in FP16 gdn_o (24 KiB @ M=3, gated on zero KLD)
 };
 
 class DecodeGraphPipelines {
@@ -448,7 +453,7 @@ public:
     const Q4PipelineEntry& embed_hc_init_q4() const noexcept { return embed_hc_init_q4_; }
     const Q4PipelineEntry& final_hc_collapse_q4() const noexcept { return final_hc_collapse_q4_; }
     const Q4PipelineEntry& lm_head_q8_gemv_q4(uint32_t spec_m = 0u) const noexcept {
-        return lm_head_q8_gemv_q4_[spec_m <= 3u ? spec_m : 0u];
+        return lm_head_q8_gemv_q4_[spec_m <= 4u ? spec_m : 0u];
     }
     const Q4PipelineEntry& lm_head_argmax_topk_q4() const noexcept { return lm_head_argmax_topk_q4_; }
     const Q4PipelineEntry& mtp_fusion_norm_q4() const noexcept { return mtp_fusion_norm_q4_; }
@@ -522,7 +527,7 @@ private:
     Q4PipelineEntry decode_indirect_setup_q4_{};
     Q4PipelineEntry embed_hc_init_q4_{};
     Q4PipelineEntry final_hc_collapse_q4_{};
-    std::array<Q4PipelineEntry, 4u> lm_head_q8_gemv_q4_{};
+    std::array<Q4PipelineEntry, 5u> lm_head_q8_gemv_q4_{};
     Q4PipelineEntry lm_head_argmax_topk_q4_{};
     Q4PipelineEntry mtp_fusion_norm_q4_{};
     Q4PipelineEntry gdn_conv_rollback_commit_{};

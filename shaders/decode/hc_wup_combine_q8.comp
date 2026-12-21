@@ -11,16 +11,28 @@
 
 #include "q8_unpack.glslh"
 
-// Milestone 1G Slice 4: Fused Full-GPU HC W_up [8192, 256] Q8_0_BLK32 + Sigmoid + 4-Stream COMBINE_WUP
-// - WG=(128,1,1) = 4 Wave32s/WG, grid=(512,1,1) = 1 hidden dim d per Wave32 (2048 waves = 32 waves/SIMD32).
+// Milestone 1G Slice 4 / Decode Slice 3:
+// Fused Full-GPU HC W_up [8192, 256] Q8_0_BLK32 + Sigmoid + 4-Stream COMBINE_WUP
+// - WG=(128,1,1) = 4 Wave32s/WG, grid=(512,1,1) = 4 consecutive hidden dims d per WG (1 per Wave32).
 // - All 32 lanes active: s = lane >> 3 (4 HC streams), k_blk = lane & 7u (8 x 32 = 256 K-elements).
-// - Reuses exact PcHcWupCombineNvfp4 (72 B) push-constant layout; 0 B LDS, <= 64 VGPR, 0 spills, cyc == 0.
+// - Decode Slice 3:
+//     * Hoisted Q8 unpack across SPEC_M=2,3 + block-base BDA offset folding (offset:0..112).
+//     * Parallel 4-stream h_norm load on lanes {0,8,16,24} (no first barrier!).
+//     * Single barrier + 48 B LDS for vectorized vec4 (global_store_b128) mixed_out & PCIe ReBAR
+//       mirror stores (4x fewer VRAM stores and 4x fewer PCIe ReBAR transactions!).
+// - Reuses exact PcHcWupCombineNvfp4 (72 B) push-constant layout; <= 1024 B LDS, <= 64 VGPR, 16 waves, 0 spills.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint SPEC_M = 0u; // 0 = dynamic pc.active_m, 1..3 = specialized Tiny-GEMM
 
 #define HC_WUP_COMBINE_FLAG_OUT_FP16        (1u << 0)
 #define HC_WUP_COMBINE_FLAG_MIRROR_TO_REBAR (1u << 1)
 
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4WO {
+    vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2WO {
+    uvec2 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
     float data[];
 };
@@ -46,12 +58,49 @@ layout(push_constant) uniform PC {
     uint     pad0;              // +0x44: 0
 } pc;
 
+shared float s_out[4][4]; // [m][wave_id d_off]: 64 B
+
+float reduce8_sigmoid(float acc) {
+    acc += subgroupShuffleXor(acc, 1u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 4u);
+    return 1.0 / (1.0 + exp(-acc));
+}
+
+void store_mixed_vec4(uint m, uint wg_x, uint h_v4, vec4 v, bool out_f16, bool mirror) {
+    uint out_v4 = m * h_v4 + wg_x;
+    if (out_f16) {
+        Uvec2WO(pc.mixed_out_addr).data[out_v4] = uvec2(
+            packHalf2x16(vec2(v.x, v.y)),
+            packHalf2x16(vec2(v.z, v.w))
+        );
+    } else {
+        Vec4WO(pc.mixed_out_addr).data[out_v4] = v;
+    }
+    if (mirror) {
+        Vec4WO(pc.rebar_mirror_addr).data[out_v4] = v;
+    }
+}
+
+void store_mixed_scalar(uint m, uint d, float mixed, bool out_f16, bool mirror) {
+    uint out_idx = m * pc.hidden_dim + d;
+    if (out_f16) {
+        F16WO(pc.mixed_out_addr).data[out_idx] = float16_t(mixed);
+    } else {
+        F32WO(pc.mixed_out_addr).data[out_idx] = mixed;
+    }
+    if (mirror) {
+        F32WO(pc.rebar_mirror_addr).data[out_idx] = mixed;
+    }
+}
+
 void main() {
     uint tid     = gl_LocalInvocationID.x;
     uint wave_id = tid >> 5;   // 0..3
     uint lane    = tid & 31u;  // 0..31
-    uint d       = gl_WorkGroupID.x * 4u + wave_id;
-    if (d >= pc.hidden_dim) return;
+    uint wg_x    = gl_WorkGroupID.x;
+    uint d       = wg_x * 4u + wave_id;
+    uint h_v4    = pc.hidden_dim >> 2;
 
     uint s      = lane >> 3;    // 0..3 (HC stream)
     uint k_blk  = lane & 7u;    // 0..7 (8 x 32 = 256 K-elements)
@@ -59,51 +108,157 @@ void main() {
     uint row    = s * pc.hidden_dim + d;
     uint blk_i  = row * n_blk + k_blk;
 
-    // Load Q8_0_BLK32 weights + FP16 block scale ONCE and reuse across all m in [0..m_limit)
-    Q8Uvec4RO w_q8 = Q8Uvec4RO(pc.w_nib_addr);
-    uvec4 w_lo = w_q8.data[blk_i * 2u + 0u];
-    uvec4 w_hi = w_q8.data[blk_i * 2u + 1u];
-    float w_sc = float(Q8F16RO(pc.w_scl_addr).data[blk_i]) * pc.tensor_scale;
+    // Load Q8_0_BLK32 weights + FP16 block scale ONCE and reuse across all SPEC_M tokens
+    Q8Uvec4RO wb = Q8Uvec4RO(pc.w_nib_addr + uint64_t(blk_i) * 32ul);
+    bool valid_d = (d < pc.hidden_dim);
+    uvec4 w_lo = valid_d ? wb.data[0u] : uvec4(0u);
+    uvec4 w_hi = valid_d ? wb.data[1u] : uvec4(0u);
+    float w_sc = valid_d ? (float(Q8F16RO(pc.w_scl_addr + uint64_t(blk_i) * 2ul).data[0u]) * pc.tensor_scale) : 0.0;
 
-    Q8Vec4RO z_ro = Q8Vec4RO(pc.z256_addr);
     F32RO   hn_ro = F32RO(pc.h_norm_addr);
     bool out_f16  = (pc.flags & HC_WUP_COMBINE_FLAG_OUT_FP16) != 0u;
     bool mirror   = ((pc.flags & HC_WUP_COMBINE_FLAG_MIRROR_TO_REBAR) != 0u) && (pc.rebar_mirror_addr != 0ul);
-    uint k_off    = k_blk * 32u;
+    uint64_t z_row_bytes = uint64_t(pc.k_dim) * 4ul;
+    uint64_t z0_blk      = pc.z256_addr + uint64_t(k_blk) * 128ul;
+    uint     hn_s_off    = s * pc.hidden_dim + d;
+    uint     hn_m_stride = 4u * pc.hidden_dim;
 
-    uint m_limit = (SPEC_M > 0u) ? SPEC_M : pc.active_m;
-    for (uint m = 0u; m < m_limit; ++m) {
-        uint z_v4_base = (m * pc.k_dim + k_off) >> 2;
-        float acc = q8_dot32_f32(w_lo, w_hi, z_ro, z_v4_base) * w_sc;
-
-        // 8-lane quarter-wave reduction across k_blk in 0..7
-        acc += subgroupShuffleXor(acc, 1u);
-        acc += subgroupShuffleXor(acc, 2u);
-        acc += subgroupShuffleXor(acc, 4u);
-
-        float wup = 1.0 / (1.0 + exp(-acc));
-        float w0  = subgroupShuffle(wup, 0u);
-        float w1  = subgroupShuffle(wup, 8u);
-        float w2  = subgroupShuffle(wup, 16u);
-        float w3  = subgroupShuffle(wup, 24u);
-
-        if (lane == 0u) {
-            uint mb = m * (4u * pc.hidden_dim);
-            float c = 0.0;
-            c = fma(w0, hn_ro.data[mb + 0u * pc.hidden_dim + d], c);
-            c = fma(w1, hn_ro.data[mb + 1u * pc.hidden_dim + d], c);
-            c = fma(w2, hn_ro.data[mb + 2u * pc.hidden_dim + d], c);
-            c = fma(w3, hn_ro.data[mb + 3u * pc.hidden_dim + d], c);
-            float mixed = c * 0.25;
-
-            uint out_idx = m * pc.hidden_dim + d;
-            if (out_f16) {
-                F16WO(pc.mixed_out_addr).data[out_idx] = float16_t(mixed);
-            } else {
-                F32WO(pc.mixed_out_addr).data[out_idx] = mixed;
+    if (SPEC_M == 1u) {
+        float wup0 = reduce8_sigmoid(q8_dot32_f32_blk(w_lo, w_hi, Q8Vec4RO(z0_blk)) * w_sc);
+        float p0   = (k_blk == 0u && valid_d) ? (wup0 * hn_ro.data[hn_s_off]) : 0.0;
+        p0 += subgroupShuffleXor(p0, 8u);
+        p0 += subgroupShuffleXor(p0, 16u);
+        if (mirror) {
+            if (lane == 0u) s_out[0][wave_id] = p0 * 0.25;
+            barrier();
+            if (tid == 0u && wg_x < h_v4) {
+                store_mixed_vec4(0u, wg_x, h_v4,
+                                 vec4(s_out[0][0], s_out[0][1], s_out[0][2], s_out[0][3]),
+                                 out_f16, true);
             }
-            if (mirror) {
-                F32WO(pc.rebar_mirror_addr).data[out_idx] = mixed;
+        } else if (lane == 0u && valid_d) {
+            store_mixed_scalar(0u, d, p0 * 0.25, out_f16, false);
+        }
+    } else if (SPEC_M == 2u) {
+        vec2 a = q8_dot32_f32_m2_blk(w_lo, w_hi, Q8Vec4RO(z0_blk), Q8Vec4RO(z0_blk + z_row_bytes)) * w_sc;
+        float wup0 = reduce8_sigmoid(a.x);
+        float wup1 = reduce8_sigmoid(a.y);
+        float p0 = 0.0, p1 = 0.0;
+        if (k_blk == 0u && valid_d) {
+            float h0 = hn_ro.data[0u * hn_m_stride + hn_s_off];
+            float h1 = hn_ro.data[1u * hn_m_stride + hn_s_off];
+            p0 = wup0 * h0;
+            p1 = wup1 * h1;
+        }
+        p0 += subgroupShuffleXor(p0, 8u);
+        p1 += subgroupShuffleXor(p1, 8u);
+        p0 += subgroupShuffleXor(p0, 16u);
+        p1 += subgroupShuffleXor(p1, 16u);
+        if (mirror) {
+            if (lane == 0u) {
+                s_out[0][wave_id] = p0 * 0.25;
+                s_out[1][wave_id] = p1 * 0.25;
+            }
+            barrier();
+            if (tid < 2u && wg_x < h_v4) {
+                store_mixed_vec4(tid, wg_x, h_v4,
+                                 vec4(s_out[tid][0], s_out[tid][1], s_out[tid][2], s_out[tid][3]),
+                                 out_f16, true);
+            }
+        } else if (lane == 0u && valid_d) {
+            store_mixed_scalar(0u, d, p0 * 0.25, out_f16, false);
+            store_mixed_scalar(1u, d, p1 * 0.25, out_f16, false);
+        }
+    } else if (SPEC_M == 3u) {
+        vec3 a = q8_dot32_f32_m3_blk(w_lo, w_hi, Q8Vec4RO(z0_blk), Q8Vec4RO(z0_blk + z_row_bytes), Q8Vec4RO(z0_blk + z_row_bytes * 2ul)) * w_sc;
+        float wup0 = reduce8_sigmoid(a.x);
+        float wup1 = reduce8_sigmoid(a.y);
+        float wup2 = reduce8_sigmoid(a.z);
+        float p0 = 0.0, p1 = 0.0, p2 = 0.0;
+        if (k_blk == 0u && valid_d) {
+            float h0 = hn_ro.data[0u * hn_m_stride + hn_s_off];
+            float h1 = hn_ro.data[1u * hn_m_stride + hn_s_off];
+            float h2 = hn_ro.data[2u * hn_m_stride + hn_s_off];
+            p0 = wup0 * h0;
+            p1 = wup1 * h1;
+            p2 = wup2 * h2;
+        }
+        p0 += subgroupShuffleXor(p0, 8u);
+        p1 += subgroupShuffleXor(p1, 8u);
+        p2 += subgroupShuffleXor(p2, 8u);
+        p0 += subgroupShuffleXor(p0, 16u);
+        p1 += subgroupShuffleXor(p1, 16u);
+        p2 += subgroupShuffleXor(p2, 16u);
+        if (mirror) {
+            if (lane == 0u) {
+                s_out[0][wave_id] = p0 * 0.25;
+                s_out[1][wave_id] = p1 * 0.25;
+                s_out[2][wave_id] = p2 * 0.25;
+            }
+            barrier();
+            if (tid < 3u && wg_x < h_v4) {
+                store_mixed_vec4(tid, wg_x, h_v4,
+                                 vec4(s_out[tid][0], s_out[tid][1], s_out[tid][2], s_out[tid][3]),
+                                 out_f16, true);
+            }
+        } else if (lane == 0u && valid_d) {
+            store_mixed_scalar(0u, d, p0 * 0.25, out_f16, false);
+            store_mixed_scalar(1u, d, p1 * 0.25, out_f16, false);
+            store_mixed_scalar(2u, d, p2 * 0.25, out_f16, false);
+        }
+    } else if (SPEC_M == 4u) {
+        vec4 a = q8_dot32_f32_m4_blk(w_lo, w_hi,
+                                     Q8Vec4RO(z0_blk),
+                                     Q8Vec4RO(z0_blk + z_row_bytes),
+                                     Q8Vec4RO(z0_blk + z_row_bytes * 2ul),
+                                     Q8Vec4RO(z0_blk + z_row_bytes * 3ul)) * w_sc;
+        float wup0 = reduce8_sigmoid(a.x);
+        float wup1 = reduce8_sigmoid(a.y);
+        float wup2 = reduce8_sigmoid(a.z);
+        float wup3 = reduce8_sigmoid(a.w);
+        float p0 = 0.0, p1 = 0.0, p2 = 0.0, p3 = 0.0;
+        if (k_blk == 0u && valid_d) {
+            p0 = wup0 * hn_ro.data[0u * hn_m_stride + hn_s_off];
+            p1 = wup1 * hn_ro.data[1u * hn_m_stride + hn_s_off];
+            p2 = wup2 * hn_ro.data[2u * hn_m_stride + hn_s_off];
+            p3 = wup3 * hn_ro.data[3u * hn_m_stride + hn_s_off];
+        }
+        p0 += subgroupShuffleXor(p0, 8u);
+        p1 += subgroupShuffleXor(p1, 8u);
+        p2 += subgroupShuffleXor(p2, 8u);
+        p3 += subgroupShuffleXor(p3, 8u);
+        p0 += subgroupShuffleXor(p0, 16u);
+        p1 += subgroupShuffleXor(p1, 16u);
+        p2 += subgroupShuffleXor(p2, 16u);
+        p3 += subgroupShuffleXor(p3, 16u);
+        if (mirror) {
+            if (lane == 0u) {
+                s_out[0][wave_id] = p0 * 0.25;
+                s_out[1][wave_id] = p1 * 0.25;
+                s_out[2][wave_id] = p2 * 0.25;
+                s_out[3][wave_id] = p3 * 0.25;
+            }
+            barrier();
+            if (tid < 4u && wg_x < h_v4) {
+                store_mixed_vec4(tid, wg_x, h_v4,
+                                 vec4(s_out[tid][0], s_out[tid][1], s_out[tid][2], s_out[tid][3]),
+                                 out_f16, true);
+            }
+        } else if (lane == 0u && valid_d) {
+            store_mixed_scalar(0u, d, p0 * 0.25, out_f16, false);
+            store_mixed_scalar(1u, d, p1 * 0.25, out_f16, false);
+            store_mixed_scalar(2u, d, p2 * 0.25, out_f16, false);
+            store_mixed_scalar(3u, d, p3 * 0.25, out_f16, false);
+        }
+    } else {
+        if (!valid_d) return;
+        for (uint m = 0u; m < pc.active_m; ++m) {
+            float wup = reduce8_sigmoid(q8_dot32_f32_blk(w_lo, w_hi, Q8Vec4RO(z0_blk + uint64_t(m) * z_row_bytes)) * w_sc);
+            float p   = (k_blk == 0u) ? (wup * hn_ro.data[m * hn_m_stride + hn_s_off]) : 0.0;
+            p += subgroupShuffleXor(p, 8u);
+            p += subgroupShuffleXor(p, 16u);
+            if (lane == 0u) {
+                store_mixed_scalar(m, d, p * 0.25, out_f16, mirror);
             }
         }
     }

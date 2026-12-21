@@ -98,7 +98,7 @@ void main() {
         ind.cmds[IND_CMD_EMBED_HC_INIT].pad = 0u;
 
         ind.cmds[IND_CMD_LM_HEAD_Q8].x = lm_wgs;
-        ind.cmds[IND_CMD_LM_HEAD_Q8].y = (active_m <= 3u) ? 1u : active_m;
+        ind.cmds[IND_CMD_LM_HEAD_Q8].y = (active_m <= 4u) ? 1u : active_m;
         ind.cmds[IND_CMD_LM_HEAD_Q8].z = 1u;
         ind.cmds[IND_CMD_LM_HEAD_Q8].pad = 0u;
 

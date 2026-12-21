@@ -1664,7 +1664,24 @@ def _build_baseline_payload(
     }
 
 
+def _normalize_extra_decode_args(raw: Any) -> List[str]:
+    """Flatten repeatable/quoted --extra-decode-args into a clean argv token list."""
+    if not raw:
+        return []
+    out: List[str] = []
+    if isinstance(raw, str):
+        return shlex.split(raw)
+    for item in raw:
+        if isinstance(item, (list, tuple)):
+            for sub in item:
+                out.extend(shlex.split(str(sub)))
+        else:
+            out.extend(shlex.split(str(item)))
+    return out
+
+
 def cmd_baseline(args: argparse.Namespace) -> int:
+    args.extra_decode_args = _normalize_extra_decode_args(args.extra_decode_args)
     expected_levels = ("profile_peak", "high", "manual", "auto") if args.allow_high else ("profile_peak",)
     ok, pre = check_preflight(
         sysfs_root=args.sysfs_root, proc_root=args.proc_root, preferred_card=args.drm_card,
@@ -1839,6 +1856,10 @@ def _evaluate_candidate_core(
     args.moe_layers = int(base_cfg.get("moe_layers", args.moe_layers))
     args.top_k = int(base_cfg.get("top_k", args.top_k))
     args.vocab_size = int(base_cfg.get("vocab_size", args.vocab_size))
+    if args.extra_decode_args is None:
+        args.extra_decode_args = list(base_cfg.get("extra_decode_args", []))
+    else:
+        args.extra_decode_args = _normalize_extra_decode_args(args.extra_decode_args)
     tokens_csv = base_cfg["tokens_csv"]
 
     # Hard guard: --no-require-exact-tokens CANNOT be used without --run-kld (no silent bypass!)
@@ -1916,8 +1937,13 @@ def _evaluate_candidate_core(
         )
 
     work_dir = Path(tempfile.mkdtemp(prefix="q4_oracle_confirm_" if is_confirmation else "q4_oracle_eval_"))
-    base_model = Path(base_cfg["model"]) if base_cfg.get("model") else args.model
-    cand_model = args.candidate_model if getattr(args, "candidate_model", None) is not None else args.model
+    base_model = Path(base_cfg["model"]) if base_cfg.get("model") else (args.model or DEFAULT_MODEL)
+    cand_model = (
+        args.candidate_model
+        if getattr(args, "candidate_model", None) is not None
+        else (args.model if args.model is not None else base_model)
+    )
+    args.model = cand_model
     try:
         if use_interleaved:
             live_base, cand = run_interleaved_abba_suite(
@@ -2641,7 +2667,7 @@ def _add_common_run_args(p: argparse.ArgumentParser, is_eval: bool = False) -> N
     p.add_argument("--repo", type=Path, default=DEFAULT_REPO)
     p.add_argument("--decode-bin", type=Path, default=DEFAULT_DECODE_BIN)
     p.add_argument("--shader-dir", type=Path, default=None, help="Optional compiled SPIR-V directory for this binary.")
-    p.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    p.add_argument("--model", type=Path, default=(None if is_eval else DEFAULT_MODEL))
     p.add_argument("--engram", type=Path, default=DEFAULT_ENGRAM)
     if is_eval:
         p.add_argument("--mode", type=str, default=None, choices=("headless-264k", "headless-32k", "wayland-32k"))
@@ -2668,7 +2694,13 @@ def _add_common_run_args(p: argparse.ArgumentParser, is_eval: bool = False) -> N
     p.add_argument("--max-boundary-cpu-misses", type=int, default=None)
     p.add_argument("--no-rtr", dest="capture_rtr", action="store_false", default=True)
     p.add_argument("--trace-all", action="store_true")
-    p.add_argument("--extra-decode-args", nargs="*", default=[])
+    p.add_argument(
+        "--extra-decode-args",
+        action="append",
+        nargs="+",
+        default=(None if is_eval else []),
+        help="Extra args forwarded to qwen4_decode (repeatable or quoted string, e.g. --extra-decode-args=\"--cpu-moe-int8\"). In eval/confirm, omitted inherits baseline.",
+    )
     p.add_argument(
         "--inter-trial-sleep",
         type=float,

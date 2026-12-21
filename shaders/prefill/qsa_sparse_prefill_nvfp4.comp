@@ -1,0 +1,223 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "nvfp4_unpack.glslh"
+#include "rmsnorm_common.glslh"
+
+// Phase 2A Slice 2: QSA Long-Prefill Block-4 Sparse Attention over Native NVFP4 KV Pages
+// - 16Q / 2KV (8:1 GQA), head_dim = 256, Top-512 complete blocks + unconditional 0..3 partial tail (<= 2,051 tokens/query).
+// - WG=(256, 1, 1) = 8 Wave32s (all 8 GQA Q-heads sharing 1 KV head), grid=(q_sub_len, 2, 1).
+// - 4,096 B LDS cooperative 1x NVFP4->FP16 block unpack (128 threads -> K[4,256], 128 threads -> V[4,256]).
+// - Block-level online FP32 softmax + packed v_pk_fma_f16 V accumulation widened to FP32 O_acc[8].
+// - Optional fused sigmoid(gate) epilogue (APPLY_SIGMOID_GATE) -> FP16 or FP32 O_out.
+// - Target: <= 80 VGPR (target <= 64), >= 12 waves/SIMD, 4.0 KiB LDS, 0/0 spills.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define QSA_SPARSE_PREFILL_FLAG_APPLY_SIGMOID_GATE (1u << 0)
+#define QSA_SPARSE_PREFILL_FLAG_GATE_IS_FP16       (1u << 1)
+#define QSA_SPARSE_PREFILL_FLAG_OUT_FP16           (1u << 2)
+#define QSA_SPARSE_PREFILL_FLAG_GATE_INTERLEAVED   (1u << 3)
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly  buffer U64RO     { uint64_t  data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer U32RO     { uint      data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F16Vec2RO { f16vec2   data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32RO     { float     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly  buffer F16RO     { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO     { float     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F16Vec2WO { f16vec2   data[]; };
+
+// Exact mirror of qwen4::PcQsaSparsePrefillNvfp4 (64 B, push_constants_2a.h)
+layout(push_constant) uniform PC {
+    uint64_t q_rot_addr;
+    uint64_t gate_addr;
+    uint64_t kv_page_bda_addr;
+    uint64_t sel_blk_addr;
+    uint64_t o_out_addr;
+    uint     pos_base;
+    uint     q_sub_offset;
+    uint     q_sub_len;
+    uint     gate_stride;
+    float    inv_sqrt_d;
+    uint     flags;
+} pc;
+
+shared f16vec2 s_k[4u * 128u]; // 2,048 B
+shared f16vec2 s_v[4u * 128u]; // 2,048 B (total 4,096 B LDS)
+
+void unpack_block_to_lds(uint64_t blk_bda, uint tid, bool is_v_loader,
+                         uint sub_idx, uint nib_off, uint scl_off, uint ld_sb) {
+    U32RO b_ro = U32RO(blk_bda);
+    uint word = b_ro.data[nib_off];
+    uint sw   = b_ro.data[scl_off];
+    float scl = unpack_1_e4m3_scale_x16_f32((sw >> ld_sb) & 0xFFu);
+    f16vec2 u0 = unpack_2_e2m1_norm( word         & 0xFFu);
+    f16vec2 u1 = unpack_2_e2m1_norm((word >>  8u) & 0xFFu);
+    f16vec2 u2 = unpack_2_e2m1_norm((word >> 16u) & 0xFFu);
+    f16vec2 u3 = unpack_2_e2m1_norm((word >> 24u) & 0xFFu);
+
+    f16vec2 p0 = f16vec2(float16_t(float(u0.x) * scl), float16_t(float(u0.y) * scl));
+    f16vec2 p1 = f16vec2(float16_t(float(u1.x) * scl), float16_t(float(u1.y) * scl));
+    f16vec2 p2 = f16vec2(float16_t(float(u2.x) * scl), float16_t(float(u2.y) * scl));
+    f16vec2 p3 = f16vec2(float16_t(float(u3.x) * scl), float16_t(float(u3.y) * scl));
+
+    uint dst = sub_idx * 4u;
+    if (!is_v_loader) {
+        s_k[dst + 0u] = p0; s_k[dst + 1u] = p1; s_k[dst + 2u] = p2; s_k[dst + 3u] = p3;
+    } else {
+        s_v[dst + 0u] = p0; s_v[dst + 1u] = p1; s_v[dst + 2u] = p2; s_v[dst + 3u] = p3;
+    }
+}
+
+void attend_block_from_lds(f16vec2 q0, f16vec2 q1, f16vec2 q2, f16vec2 q3,
+                           uint lane, float scale_log2, uint valid_toks,
+                           inout float m_i, inout float l_i, inout float o_acc[8]) {
+    float sc[4];
+    [[unroll]] for (uint tok = 0u; tok < 4u; ++tok) {
+        uint ko = tok * 128u + lane * 4u;
+        f16vec2 dk = fma(s_k[ko + 0u], q0, f16vec2(float16_t(0.0)));
+        dk = fma(s_k[ko + 1u], q1, dk);
+        dk = fma(s_k[ko + 2u], q2, dk);
+        dk = fma(s_k[ko + 3u], q3, dk);
+        float d = subgroupAdd(float(dk.x) + float(dk.y)) * scale_log2;
+        sc[tok] = (tok < valid_toks) ? d : -1e30;
+    }
+
+    float m_blk = max(max(sc[0], sc[1]), max(sc[2], sc[3]));
+    float m_new = max(m_i, m_blk);
+    float alpha = exp2(m_i - m_new);
+    float pr0 = (0u < valid_toks) ? exp2(sc[0] - m_new) : 0.0;
+    float pr1 = (1u < valid_toks) ? exp2(sc[1] - m_new) : 0.0;
+    float pr2 = (2u < valid_toks) ? exp2(sc[2] - m_new) : 0.0;
+    float pr3 = (3u < valid_toks) ? exp2(sc[3] - m_new) : 0.0;
+    m_i = m_new;
+    l_i = fma(l_i, alpha, (pr0 + pr1) + (pr2 + pr3));
+
+    f16vec2 wp0 = f16vec2(float16_t(pr0));
+    f16vec2 wp1 = f16vec2(float16_t(pr1));
+    f16vec2 wp2 = f16vec2(float16_t(pr2));
+    f16vec2 wp3 = f16vec2(float16_t(pr3));
+
+    uint vo0 = 0u * 128u + lane * 4u;
+    uint vo1 = 1u * 128u + lane * 4u;
+    uint vo2 = 2u * 128u + lane * 4u;
+    uint vo3 = 3u * 128u + lane * 4u;
+
+    f16vec2 bv0 = fma(wp3, s_v[vo3 + 0u], fma(wp2, s_v[vo2 + 0u], fma(wp1, s_v[vo1 + 0u], wp0 * s_v[vo0 + 0u])));
+    f16vec2 bv1 = fma(wp3, s_v[vo3 + 1u], fma(wp2, s_v[vo2 + 1u], fma(wp1, s_v[vo1 + 1u], wp0 * s_v[vo0 + 1u])));
+    f16vec2 bv2 = fma(wp3, s_v[vo3 + 2u], fma(wp2, s_v[vo2 + 2u], fma(wp1, s_v[vo1 + 2u], wp0 * s_v[vo0 + 2u])));
+    f16vec2 bv3 = fma(wp3, s_v[vo3 + 3u], fma(wp2, s_v[vo2 + 3u], fma(wp1, s_v[vo1 + 3u], wp0 * s_v[vo0 + 3u])));
+
+    o_acc[0] = fma(o_acc[0], alpha, float(bv0.x));
+    o_acc[1] = fma(o_acc[1], alpha, float(bv0.y));
+    o_acc[2] = fma(o_acc[2], alpha, float(bv1.x));
+    o_acc[3] = fma(o_acc[3], alpha, float(bv1.y));
+    o_acc[4] = fma(o_acc[4], alpha, float(bv2.x));
+    o_acc[5] = fma(o_acc[5], alpha, float(bv2.y));
+    o_acc[6] = fma(o_acc[6], alpha, float(bv3.x));
+    o_acc[7] = fma(o_acc[7], alpha, float(bv3.y));
+}
+
+void main() {
+    uint t_local = gl_WorkGroupID.x; // 0..q_sub_len-1
+    uint kv_head = gl_WorkGroupID.y; // 0..1
+    if (t_local >= pc.q_sub_len) return;
+
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5u;  // 0..7 (8 GQA Q-heads)
+    uint lane    = tid & 31u;  // 0..31 (8 dims/lane)
+    uint q_head  = kv_head * 8u + wave_id;
+    uint t_chunk = pc.q_sub_offset + t_local;
+
+    F16Vec2RO q_buf   = F16Vec2RO(pc.q_rot_addr);
+    U64RO     pg_tb   = U64RO(pc.kv_page_bda_addr);
+    U32RO     sel_buf = U32RO(pc.sel_blk_addr);
+
+    uint q_off = (t_chunk * 16u + q_head) * 128u + lane * 4u;
+    f16vec2 q0 = q_buf.data[q_off + 0u];
+    f16vec2 q1 = q_buf.data[q_off + 1u];
+    f16vec2 q2 = q_buf.data[q_off + 2u];
+    f16vec2 q3 = q_buf.data[q_off + 3u];
+
+    float o_acc[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) o_acc[i] = 0.0;
+    float m_i = -1e30;
+    float l_i = 0.0;
+
+    uint pos_q           = pc.pos_base + t_chunk;
+    uint complete_groups = (pos_q + 1u) >> 2u;
+    uint tail_len        = (pos_q + 1u) & 3u;
+    uint num_sel         = min(complete_groups, 512u);
+
+    const float LOG2E = 1.4426950408889634;
+    float scale_log2  = pc.inv_sqrt_d * LOG2E;
+    uint  sel_base    = t_local * 512u;
+
+    bool is_v_loader = (tid >= 128u);
+    uint sub_idx     = tid & 127u;
+    uint ld_t        = sub_idx >> 5u;
+    uint ld_l        = sub_idx & 31u;
+    uint ld_sw       = ld_l >> 3u;
+    uint ld_sb       = ((ld_l >> 1u) & 3u) * 8u;
+    uint nib_off     = (is_v_loader ? 128u : 0u) + sub_idx;
+    uint scl_off     = (is_v_loader ? 272u : 256u) + ld_t * 4u + ld_sw;
+
+    // 1. Attend over selected complete blocks (all 4 tokens strictly <= pos_q)
+    for (uint bi = 0u; bi < num_sel; ++bi) {
+        uint bid = sel_buf.data[sel_base + bi];
+        uint64_t blk_bda = pg_tb.data[bid >> 4u] + uint64_t(kv_head * 16u + (bid & 15u)) * 1152ul;
+        unpack_block_to_lds(blk_bda, tid, is_v_loader, sub_idx, nib_off, scl_off, ld_sb);
+        barrier();
+        attend_block_from_lds(q0, q1, q2, q3, lane, scale_log2, 4u, m_i, l_i, o_acc);
+        barrier();
+    }
+
+    // 2. Unconditional partial tail (0..3 tokens outside Top-512 budget, include_tail = True)
+    if (tail_len > 0u) {
+        uint bid = complete_groups;
+        uint64_t blk_bda = pg_tb.data[bid >> 4u] + uint64_t(kv_head * 16u + (bid & 15u)) * 1152ul;
+        unpack_block_to_lds(blk_bda, tid, is_v_loader, sub_idx, nib_off, scl_off, ld_sb);
+        barrier();
+        attend_block_from_lds(q0, q1, q2, q3, lane, scale_log2, tail_len, m_i, l_i, o_acc);
+        barrier();
+    }
+
+    // 3. Normalize + optional fused sigmoid(gate) epilogue -> FP16 or FP32 O_out
+    float inv_l = (l_i > 0.0) ? (1.0 / l_i) : 0.0;
+    bool apply_gate = ((pc.flags & QSA_SPARSE_PREFILL_FLAG_APPLY_SIGMOID_GATE) != 0u) && (pc.gate_addr != 0ul);
+    bool gate_f16   = (pc.flags & QSA_SPARSE_PREFILL_FLAG_GATE_IS_FP16) != 0u;
+    bool gate_inter = (pc.flags & QSA_SPARSE_PREFILL_FLAG_GATE_INTERLEAVED) != 0u;
+    bool out_f16    = (pc.flags & QSA_SPARSE_PREFILL_FLAG_OUT_FP16) != 0u;
+
+    uint g_base = t_chunk * pc.gate_stride + (gate_inter ? (q_head * 512u + 256u) : (q_head * 256u)) + lane * 8u;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        float val = o_acc[i] * inv_l;
+        if (apply_gate) {
+            float gv = gate_f16 ? float(F16RO(pc.gate_addr).data[g_base + i])
+                                : F32RO(pc.gate_addr).data[g_base + i];
+            val *= qwen4_sigmoid_f32(gv);
+        }
+        o_acc[i] = val;
+    }
+
+    uint o_base = (t_chunk * 16u + q_head) * 256u + lane * 8u;
+    if (out_f16) {
+        F16Vec2WO o16 = F16Vec2WO(pc.o_out_addr);
+        uint o_v2 = o_base >> 1u;
+        o16.data[o_v2 + 0u] = f16vec2(float16_t(o_acc[0]), float16_t(o_acc[1]));
+        o16.data[o_v2 + 1u] = f16vec2(float16_t(o_acc[2]), float16_t(o_acc[3]));
+        o16.data[o_v2 + 2u] = f16vec2(float16_t(o_acc[4]), float16_t(o_acc[5]));
+        o16.data[o_v2 + 3u] = f16vec2(float16_t(o_acc[6]), float16_t(o_acc[7]));
+    } else {
+        F32WO o32 = F32WO(pc.o_out_addr);
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) o32.data[o_base + i] = o_acc[i];
+    }
+}

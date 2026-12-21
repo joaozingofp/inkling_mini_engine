@@ -39,6 +39,14 @@ public:
     VkQueue compute_queue() const noexcept { return compute_queue_; }
     uint32_t compute_queue_family() const noexcept { return compute_qfam_; }
     VkCommandPool command_pool() const noexcept { return cmd_pool_; }
+    // Phase 2A Slice 4A: Optional dedicated SDMA / async transfer queue + timeline semaphores
+    VkQueue transfer_queue() const noexcept { return transfer_queue_; }
+    uint32_t transfer_queue_family() const noexcept { return transfer_qfam_; }
+    VkCommandPool transfer_command_pool() const noexcept { return transfer_cmd_pool_; }
+    bool has_async_transfer_queue() const noexcept { return has_async_transfer_; }
+    bool has_dedicated_sdma_queue() const noexcept { return has_dedicated_sdma_; }
+    bool has_dedicated_transfer_queue() const noexcept { return has_dedicated_sdma_; }
+    bool has_timeline_semaphore() const noexcept { return has_timeline_semaphore_; }
     const VkPhysicalDeviceMemoryProperties& memory_properties() const noexcept { return mem_props_; }
     const VkPhysicalDeviceProperties& device_properties() const noexcept { return dev_props_; }
 
@@ -76,6 +84,13 @@ private:
     VkQueue compute_queue_ = VK_NULL_HANDLE;
     uint32_t compute_qfam_ = UINT32_MAX;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+
+    VkQueue transfer_queue_ = VK_NULL_HANDLE;
+    uint32_t transfer_qfam_ = UINT32_MAX;
+    VkCommandPool transfer_cmd_pool_ = VK_NULL_HANDLE;
+    bool has_async_transfer_ = false;
+    bool has_dedicated_sdma_ = false;
+    bool has_timeline_semaphore_ = false;
 
     VkPhysicalDeviceProperties dev_props_{};
     VkPhysicalDeviceMemoryProperties mem_props_{};

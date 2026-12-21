@@ -37,9 +37,10 @@ inline constexpr uint32_t kResSkipWarmupTokens       = 32u;   // #32: 32-tok k=8
 inline constexpr float    kEwmaPrefetchMinAccuracy   = 0.85f; // #55: EWMA >= 85% gate
 inline constexpr float    kEwmaAlpha                 = 0.125f;
 
-// Milestone 1F Slice 3: Headless Submit-Boundary HQ-2 TinyLFU (Zero-NVMe RAM<->VRAM 4.5-bpw Swap)
+// Milestone 1F Slice 3 / Slice 5: Headless Submit-Boundary HQ-2 TinyLFU (Zero-NVMe RAM<->VRAM 4.5-bpw Swap)
 inline constexpr uint32_t kHeadlessLfuDefaultCadence   = 16u;
 inline constexpr uint32_t kHeadlessLfuMaxSwapsPerStep  = 4u;
+inline constexpr uint32_t kHeadlessLfuMaxSwapsCap      = 8u;
 inline constexpr uint32_t kHeadlessLfuDefaultAgePeriod = 128u;
 inline constexpr uint16_t kHeadlessLfuDefaultBootPrior = 2u;
 
@@ -50,13 +51,14 @@ struct PromoPrefetchConfig {
     uint32_t max_promos_per_block      = kMaxPromosPerWaylandBlock;
     uint32_t resskip_warmup_tokens     = kResSkipWarmupTokens;
     uint32_t num_layers                = kNumLayers;
-    // Milestone 1F Slice 3: Headless TinyLFU RAM<->VRAM 4.5-bpw Swap Policy
-    bool     headless_lfu_enabled      = false;
-    uint32_t headless_lfu_cadence      = kHeadlessLfuDefaultCadence;
-    uint32_t headless_lfu_max_swaps    = kHeadlessLfuMaxSwapsPerStep;
-    uint32_t headless_lfu_age_period   = kHeadlessLfuDefaultAgePeriod;
-    uint16_t headless_lfu_boot_prior   = kHeadlessLfuDefaultBootPrior;
-    bool     allow_nvme_promo_headless = false;
+    // Milestone 1F Slice 3 / Slice 6: Headless TinyLFU RAM<->VRAM 4.5-bpw Swap Policy
+    bool     headless_lfu_enabled          = false;
+    uint32_t headless_lfu_cadence          = kHeadlessLfuDefaultCadence;
+    uint32_t headless_lfu_max_swaps        = kHeadlessLfuMaxSwapsPerStep;
+    uint32_t headless_lfu_age_period       = kHeadlessLfuDefaultAgePeriod;
+    uint16_t headless_lfu_boot_prior       = kHeadlessLfuDefaultBootPrior;
+    bool     headless_lfu_adaptive_cadence = true;  // Slice 6: 8 tok (<128) -> 24 tok (128..255) -> 32 tok (256+)
+    bool     allow_nvme_promo_headless     = false;
 };
 
 struct PromoPrefetchStats {
@@ -91,6 +93,14 @@ public:
     PromoPrefetchController() noexcept = default;
 
     void init(const PromoPrefetchConfig& cfg, uint32_t total_vram_hot_slots) noexcept;
+    void set_base_vram_hot_slots(uint32_t base_vram_hot_slots) noexcept {
+        base_vram_hot_slots_ = base_vram_hot_slots;
+    }
+    void set_total_vram_hot_slots(uint32_t total_vram_hot_slots) noexcept {
+        total_vram_hot_slots_ = total_vram_hot_slots;
+    }
+    uint32_t base_vram_hot_slots() const noexcept { return base_vram_hot_slots_; }
+    uint32_t total_vram_hot_slots() const noexcept { return total_vram_hot_slots_; }
     void reset_stats() noexcept;
     void clear_pending_promos() noexcept { pending_promos_.clear(); }
     void reset_all() noexcept;
@@ -116,9 +126,17 @@ public:
     // Advances committed token count and returns true if a cadence window has elapsed.
     bool advance_headless_committed_tokens(uint32_t count) noexcept;
 
-    // Selects up to cfg_.headless_lfu_max_swaps (<= 4) deterministic RAM(4.5-bpw) <-> VRAM(4.5-bpw)
+    // Notifies adaptive cadence backoff of how many swaps were executed at the cadence boundary.
+    void note_headless_swap_batch_result(uint32_t swaps_done) noexcept;
+
+    // Seeds minimum heat for a prefill-warmed elastic expert so LFU respects prompt warmup.
+    void seed_expert_heat(uint32_t layer_id, uint32_t expert_id, uint16_t min_heat) noexcept;
+
+    // Selects up to cfg_.headless_lfu_max_swaps deterministic RAM(4.5-bpw) -> VRAM(4.5-bpw)
     // swap pairs satisfying HQ-2 (NVFP4_4_5BPW only), HQ-3 (never PINNED / L00-L01),
-    // 2-hit minimum (cand_heat >= 2), and >= 1.25x hysteresis (cand_heat * 4 >= victim_heat * 5).
+    // 2-hit minimum (cand_heat >= 2), and >= 1.5x hysteresis (cand_heat * 2 >= victim_heat * 3,
+    // cand_heat >= victim_heat + 2). When elastic shadow slots are active, restricts fast victims
+    // to elastic shadow slots (ZERO D2H copies!).
     void select_headless_lfu_swaps(const ErtTable& ert,
                                    std::vector<HeadlessSwapPair>* out_swaps) const noexcept;
 
@@ -196,6 +214,7 @@ private:
 
     PromoPrefetchConfig cfg_{};
     PromoPrefetchStats  stats_{};
+    uint32_t            base_vram_hot_slots_       = 0u;
     uint32_t            total_vram_hot_slots_      = 0u;
     uint32_t            epoch_                     = 0u;
     uint64_t            headless_committed_tokens_ = 0ULL;

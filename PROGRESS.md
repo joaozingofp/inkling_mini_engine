@@ -16,7 +16,8 @@
 | **Milestone 1D** | Full 40-Layer Headless 32k/264k + Wayland 32k + `.kvc` v2 + MTP Bring-Up | **PASSED & SIGNED OFF** (2026-12-07) | `@silicon-redteamer` **PASS** (0 P0/P1) |
 | **Milestone 1E** | Static CB Replay, Async Engram, 601-Dispatch Collapse, `SPEC_M` Tiny-GEMM, Slice 4.5 GPU Pass | **PASSED & SIGNED OFF** (`m1e-passed`) | `40.50 tok/s` HL 264k M=2 (`CV=0.26%`) |
 | **Milestone 1F** | Option C-HQ3 Manifest, Dual-Format `11.09 GiB` `UringPool`, Wayland Ranked RAM, Zero-NVMe TinyLFU, `-L 1F` `>= 50 tok/s` Gate | **PASSED & SIGNED OFF** (`m1f-passed`) | `57.15 tok/s` HL 264k M=2 (`ALL5` KLD `0.12885`) |
-| **Milestone 1G** | AVX2 `vpmaddubsw` CPU MoE, Planar `Q8_0_BLK32` Full Dense8 GPU Stack + Fused `hc_wup_combine_q8`, 9-pt `4/6+MSE` + 7-pt Q3 MSE Slab Repack, Dynamic VRAM Sizing & `--candidate-model` Oracle | **IN VERIFICATION (SLICE 1–4 CODE COMPLETE; PENDING HEADLESS TTY CONFIRM & TAG `m1g-passed`)** | `ALL5` KLD **`0.06351` (HQ-3 PASS)**, `53.92+ tok/s` HL 264k M=2 |
+| **Milestone 1G** | AVX2 `vpmaddubsw` CPU MoE, Planar `Q8_0_BLK32` Full Dense8 GPU Stack + Fused `hc_wup_combine_q8`, 9-pt `4/6+MSE` + 7-pt Q3 MSE Slab Repack, Dynamic VRAM Sizing & `--candidate-model` Oracle | **PASSED & SIGNED OFF** (`m1g-passed`) | `ALL5` KLD **`0.06351` (HQ-3 PASS)**, `53.92+ tok/s` HL 264k M=2 |
+| **Phase 2A** | Chunked Prefill Stack: `Q8/NVFP4/Q3/FP16` WMMA (`M64/M32` + Fused Gather/Scatter), `C=32` WY Gated DeltaNet, `<= 2k` FA-2 & `> 2k` Causal Block-4 Sparse QSA, 40-Layer Orchestrator w/ Transient VRAM Borrow/Restore, L3-Sized Dedicated-SDMA Overlap & `4k/32k/264k` `.kvc v2` Gate | **IN VERIFICATION — CODE COMPLETE; PENDING HEADLESS TTY 264K GATE & TAG `p2a-passed`** | `KLD = 4.55e-4`, `16/16` M=1/M=2 match, `0-ULP` `.kvc v2`, `WL32k <= 13.1 ms` |
 
 ---
 
@@ -188,4 +189,20 @@
 - **`qwen4_35b_a3b_dense8_4o6.q4k` (`17.80 GiB` trunk):** Mean KLD **`0.06351 ± 0.00438`** (`-50.7%` vs. `m1f` `0.12885`), **`HQ-3 PASS`**, `in_dist = 0.0522` (`<= 0.055`), `ood = 0.0718` (`<= 0.072`), `Top-1 = 89.28%` (`+2.55 pp`), `p95 = 0.2468`, `p99 = 0.5449`.
 
 ### 3. `[PENDING HEADLESS TTY CONFIRM]`
-- **Final `ctest -V -L 1G` (`HL 264k` Phase 2 `M=1/M=2/M=3` A/B) & `oracle_baseline_m1g_m2.json` `CONFIRMED_PROMOTE` + git tag `m1g-passed`:** `[PENDING HEADLESS TTY CONFIRM]`
+- **Final `ctest -V -L 1G` (`HL 264k` Phase 2 `M=1/M=2/M=3` A/B) & `oracle_baseline_m1g_m2.json` `CONFIRMED_PROMOTE` + git tag `m1g-passed`:** Completed (`m1g-passed`).
+
+---
+
+## Phase 2A Summary (Slices 1–4B Code Complete — Pending Headless TTY 264k Gate & Tag `p2a-passed`)
+
+### 1. Deliverables (Slices 1–4B)
+- **Slice 1 (Core Prefill Kernels & Cold-GDDR6 Gate):** Promoted `prefill_{q8,nvfp4,q3}_wmma.comp` (`M64/M32`, `STRIDE_U32=18`, `E_lds` aliased to `9.00/7.00 KiB` LDS, `8–12` waves/SIMD), `gdn_conv1d_prefill.comp`, `gdn_prefill_wy32.comp` (`C=32` FP32 WY, `0` NaN under extreme decay `alpha ∈ [1e-4, 0.99999]`), `hc_prefill_ops.comp`, `ple_prefill_gate_conv.comp` (`dilation=3`), `PrefillPipelines`, and `test_2a_prefill_core_kernels` (`-L 2A`).
+- **Slice 2 (QSA Long-Prefill Stack & Unaliased `264k` Gate):** Implemented `qsa_rope_kv_nvfp4_prefill.comp` (`0`-byte diff vs. decode KV/Idx pages + tail handoff), `qsa_indexer_prefill_{score_hist,top512}.comp`, `qsa_sparse_prefill_nvfp4.comp` (unconditional `0..3` partial tail), `qsa_gate_apply_prefill.comp`, verbatim `prefill_fa2_hd256.comp` (`<= 2,048`) wiring, and `test_2a_qsa_prefill_parity` (`-L 2A`, unaliased `153.3 MiB` `264k` cold-GDDR6 pool).
+- **Slice 3 (40-Layer Chunked Prefill Orchestrator & `.kvc v2` Parity):** Implemented `EngramReader::fetch_chunk`, `PrefillOrchestrator` (`B_chunk = 2,048`, transient VRAM tail-slot borrow + sequential `.q4k` `slab_4p5` restore with `0 B` extra host DDR4 & `0` dynamic `vkAllocateMemory`), `qwen4_decode --prefill-fast`, and `test_2a_40layer_prefill_parity` (`-L 2A`, `KLD = 4.55e-4`, `16/16` `M=1`/`M=2` match, `0-ULP` `.kvc v2` restore, `WL32k <= 13.1 ms` TDR).
+- **Slice 4A & 4B (Non-MoE Tax Fix, L3-Sized Dedicated-SDMA Overlap & `264k` Exit Gate):**
+  - Upgraded `prefill_fp16_gemm.comp` to Wave32 FP16 WMMA (`80` VGPR, `12` waves, `7.00 KiB` LDS, `v_wmma = 4`; Router `3.09 ms → 0.25 ms`), added `prefill_q8_wmma_m32` for `N <= 256` (`W_down` `-31%`), fused `GATHER_X` + `SCATTER_ADD` into `NVFP4`/`Q3` WMMA (`moe_gpu` `-43%`), and eliminated `X_IS_FP32` across `hc_mixed`, `hc_z256`, and `mixed_moe` (FP16 `8 MiB` IC-resident).
+  - Exposed dedicated SDMA transfer queue (`sdma_qf = 3` under `RADV_EXPERIMENTAL=transfer_queue`, graceful fallback when absent) + Vulkan 1.2 timeline semaphores, tuned ping-pong waves to Zen 3's 32 MiB L3 sweet spot (`<= 11.0 MiB`/half, `1–2T` `memcpy`), and added Headless full-layer non-MoE SDMA Wave 0 overlap.
+  - Added `tests/parity/test_2a_264k_prefill_gate.cpp` (`-L 2A_LONG`) for `4k / 32k / 264k` prefill + `.kvc v2` `0-ULP` restore + 16-step `M=2` steady-state verification.
+
+### 2. `[PENDING HEADLESS TTY CONFIRM]`
+- **Final Headless TTY `RADV_EXPERIMENTAL=transfer_queue` `test_2a_40layer_prefill_parity --force-hl264 --strict-tdr`, `test_2a_264k_prefill_gate --full-264k`, & git tag `p2a-passed`:** `[PENDING HEADLESS TTY CONFIRM]`

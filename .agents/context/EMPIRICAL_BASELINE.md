@@ -310,3 +310,29 @@ Every individual slice improved over `m1e_passed`.
 | `UD-IQ4_XS` | 19.10 | `0.05070 ± 0.00265` | 0.2005 | 0.4277 | 90.27% | 0.0403 | 0.0583 | **PASS** |
 | `Hybrid_OptC_HQ3_m1f_ALL5` | 17.80 | `0.12885 ± 0.00703` | 0.5098 | 1.1857 | 86.73% | 0.0929 | 0.1551 | FAIL |
 | **`Hybrid_OptC_HQ3_m1g_s3_dense8_4o6_ALL5`** | **17.80** | **`0.06351 ± 0.00438`** (`-50.7%`) | **0.2468** | **0.5449** | **89.28%** | **0.0522** | **0.0718** | **PASS** |
+
+---
+
+## §12. Phase 2A Prefill Kernel Rooflines & 4-Path PCIe H2D Probe (2026-12-17)
+
+### 12.1 Live 4-Path PCIe 4.0 x8 H2D Probe (`phase0/qwen4_h2d_paths_probe` — Stock RADV vs. `RADV_EXPERIMENTAL=transfer_queue`)
+- **Queue Discovery:** Stock Mesa 26.3.1 RADV exposes no transfer-only queue (`dedicated_sdma = 0`). Setting **`RADV_EXPERIMENTAL=transfer_queue`** exposes a true dedicated SDMA engine (**`compute_qf = 1, sdma_qf = 3, dedicated_sdma = 1`**).
+
+| H2D Path (RX 7600 PCIe 4.0 x8 + Zen 3 32 MiB L3) | Stock RADV Solo | `RADV_EXPERIMENTAL=transfer_queue` Solo | Concurrent w/ Heavy GDDR6 Compute | Compute Slowdown | Verdict |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Path 2 (LOCKED):** `MemType[5]` HOST_CACHED GTT ping-pong (`<= 11.0 MiB`/half, 1–2T `memcpy`) + SDMA | `~13.5 GB/s` | **`13.94 GB/s`** | **`8.98 GB/s`** (`0` mismatches) | **`+4.7%`** | **LOCKED WINNER** (zero new allocators, fits Zen 3 L3) |
+| Path 2 (`>= 22–32 MiB`/half, L3-spilling) | — | `8.49–10.37 GB/s` | — | — | **REJECTED (`DEAD_ENDS #75`, `-39%` L3 spill)** |
+| Path 3: `MemType[3]` ReBAR WC direct CPU write | — | — | Contends w/ GDDR6 | `+10.7%` | **REJECTED (`DEAD_ENDS #75`)** |
+| Path 4: `VK_EXT_external_memory_host` `USERPTR` | — | — | Capped by `7.27 GiB` TTM GTT | — | **REJECTED (`DEAD_ENDS #75`)** |
+
+### 12.2 Phase 2A Prefill Kernel Rooflines (`test_2a_prefill_core_kernels` & `test_2a_qsa_prefill_parity`, `gfx1102`)
+- **WMMA Prefill GEMMs (`Wave32`, `0/0` spills, `0 B` scratch, `cyc = 0`, `STRIDE_U32 = 18`, `E_lds` aliased):**
+  - `prefill_q8_wmma` (`96` VGPR, `10` waves, `9.00 KiB` LDS): **`13.63 TF` warm / `12.10 TF` cold** (`112 MiB` rotation, `[8192, 2048] M=512`); `prefill_q8_wmma_m32` (`80` VGPR, `12` waves, `7.00 KiB` LDS) for `N <= 256` (`W_down`).
+  - `prefill_nvfp4_wmma` (`112` VGPR, `9` waves, `9.00 KiB` LDS): **`13.86–13.94 TF` cold** (`[2048, 512] M=128`); `prefill_nvfp4_wmma_m32` (`80` VGPR, `12` waves, `7.00 KiB` LDS) + fused `GATHER_X` & `SCATTER_ADD`.
+  - `prefill_q3_wmma` (`128` VGPR, `8` waves, `9.00 KiB` LDS): **`12.73 TF` cold** (`[2048, 512] M=128`); `prefill_q3_wmma_m32` (`80` VGPR, `12` waves, `7.00 KiB` LDS).
+  - `prefill_fp16_gemm` (Wave32 FP16 WMMA, `80` VGPR, `12` waves, `7.00 KiB` LDS, `v_wmma = 4`): Router `[256, 2048]` `3.09 ms → 0.25 ms` (`12×` speedup).
+- **Chunkwise `C=32` FP32 WY Gated DeltaNet (`gdn_prefill_wy32`):** `64` VGPR, `16` waves, `21.00 KiB` LDS, `0/0` spills; `rel_rmse <= 5e-5`, `cos >= 0.999999`, `0` NaN under extreme mixed decay (`alpha ∈ [1e-4, 0.99999]`).
+- **Unaliased `153.3 MiB` `264k` Cold-GDDR6 QSA Prefill (`4,124/4,128` physical pages touched):**
+  - `kv_len = 4k`: Indexer `0.72 ms`, Sparse `Q_sub = 128` `2.36 ms` / `Q_sub = 256` `3.80 ms` (`79.5 GB/s`), 10L `B = 2,048` subtotal = `363.9 ms`.
+  - `kv_len = 32k`: Indexer `0.92 ms`, Sparse `Q_sub = 128` `1.92 ms` / `Q_sub = 256` `3.88 ms` (`77.8 GB/s`), 10L `B = 2,048` subtotal = `387.0 ms`.
+  - `kv_len = 264k`: Indexer `5.86 ms`, Sparse `Q_sub = 128` `2.01 ms` / `Q_sub = 256` `3.91 ms` (`77.2 GB/s`), 10L `B = 2,048` subtotal = `784.6 ms` (`<= 28 ms` Wayland TDR PASS).

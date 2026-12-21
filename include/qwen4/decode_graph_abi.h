@@ -199,7 +199,7 @@ enum Q4CbTemplateId : uint32_t {
 // Milestone 1E: SPEC_M Specialization Constant Convention (Slices 2-4)
 // Valid SPEC_M in {1, 2, 3}, variant array index = (SPEC_M - 1u), default = 1u.
 inline constexpr uint32_t kSpecConstMId = 0u;
-inline constexpr uint32_t kSpecMCount   = 3u;
+inline constexpr uint32_t kSpecMCount   = 4u;
 inline constexpr uint32_t kSpecMDefault = 1u;
 
 // Milestone 1E: Static Command Buffer Replay Slot Conventions (Slice 2)
@@ -307,39 +307,44 @@ static_assert(offsetof(PcFinalHcCollapse, active_m) == 0x50u);
 enum Q4LmHeadFlags : uint32_t {
     LM_HEAD_FLAG_NONE      = 0u,
     LM_HEAD_FLAG_X_IS_FP16 = 1u << 0,
+    LM_HEAD_FLAG_SHORTLIST = 1u << 2, // Draft-only: gather vocab_row = shortlist_ids[out_row]
 };
 
 struct alignas(8) PcLmHeadQ8Gemv {
-    uint64_t x_addr;          // +0x00: [M, 2048] FP32 (or FP16 if X_IS_FP16) h_final
-    uint64_t w_q8_addr;       // +0x08: [V, 2048] int8_t planar Q8_0 weights
-    uint64_t w_scl_fp16_addr; // +0x10: [V, 64] uint16_t FP16 block-32 scales
-    uint64_t logits_out_addr; // +0x18: [M, V] FP32 logits
-    uint32_t active_m;        // +0x20: 1..4
-    uint32_t vocab_size;      // +0x24: 248320
-    uint32_t hidden_dim;      // +0x28: 2048
-    uint32_t flags;           // +0x2C: Q4LmHeadFlags
+    uint64_t x_addr;                // +0x00: [M, 2048] FP32 (or FP16 if X_IS_FP16) h_final
+    uint64_t w_q8_addr;             // +0x08: [V, 2048] int8_t planar Q8_0 weights
+    uint64_t w_scl_fp16_addr;       // +0x10: [V, 64] uint16_t FP16 block-32 scales
+    uint64_t logits_out_addr;       // +0x18: [M, V_out] FP32 logits (V_out = vocab_size or K_shortlist)
+    uint32_t active_m;              // +0x20: 1..4
+    uint32_t vocab_size;            // +0x24: 248320 (or K_shortlist when LM_HEAD_FLAG_SHORTLIST)
+    uint32_t hidden_dim;            // +0x28: 2048
+    uint32_t flags;                 // +0x2C: Q4LmHeadFlags
+    uint64_t shortlist_ids_addr = 0ULL; // +0x30: optional [K_shortlist] uint32_t vocab IDs (0 = full vocab)
 };
-static_assert(sizeof(PcLmHeadQ8Gemv) == 48u);
+static_assert(sizeof(PcLmHeadQ8Gemv) == 56u);
 static_assert(sizeof(PcLmHeadQ8Gemv) <= kMaxPushConstantBytes);
 static_assert(alignof(PcLmHeadQ8Gemv) == 8u);
 static_assert(offsetof(PcLmHeadQ8Gemv, active_m) == 0x20u);
+static_assert(offsetof(PcLmHeadQ8Gemv, shortlist_ids_addr) == 0x30u);
 
 // 3.5 lm_head_argmax_topk_q4.comp (WG=(256,1,1), Stage 0: (256,M,1), Stage 1: (1,M,1))
 // Deterministic lowest-vocab_id tie-break -> writes m_rebar.lm_out[m] (Q4LmHeadOut).
 struct alignas(8) PcLmHeadArgmaxTopk {
-    uint64_t logits_addr;       // +0x00: [M, V] FP32 logits
-    uint64_t partial_vals_addr; // +0x08: [M, num_stage1_wgs] FP32 stage-1 max values (or top-K partials)
-    uint64_t partial_ids_addr;  // +0x10: [M, num_stage1_wgs] uint32_t stage-1 argmax vocab IDs
-    uint64_t lm_out_addr;       // +0x18: Q4LmHeadOut[4] BDA (m_rebar + 0x5CF40)
-    uint32_t active_m;          // +0x20: 1..4
-    uint32_t vocab_size;        // +0x24: 248320
-    uint32_t num_stage1_wgs;    // +0x28: 256
-    uint32_t stage;             // +0x2C: 0=STAGE1_REDUCE, 1=STAGE2_FINAL
+    uint64_t logits_addr;           // +0x00: [M, V] FP32 logits
+    uint64_t partial_vals_addr;     // +0x08: [M, num_stage1_wgs] FP32 stage-1 max values (or top-K partials)
+    uint64_t partial_ids_addr;      // +0x10: [M, num_stage1_wgs] uint32_t stage-1 argmax vocab IDs
+    uint64_t lm_out_addr;           // +0x18: Q4LmHeadOut[4] BDA (m_rebar + 0x5CF40)
+    uint32_t active_m;              // +0x20: 1..4
+    uint32_t vocab_size;            // +0x24: 248320 (or K_shortlist when shortlist_ids_addr != 0)
+    uint32_t num_stage1_wgs;        // +0x28: 256
+    uint32_t stage;                 // +0x2C: 0=STAGE1_REDUCE, 1=STAGE2_FINAL
+    uint64_t shortlist_ids_addr = 0ULL; // +0x30: optional [K_shortlist] uint32_t vocab IDs (maps argmax & top64_ids!)
 };
-static_assert(sizeof(PcLmHeadArgmaxTopk) == 48u);
+static_assert(sizeof(PcLmHeadArgmaxTopk) == 56u);
 static_assert(sizeof(PcLmHeadArgmaxTopk) <= kMaxPushConstantBytes);
 static_assert(alignof(PcLmHeadArgmaxTopk) == 8u);
 static_assert(offsetof(PcLmHeadArgmaxTopk, active_m) == 0x20u);
+static_assert(offsetof(PcLmHeadArgmaxTopk, shortlist_ids_addr) == 0x30u);
 
 // 3.6 mtp_fusion_norm_q4.comp (WG=(256,1,1), grid=(1,1,1))
 // Stage 0 (NORM_PAIR): pre_fc_norm_embedding(embed) (+1.0, 2048) & pre_fc_norm_hidden(h_prev) (+1.0, hidden_norm_dim).
@@ -432,16 +437,24 @@ struct Q4DecodeConfig {
     bool             unpin_cold_exit_boundary_to_ram4p5 = true;  // Effective only when !ert_manifest_path.empty()
     bool             enable_headless_lfu_promo          = false;
     uint32_t         lfu_promo_cadence                  = 16u;   // Committed-token cadence for Slice 3
+    uint32_t         lfu_max_swaps                      = 4u;    // Max RAM<->VRAM 4.5-bpw swaps per boundary (1..8)
+    uint32_t         lfu_age_period                     = 128u;  // TinyLFU heat-halving period in committed tokens
     bool             allow_nvme_promo_headless          = false; // Headless defaults to zero-NVMe RAM-DMA swap only
+    // Slice 4A: Elastic bidirectional VRAM arena (+800 ram_4p5 shadow slots) & draft-only lm_head shortlist
+    bool             elastic_vram                       = true;  // Default ON in headless-264k
+    uint32_t         draft_shortlist_k                  = 49152u;// Draft-only lm_head shortlist capacity (0 = full 248,320)
 };
 
 struct Q4DecodeTelemetry {
     uint64_t steps_executed         = 0ULL;
-    uint64_t tokens_generated       = 0ULL;
+    uint64_t tokens_generated       = 0ULL;  // Committed/emitted tokens (excludes rejected MTP drafts)
+    uint64_t tokens_verified        = 0ULL;  // Raw verified slots (sum of active_m across verify steps)
     uint32_t dispatches_per_step    = 0u;    // Target: 601
-    double   decode_tok_s           = 0.0;
+    double   decode_tok_s           = 0.0;   // True effective committed tok/s (includes draft + verify + rollback)
+    double   raw_verify_tok_s       = 0.0;   // Raw verify-only slots/s (excludes draft/rollback & rejections)
     double   prefill_tok_s          = 0.0;
-    double   avg_step_ms            = 0.0;
+    double   avg_step_ms            = 0.0;   // Per-step verify time (step_decode only)
+    double   avg_round_ms           = 0.0;   // Full MTP round wall time (draft + verify + rollback)
     double   avg_idle_gap_ms        = 0.0;   // Gate: <= 0.50 ms Headless 1-submit
     double   max_wayland_block_ms   = 0.0;   // Gate: <= 12.0 ms/block
     double   lm_head_gb_s           = 0.0;   // Gate: >= 200 GB/s
@@ -483,6 +496,10 @@ struct Q4DecodeTelemetry {
     uint32_t ram_4p5_active_slots       = 0u;
     uint64_t entry_boundary_cpu_misses  = 0ULL; // Strict L00..L01 CPU misses (gate == 0)
     uint64_t exit_boundary_ram4p5_hits  = 0ULL; // Cold L38..L39 4.5-bpw RAM hits under Option C-HQ3
+    // Slice 4A: Elastic VRAM shadow slots telemetry
+    uint32_t elastic_vram_slots         = 0u;   // Active elastic ram_4p5 shadow slots in VRAM
+    uint64_t elastic_evictions          = 0ULL; // Zero-DMA watermark evictions back to LOC_RAM_SLOT
+    double   elastic_boot_dma_ms        = 0.0;  // Boot DMA time uploading elastic shadow slots from RAM
 };
 
 } // namespace qwen4

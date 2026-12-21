@@ -1,0 +1,404 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "rmsnorm_common.glslh"
+
+// Phase 2A Slice 2: Batched QSA RMSNorm + Partial RoPE + Native NVFP4 KV & FP8 Block-4 Indexer Prefill Append
+// - WG=(32, 1, 1), grid=(21, seq_len, 1), 0 B LDS, <= 64 VGPR, 16 waves/SIMD:
+//     * wg_x  0..15: Q heads 0..15 (256 dims) -> q_norm (+1.0) -> partial RoPE (64/256) -> FP16 q_rot_out
+//     * wg_x 16..17: KV heads 0..1 K (256 dims) -> k_norm (+1.0) -> partial RoPE (64/256) -> NVFP4 -> Q4QsaKvPage64
+//     * wg_x 18..19: KV heads 0..1 V (256 dims) -> NVFP4 -> Q4QsaKvPage64
+//     * wg_x     20: q_idx (4x128) -> q_idx_norm (+1.0) -> partial RoPE (64/128) -> FP16 q_idx_rot_out
+//                    k_idx (128): every token with ((pos_base + t) & 3) == 3 emits its completed 4-token FP8 block
+//                    into Q4QsaIdxPage512 (mean-pool -> k_layernorm -> group-start RoPE -> signed E4M3FN + FP16 scale);
+//                    final token (t == seq_len - 1) writes remaining (pos_base + seq_len) % 4 raw k_idx into idx_tail_out.
+// - Matches shaders/decode/qsa_rope_kv_nvfp4_append.comp bit-for-bit for seamless prefill -> decode handoff!
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#define QSA_PREFILL_ROPE_FLAG_Q_HEAD_MAJOR       (1u << 0)
+#define QSA_PREFILL_ROPE_FLAG_QKV_IS_FP16        (1u << 1)
+#define QSA_PREFILL_ROPE_FLAG_Q_GATE_INTERLEAVED (1u << 2)
+
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer U64RO     { uint64_t  data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer F32RO     { float     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly  buffer F16RO     { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer Vec4RO    { vec4      data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4WO    { vec4      data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer F16Vec2WO { f16vec2   data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  writeonly buffer F16WO     { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer U32WO     { uint      data[]; };
+
+// Exact mirror of qwen4::PcQsaRopeKvNvfp4Prefill (120 B, push_constants_2a.h)
+layout(push_constant) uniform PC {
+    uint64_t q_in_addr;
+    uint64_t k_in_addr;
+    uint64_t v_in_addr;
+    uint64_t idx_qk_in_addr;
+    uint64_t norm_weights_addr;
+    uint64_t q_rot_out_addr;
+    uint64_t q_idx_rot_out_addr;
+    uint64_t kv_page_bda_addr;
+    uint64_t idx_page_bda_addr;
+    uint64_t idx_tail_in_addr;
+    uint64_t idx_tail_out_addr;
+    uint     pos_base;
+    uint     seq_len;
+    uint     q_in_stride;
+    uint     rotary_dim;
+    float    rope_theta;
+    float    norm_eps;
+    uint     flags;
+    uint     pad0;
+} pc;
+
+float decode_e4m3fn_u(uint u) {
+    uint e = u >> 3u;
+    uint m = u & 7u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return ldexp(float(8u + m), int(e) - 10);
+}
+
+uint encode_e4m3fn_unsigned(float v) {
+    if (!(v > 0.0) || isnan(v)) return 0u;
+    if (v >= 448.0) return 126u;
+    uint lo = 0u, hi = 126u;
+    [[unroll]] for (uint iter = 0u; iter < 7u; ++iter) {
+        uint mid = (lo + hi) >> 1u;
+        if (decode_e4m3fn_u(mid) < v) lo = mid + 1u;
+        else hi = mid;
+    }
+    uint prev = (lo > 0u) ? (lo - 1u) : 0u;
+    return (abs(decode_e4m3fn_u(prev) - v) <= abs(decode_e4m3fn_u(lo) - v)) ? prev : lo;
+}
+
+uint encode_e4m3fn_signed(float v) {
+    if (isnan(v) || isinf(v) || v == 0.0) return 0u;
+    uint mag = encode_e4m3fn_unsigned(abs(v));
+    return (mag == 0u) ? 0u : (((v < 0.0) ? 0x80u : 0u) | mag);
+}
+
+uint quant_e2m1_nibble(float wn) {
+    float aw = abs(wn);
+    uint mag = 0u;
+    if (aw >= 0.25) mag = 1u;
+    if (aw >= 0.75) mag = 2u;
+    if (aw >= 1.25) mag = 3u;
+    if (aw >= 1.75) mag = 4u;
+    if (aw >= 2.50) mag = 5u;
+    if (aw >= 3.50) mag = 6u;
+    if (aw >= 5.00) mag = 7u;
+    if (mag == 0u) return 0u;
+    return ((wn < 0.0) ? 8u : 0u) | mag;
+}
+
+const float ROPE_INV_FREQ_HI[32] = float[32](
+    1.000000000e+00, 6.042480469e-01, 3.652343750e-01, 2.207031250e-01,
+    1.333618164e-01, 8.059692383e-02, 4.869079590e-02, 2.942657471e-02,
+    1.778411865e-02, 1.074600220e-02, 6.494522095e-03, 3.923416138e-03,
+    2.371788025e-03, 1.432895660e-03, 8.659362793e-04, 5.233287811e-04,
+    3.162622452e-04, 1.910924911e-04, 1.154839993e-04, 6.979703903e-05,
+    4.217028618e-05, 2.548098564e-05, 1.540035009e-05, 9.305775166e-06,
+    5.623325706e-06, 3.398396075e-06, 2.053566277e-06, 1.240987331e-06,
+    7.499475032e-07, 4.532048479e-07, 2.738088369e-07, 1.654843800e-07
+);
+const float ROPE_INV_FREQ_MID[32] = float[32](
+    0.000000000e+00,  4.833936691e-05, -6.024539471e-05, -2.972036600e-05,
+   -9.674578905e-06, -1.270323992e-05,  5.956739187e-06,  6.970949471e-07,
+   -1.324340701e-06,  7.607741281e-08, -7.057096809e-07,  7.736962289e-07,
+   -4.143221304e-07,  1.169100869e-07,  2.804154065e-08, -2.966407919e-08,
+   -3.447348718e-08,  2.806700650e-09, -5.800757208e-09, -1.398075256e-08,
+   -6.357367965e-10,  1.981788955e-09, -1.085027179e-09, -5.475442322e-11,
+    8.753886505e-11, -1.877538125e-10, -4.125411124e-11, -4.956746125e-11,
+   -5.329070518e-11, -4.648370577e-11,  3.312550234e-11, -2.669864330e-12
+);
+const float ROPE_INV_FREQ_LO[32] = float[32](
+    0.000000000e+00,  3.996219800e-09, -2.350455608e-09,  2.274460176e-09,
+    1.388987481e-09, -1.812059058e-09, -1.210384293e-10, -3.988553238e-11,
+   -2.112534175e-10,  8.534735418e-12, -6.928353724e-11, -7.543964065e-11,
+    2.889693259e-12, -2.503726393e-13,  2.522545324e-12, -2.367241819e-12,
+   -5.674208499e-12, -3.535079673e-13, -2.616560668e-14,  2.065598669e-13,
+   -9.893409876e-14,  4.935881212e-14,  1.939325843e-13, -1.837653226e-15,
+    7.510186287e-15,  7.983175414e-15,  3.541254170e-15, -2.462158971e-15,
+   -3.171476219e-15, -4.064020141e-16,  9.871442669e-16, -1.183400583e-16
+);
+
+float rope_reduced_angle(int pos, uint f_idx) {
+    const float TWO_PI_0   =  6.281250000e+00;
+    const float TWO_PI_1   =  1.937866211e-03;
+    const float TWO_PI_2   = -2.562999725e-06;
+    const float TWO_PI_3   =  3.968374074e-09;
+    const float INV_TWO_PI =  0.15915494309189535;
+    uint upos    = uint(pos);
+    float pos_hi = float(upos & ~1023u);
+    float pos_lo = float(upos & 1023u);
+    float vh, vm, vl;
+    if (pc.rotary_dim == 64u && pc.rope_theta == 10000000.0 && f_idx < 32u) {
+        vh = ROPE_INV_FREQ_HI[f_idx];
+        vm = ROPE_INV_FREQ_MID[f_idx];
+        vl = ROPE_INV_FREQ_LO[f_idx];
+    } else {
+        vh = exp2(-float(2u * f_idx) * (1.0 / float(pc.rotary_dim)) * log2(pc.rope_theta));
+        vm = 0.0;
+        vl = 0.0;
+    }
+    precise float a_hi = pos_hi * vh;
+    precise float a_lo = (pos_lo * vh + pos_hi * vm) + (pos_lo * vm + float(pos) * vl);
+    float n = round((a_hi + a_lo) * INV_TWO_PI);
+    precise float r0 = a_hi - n * TWO_PI_0;
+    precise float r1 = r0 - n * TWO_PI_1;
+    precise float r2 = r1 - n * TWO_PI_2;
+    return r2 + (a_lo - n * TWO_PI_3);
+}
+
+void apply_partial_rope_256(inout float v[8], uint lane, int pos) {
+    uint half_r    = pc.rotary_dim >> 1u;
+    uint xor_lanes = half_r >> 3u;
+    float partner[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) partner[i] = subgroupShuffleXor(v[i], xor_lanes);
+    uint d_base = lane * 8u;
+    if (d_base < pc.rotary_dim) {
+        bool is_first_half = (d_base < half_r);
+        uint freq_base = is_first_half ? d_base : (d_base - half_r);
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            float angle = rope_reduced_angle(pos, freq_base + i);
+            float c = cos(angle);
+            float s = sin(angle);
+            v[i] = is_first_half ? (v[i] * c - partner[i] * s) : (v[i] * c + partner[i] * s);
+        }
+    }
+}
+
+void apply_partial_rope_128(inout vec4 v, uint lane, int pos) {
+    uint half_r    = pc.rotary_dim >> 1u;
+    uint xor_lanes = half_r >> 2u;
+    vec4 partner = vec4(
+        subgroupShuffleXor(v.x, xor_lanes), subgroupShuffleXor(v.y, xor_lanes),
+        subgroupShuffleXor(v.z, xor_lanes), subgroupShuffleXor(v.w, xor_lanes));
+    uint d_base = lane * 4u;
+    if (d_base < pc.rotary_dim) {
+        bool is_first_half = (d_base < half_r);
+        uint freq_base = is_first_half ? d_base : (d_base - half_r);
+        float arr[4] = float[4](v.x, v.y, v.z, v.w);
+        float par[4] = float[4](partner.x, partner.y, partner.z, partner.w);
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            float angle = rope_reduced_angle(pos, freq_base + i);
+            float c = cos(angle);
+            float s = sin(angle);
+            arr[i] = is_first_half ? (arr[i] * c - par[i] * s) : (arr[i] * c + par[i] * s);
+        }
+        v = vec4(arr[0], arr[1], arr[2], arr[3]);
+    }
+}
+
+void quantize_and_store_kv_nvfp4(float v[8], uint lane, uint kv_head, uint pos, bool is_v) {
+    float lane_amax = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) lane_amax = max(lane_amax, abs(v[i]));
+    float blk_amax = max(lane_amax, subgroupShuffleXor(lane_amax, 1u));
+    uint s_code = encode_e4m3fn_unsigned(blk_amax / 6.0);
+    float s_val = decode_e4m3fn_u(s_code);
+    float inv_s = (s_val > 0.0) ? (1.0 / s_val) : 0.0;
+
+    uint n0 = quant_e2m1_nibble(v[0] * inv_s);
+    uint n1 = quant_e2m1_nibble(v[1] * inv_s);
+    uint n2 = quant_e2m1_nibble(v[2] * inv_s);
+    uint n3 = quant_e2m1_nibble(v[3] * inv_s);
+    uint n4 = quant_e2m1_nibble(v[4] * inv_s);
+    uint n5 = quant_e2m1_nibble(v[5] * inv_s);
+    uint n6 = quant_e2m1_nibble(v[6] * inv_s);
+    uint n7 = quant_e2m1_nibble(v[7] * inv_s);
+
+    uint nib_word = n0 | (n1 << 4u) | (n2 << 8u) | (n3 << 12u) |
+                    (n4 << 16u) | (n5 << 20u) | (n6 << 24u) | (n7 << 28u);
+
+    uint sl = (lane & 3u) * 8u;
+    uint b0 = subgroupShuffle(s_code, sl + 0u);
+    uint b1 = subgroupShuffle(s_code, sl + 2u);
+    uint b2 = subgroupShuffle(s_code, sl + 4u);
+    uint b3 = subgroupShuffle(s_code, sl + 6u);
+
+    uint bid      = pos >> 2u;
+    uint t_in_blk = pos & 3u;
+    uint pg       = bid >> 4u;
+    uint binp     = bid & 15u;
+
+    U64RO pg_tb = U64RO(pc.kv_page_bda_addr);
+    uint64_t blk_bda = pg_tb.data[pg] + uint64_t(kv_head * 16u + binp) * 1152ul;
+    U32WO b_wo = U32WO(blk_bda);
+
+    uint nib_base = is_v ? 128u : 0u;
+    uint scl_base = is_v ? 272u : 256u;
+    b_wo.data[nib_base + t_in_blk * 32u + lane] = nib_word;
+    if (lane < 4u) {
+        b_wo.data[scl_base + t_in_blk * 4u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    }
+}
+
+void emit_k_idx_fp8_block(vec4 tail[4], vec4 k_norm_w, uint lane, uint group_start_pos, uint bid) {
+    vec4 mean_k = 0.25 * ((tail[0] + tail[1]) + (tail[2] + tail[3]));
+    float inv_rms = qwen4_rmsnorm_wave32_inv_rms(dot(mean_k, mean_k), 1.0 / 128.0, pc.norm_eps);
+    vec4 k_blk = qwen4_rmsnorm_weight_plus_one_v4(mean_k, inv_rms, k_norm_w);
+
+    apply_partial_rope_128(k_blk, lane, int(group_start_pos));
+
+    float lane_amax = max(max(abs(k_blk.x), abs(k_blk.y)), max(abs(k_blk.z), abs(k_blk.w)));
+    float blk_amax  = subgroupMax(lane_amax);
+    float16_t scl_h = (blk_amax > 0.0) ? float16_t(blk_amax / 448.0) : float16_t(0.0);
+    float scl_f32   = float(scl_h);
+    float inv_s     = (scl_f32 > 0.0) ? (1.0 / scl_f32) : 0.0;
+
+    uint e0 = encode_e4m3fn_signed(k_blk.x * inv_s);
+    uint e1 = encode_e4m3fn_signed(k_blk.y * inv_s);
+    uint e2 = encode_e4m3fn_signed(k_blk.z * inv_s);
+    uint e3 = encode_e4m3fn_signed(k_blk.w * inv_s);
+    uint fp8_word = e0 | (e1 << 8u) | (e2 << 16u) | (e3 << 24u);
+
+    uint pg   = bid >> 9u;
+    uint binp = bid & 511u;
+    uint64_t page_bda = U64RO(pc.idx_page_bda_addr).data[pg];
+
+    U32WO(page_bda).data[binp * 32u + lane] = fp8_word;
+    if (lane == 0u) {
+        F16WO(page_bda + 65536ul).data[binp] = scl_h;
+    }
+}
+
+float load_in(uint64_t addr, uint idx, bool is_f16) {
+    if (is_f16) return float(F16RO(addr).data[idx]);
+    return F32RO(addr).data[idx];
+}
+
+vec4 load_k_idx_vec4(uint tok_idx, uint lane, bool is_f16) {
+    uint base = tok_idx * 640u + 512u + lane * 4u;
+    if (is_f16) {
+        F16RO r = F16RO(pc.idx_qk_in_addr);
+        return vec4(float(r.data[base + 0u]), float(r.data[base + 1u]),
+                    float(r.data[base + 2u]), float(r.data[base + 3u]));
+    }
+    F32RO r = F32RO(pc.idx_qk_in_addr);
+    return vec4(r.data[base + 0u], r.data[base + 1u], r.data[base + 2u], r.data[base + 3u]);
+}
+
+void main() {
+    uint wg_x = gl_WorkGroupID.x; // 0..20
+    uint t    = gl_WorkGroupID.y; // 0..seq_len-1
+    if (t >= pc.seq_len) return;
+    uint lane = gl_LocalInvocationID.x; // 0..31
+    uint pos  = pc.pos_base + t;
+
+    bool q_head_major = (pc.flags & QSA_PREFILL_ROPE_FLAG_Q_HEAD_MAJOR) != 0u;
+    bool qkv_f16      = (pc.flags & QSA_PREFILL_ROPE_FLAG_QKV_IS_FP16)  != 0u;
+    bool q_interl     = (pc.flags & QSA_PREFILL_ROPE_FLAG_Q_GATE_INTERLEAVED) != 0u;
+
+    F32RO norm_w = F32RO(pc.norm_weights_addr);
+
+    if (wg_x < 16u) {
+        uint q_head = wg_x;
+        uint head_off = q_interl ? (q_head * 512u) : (q_head * 256u);
+        uint src_base = t * pc.q_in_stride + head_off + lane * 8u;
+        float v[8];
+        float sq = 0.0;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            v[i] = load_in(pc.q_in_addr, src_base + i, qkv_f16);
+            sq = fma(v[i], v[i], sq);
+        }
+        float inv_rms = qwen4_rmsnorm_wave32_inv_rms(sq, 1.0 / 256.0, pc.norm_eps);
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            v[i] = qwen4_rmsnorm_weight_plus_one(v[i], inv_rms, norm_w.data[lane * 8u + i]);
+        }
+        apply_partial_rope_256(v, lane, int(pos));
+
+        uint dst_base = q_head_major
+            ? ((q_head * pc.seq_len + t) * 128u + lane * 4u)
+            : ((t * 16u + q_head) * 128u + lane * 4u);
+        F16Vec2WO q_out = F16Vec2WO(pc.q_rot_out_addr);
+        q_out.data[dst_base + 0u] = f16vec2(float16_t(v[0]), float16_t(v[1]));
+        q_out.data[dst_base + 1u] = f16vec2(float16_t(v[2]), float16_t(v[3]));
+        q_out.data[dst_base + 2u] = f16vec2(float16_t(v[4]), float16_t(v[5]));
+        q_out.data[dst_base + 3u] = f16vec2(float16_t(v[6]), float16_t(v[7]));
+    } else if (wg_x < 18u) {
+        uint kv_head = wg_x - 16u;
+        uint src_base = t * 512u + kv_head * 256u + lane * 8u;
+        float v[8];
+        float sq = 0.0;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            v[i] = load_in(pc.k_in_addr, src_base + i, qkv_f16);
+            sq = fma(v[i], v[i], sq);
+        }
+        float inv_rms = qwen4_rmsnorm_wave32_inv_rms(sq, 1.0 / 256.0, pc.norm_eps);
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            v[i] = qwen4_rmsnorm_weight_plus_one(v[i], inv_rms, norm_w.data[256u + lane * 8u + i]);
+        }
+        apply_partial_rope_256(v, lane, int(pos));
+        quantize_and_store_kv_nvfp4(v, lane, kv_head, pos, false);
+    } else if (wg_x < 20u) {
+        uint kv_head = wg_x - 18u;
+        uint src_base = t * 512u + kv_head * 256u + lane * 8u;
+        float v[8];
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            v[i] = load_in(pc.v_in_addr, src_base + i, qkv_f16);
+        }
+        quantize_and_store_kv_nvfp4(v, lane, kv_head, pos, true);
+    } else {
+        // wg_x == 20: q_idx (4x128) + completed block-4 FP8 k_idx + final token tail handoff
+        vec4 q_idx_nw = Vec4RO(pc.norm_weights_addr + 512ul * 4ul).data[lane];
+        F16Vec2WO q_idx_out = F16Vec2WO(pc.q_idx_rot_out_addr);
+        [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+            uint base = t * 640u + h * 128u + lane * 4u;
+            vec4 qv = vec4(
+                load_in(pc.idx_qk_in_addr, base + 0u, qkv_f16),
+                load_in(pc.idx_qk_in_addr, base + 1u, qkv_f16),
+                load_in(pc.idx_qk_in_addr, base + 2u, qkv_f16),
+                load_in(pc.idx_qk_in_addr, base + 3u, qkv_f16));
+            float inv_rms = qwen4_rmsnorm_wave32_inv_rms(dot(qv, qv), 1.0 / 128.0, pc.norm_eps);
+            qv = qwen4_rmsnorm_weight_plus_one_v4(qv, inv_rms, q_idx_nw);
+            apply_partial_rope_128(qv, lane, int(pos));
+            uint dst = (t * 4u + h) * 64u + lane * 2u;
+            q_idx_out.data[dst + 0u] = f16vec2(float16_t(qv.x), float16_t(qv.y));
+            q_idx_out.data[dst + 1u] = f16vec2(float16_t(qv.z), float16_t(qv.w));
+        }
+
+        Vec4RO tail_in = Vec4RO(pc.idx_tail_in_addr);
+
+        // If this token completes a 4-token block, compress & emit into Q4QsaIdxPage512
+        if ((pos & 3u) == 3u) {
+            uint bid = pos >> 2u;
+            uint gstart = bid * 4u;
+            vec4 blk_k[4];
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                uint pj = gstart + j;
+                blk_k[j] = (pj < pc.pos_base)
+                    ? tail_in.data[j * 32u + lane]
+                    : load_k_idx_vec4(pj - pc.pos_base, lane, qkv_f16);
+            }
+            vec4 k_idx_nw = Vec4RO(pc.norm_weights_addr + 640ul * 4ul).data[lane];
+            emit_k_idx_fp8_block(blk_k, k_idx_nw, lane, gstart, bid);
+        }
+
+        // Final token in chunk writes exact updated partial tail [0..3] (race-free!)
+        if (t + 1u == pc.seq_len) {
+            uint end_pos   = pc.pos_base + pc.seq_len;
+            uint tail_len  = end_pos & 3u;
+            uint tail_base = end_pos - tail_len;
+            Vec4WO tail_out = Vec4WO(pc.idx_tail_out_addr);
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                vec4 val = vec4(0.0);
+                if (j < tail_len) {
+                    uint pj = tail_base + j;
+                    val = (pj < pc.pos_base)
+                        ? tail_in.data[j * 32u + lane]
+                        : load_k_idx_vec4(pj - pc.pos_base, lane, qkv_f16);
+                }
+                tail_out.data[j * 32u + lane] = val;
+            }
+        }
+    }
+}

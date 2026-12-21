@@ -30,6 +30,9 @@ struct Q4LmHeadOut {
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
     float data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32RO {
+    uint data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32RW {
     float data[];
 };
@@ -41,14 +44,15 @@ layout(buffer_reference, std430, buffer_reference_align = 64) writeonly buffer L
 };
 
 layout(push_constant) uniform PC {
-    uint64_t logits_addr;       // +0x00: [M, V] FP32 logits
-    uint64_t partial_vals_addr; // +0x08: [M, num_stage1_wgs] FP32
-    uint64_t partial_ids_addr;  // +0x10: [M, num_stage1_wgs] uint32_t
-    uint64_t lm_out_addr;       // +0x18: Q4LmHeadOut[4] BDA (m_rebar + 0x5CF40)
-    uint     active_m;          // +0x20: 1..4
-    uint     vocab_size;        // +0x24: 248320
-    uint     num_stage1_wgs;    // +0x28: 256
-    uint     stage;             // +0x2C: 0=STAGE1_REDUCE, 1=STAGE2_FINAL
+    uint64_t logits_addr;        // +0x00: [M, V] FP32 logits
+    uint64_t partial_vals_addr;  // +0x08: [M, num_stage1_wgs] FP32
+    uint64_t partial_ids_addr;   // +0x10: [M, num_stage1_wgs] uint32_t
+    uint64_t lm_out_addr;        // +0x18: Q4LmHeadOut[4] BDA (m_rebar + 0x5CF40)
+    uint     active_m;           // +0x20: 1..4
+    uint     vocab_size;         // +0x24: 248320 (or K_shortlist)
+    uint     num_stage1_wgs;     // +0x28: 256
+    uint     stage;              // +0x2C: 0=STAGE1_REDUCE, 1=STAGE2_FINAL
+    uint64_t shortlist_ids_addr; // +0x30: optional [K_shortlist] uint32_t vocab IDs
 } pc;
 
 shared float s_vals[256];
@@ -73,12 +77,17 @@ void main() {
 
         float best_val = NEG_INF_F32;
         uint  best_id  = INVALID_ID;
+        bool  has_sl   = (pc.shortlist_ids_addr != 0UL);
+        U32RO sl_ids   = U32RO(pc.shortlist_ids_addr);
 
         for (uint idx = wg * 256u + tid; idx < pc.vocab_size; idx += stride) {
             float v = logits.data[base + idx];
-            if (is_better(v, idx, best_val, best_id)) {
-                best_val = v;
-                best_id  = idx;
+            if (v >= best_val) {
+                uint real_id = has_sl ? sl_ids.data[idx] : idx;
+                if (is_better(v, real_id, best_val, best_id)) {
+                    best_val = v;
+                    best_id  = real_id;
+                }
             }
         }
 

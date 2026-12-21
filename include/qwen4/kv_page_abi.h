@@ -27,6 +27,8 @@ inline constexpr uint32_t kQsaKvMaxPagesPerLayer     = 4128u;              // 26
 inline constexpr uint32_t kQsaKvSlabsMain32k         = 92u;  // 184 MiB (10 main QSA layers @ 32k)
 inline constexpr uint32_t kQsaKvSlabsMain264k        = 738u; // 1,476 MiB (10 main QSA layers @ 264k)
 inline constexpr uint32_t kQsaKvSlabsMtp264k         = 74u;  // 148 MiB (1 MTP QSA layer 10 @ 264k)
+inline constexpr uint32_t kQsaKvSlabsAll32k          = 101u; // 202 MiB (11 QSA layers 0..9+MTP @ 32k: ceil(11*512/56))
+inline constexpr uint32_t kQsaKvSlabsAll264k         = 811u; // 1,622 MiB (11 QSA layers 0..9+MTP @ 264k: ceil(11*4128/56))
 
 // QSA FP8 Block-4 Indexer page constants (512 blocks = 2,048 tokens/page, 65 KiB/page)
 inline constexpr uint32_t kQsaIdxBlocksPerPage       = 512u;
@@ -39,6 +41,8 @@ inline constexpr uint32_t kQsaIdxMaxPagesPerLayer    = 129u;   // ceil(264,192 /
 inline constexpr uint32_t kQsaIdxSlabsMain32k        = 6u;   // 12 MiB
 inline constexpr uint32_t kQsaIdxSlabsMain264k       = 42u;  // 84 MiB (42 * 31 = 1,302 >= 1,290 pages)
 inline constexpr uint32_t kQsaIdxSlabsMtp264k        = 5u;   // 10 MiB (5 * 31 = 155 >= 129 pages)
+inline constexpr uint32_t kQsaIdxSlabsAll32k         = 6u;   // 12 MiB (6 * 31 = 186 >= 176 pages)
+inline constexpr uint32_t kQsaIdxSlabsAll264k        = 46u;  // 92 MiB (46 * 31 = 1,426 >= 1,419 pages)
 
 // Partial-block FP32 k_idx tail (11 layers * 4 tokens * 128 dims * 4 B = 22,528 B -> 24 KiB aligned)
 inline constexpr uint32_t kQsaIdxTailRawBytes        = kNumTotalQsaLayers * kQsaBlockTokens * kIndexerHeadDim * 4u; // 22,528
@@ -52,6 +56,10 @@ static_assert(kQsaIdxPagesPerSlab * kQsaIdxPageBytes <= kQsaSlabBytes);
 static_assert((kQsaIdxPagesPerSlab + 1u) * kQsaIdxPageBytes > kQsaSlabBytes);
 static_assert(kQsaIdxSlabsMain264k * kQsaIdxPagesPerSlab >= kNumMainQsaLayers * kQsaIdxMaxPagesPerLayer);
 static_assert(kQsaIdxSlabsMtp264k * kQsaIdxPagesPerSlab >= kQsaIdxMaxPagesPerLayer);
+static_assert(kQsaKvSlabsAll264k * kQsaKvPagesPerSlab >= kNumTotalQsaLayers * kQsaKvMaxPagesPerLayer);
+static_assert(kQsaIdxSlabsAll264k * kQsaIdxPagesPerSlab >= kNumTotalQsaLayers * kQsaIdxMaxPagesPerLayer);
+static_assert(kQsaKvSlabsAll32k * kQsaKvPagesPerSlab >= kNumTotalQsaLayers * 512u);
+static_assert(kQsaIdxSlabsAll32k * kQsaIdxPagesPerSlab >= kNumTotalQsaLayers * 16u);
 static_assert(kQsaIdxTailRawBytes == 22528u);
 static_assert(align_up(kQsaIdxTailRawBytes, kPageAlignBytes) == kQsaIdxTailAlignedBytes);
 

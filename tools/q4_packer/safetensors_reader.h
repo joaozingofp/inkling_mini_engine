@@ -46,8 +46,9 @@ public:
     SafeTensorsReader& operator=(const SafeTensorsReader&) = delete;
 
     // Opens a directory (with model.safetensors.index.json or model.safetensors)
-    // or a single .safetensors file.
-    bool open(const std::string& path, std::string* err);
+    // or a single .safetensors file. When allow_partial_shards is true, shards listed
+    // in model.safetensors.index.json that are absent on disk are skipped (for MTP-only grafts).
+    bool open(const std::string& path, std::string* err, bool allow_partial_shards = false);
     void close() noexcept;
 
     bool has_tensor(const std::string& name) const;

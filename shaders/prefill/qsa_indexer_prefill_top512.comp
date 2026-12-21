@@ -1,0 +1,308 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Phase 2A Slice 2: QSA Prefill Indexer — Stage 2 (Deterministic Top-512 Radix Selector)
+// - WG=(256, 1, 1) = 8 Wave32s, grid=(1, q_batch, 1), LDS = 10,336 B (<= 12 KiB), <= 64 VGPR, 16 waves/SIMD.
+// - Per-query causal count: complete_groups = (pos_base + q_sub_offset + m + 1) >> 2.
+// - Auto-clears hist_global[m][0..2047] on read (zero clear dispatch!).
+// - Strictly lowest block_id wins ties; outputs ascending block_ids into out_blk_ids[m, 0..k_top-1].
+// - When complete_groups <= k_top, directly emits 0..complete_groups-1 (pads tail with 0xFFFFFFFFu).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer U32RO { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer           U32RW { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32WO { uint data[]; };
+
+// Exact mirror of qwen4::PcQsaIndexerPrefillTop512 (48 B, push_constants_2a.h)
+layout(push_constant) uniform PC {
+    uint64_t scores_u32_addr;
+    uint64_t hist_global_addr;
+    uint64_t out_blk_ids_addr;
+    uint     pos_base;
+    uint     q_sub_offset;
+    uint     q_batch;
+    uint     num_blocks;
+    uint     score_stride;
+    uint     k_top;
+} pc;
+
+shared uint s_hist[2048];   // 8,192 B (2048 bins OR 1024 (score, blk_id) pairs)
+shared uint s_sel[512];     // 2,048 B
+shared uint s_wave_sum[8];  //    32 B
+shared uint s_meta[16];     //    64 B (total 10,336 B LDS)
+
+uint coarse_bin_11(uint su) {
+    if ((su & 0x80000000u) == 0u) return 0u;
+    uint b = ((su >> 20u) & 0x7FFu);
+    return (b == 0u) ? 1u : b;
+}
+
+// 256-thread descending pivot finder over num_bins in {1024, 2048}
+void find_descending_pivot(uint tid, uint wave_id, uint lane, uint num_bins, uint target) {
+    uint per_t = num_bins >> 8u; // 8 for 2048, 4 for 1024
+    uint g_end = num_bins - tid * per_t;
+    uint g_beg = g_end - per_t;
+    uint local_sum = 0u;
+    for (uint b = g_beg; b < g_end; ++b) local_sum += s_hist[b];
+
+    uint wave_inc = subgroupInclusiveAdd(local_sum);
+    if (lane == 31u) s_wave_sum[wave_id] = wave_inc;
+    barrier();
+
+    if (wave_id == 0u && lane < 8u) {
+        uint ws = s_wave_sum[lane];
+        s_wave_sum[lane] = subgroupExclusiveAdd(ws);
+    }
+    barrier();
+
+    uint grp_inc = s_wave_sum[wave_id] + wave_inc;
+    uint grp_exc = grp_inc - local_sum;
+
+    if (local_sum > 0u && grp_exc < target && grp_inc >= target) {
+        uint running = grp_exc;
+        for (int b = int(g_end) - 1; b >= int(g_beg); --b) {
+            uint c = s_hist[uint(b)];
+            if (running + c >= target) {
+                s_meta[0] = uint(b);
+                s_meta[1] = running;
+                s_meta[2] = c;
+                break;
+            }
+            running += c;
+        }
+    }
+    barrier();
+}
+
+void sort_pairs_desc_in_hist(uint tid, uint n_cand) {
+    uint n_pad = 1u;
+    while (n_pad < n_cand) n_pad <<= 1u;
+    for (uint i = tid + n_cand; i < n_pad; i += 256u) {
+        s_hist[i * 2u + 0u] = 0u;
+        s_hist[i * 2u + 1u] = 0xFFFFFFFFu;
+    }
+    barrier();
+    uint half_pad = n_pad >> 1u;
+    for (uint k = 2u; k <= n_pad; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint t = tid; t < half_pad; t += 256u) {
+                uint low_mask = j - 1u;
+                uint i0 = ((t & ~low_mask) << 1u) | (t & low_mask);
+                uint i1 = i0 | j;
+                bool desc = ((i0 & k) == 0u);
+                uint s0 = s_hist[i0 * 2u], b0 = s_hist[i0 * 2u + 1u];
+                uint s1 = s_hist[i1 * 2u], b1 = s_hist[i1 * 2u + 1u];
+                bool a_better = (s0 != s1) ? (s0 > s1) : (b0 < b1);
+                if (a_better != desc) {
+                    s_hist[i0 * 2u] = s1; s_hist[i0 * 2u + 1u] = b1;
+                    s_hist[i1 * 2u] = s0; s_hist[i1 * 2u + 1u] = b0;
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+void bitonic_sort_512_asc(uint tid) {
+    for (uint k = 2u; k <= 512u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            uint low_mask = j - 1u;
+            uint i0 = ((tid & ~low_mask) << 1u) | (tid & low_mask);
+            uint i1 = i0 | j;
+            bool asc = ((i0 & k) == 0u);
+            uint v0 = s_sel[i0], v1 = s_sel[i1];
+            if ((v0 > v1) == asc) {
+                s_sel[i0] = v1;
+                s_sel[i1] = v0;
+            }
+            barrier();
+        }
+    }
+}
+
+void main() {
+    uint tid     = gl_LocalInvocationID.x; // 0..255
+    uint wave_id = tid >> 5u;              // 0..7
+    uint lane    = tid & 31u;              // 0..31
+    uint m       = gl_WorkGroupID.y;
+    if (m >= pc.q_batch) return;
+
+    U32RO sc_ro  = U32RO(pc.scores_u32_addr);
+    U32RW hg_rw  = U32RW(pc.hist_global_addr);
+    U32WO out_wo = U32WO(pc.out_blk_ids_addr);
+
+    uint h_base   = m * 2048u;
+    uint s_base   = m * pc.score_stride;
+    uint out_base = m * pc.k_top;
+
+    // Load & auto-clear global histogram (8 bins/thread)
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        uint bin = tid + i * 256u;
+        s_hist[bin] = hg_rw.data[h_base + bin];
+        hg_rw.data[h_base + bin] = 0u;
+    }
+    barrier();
+
+    uint pos_q = pc.pos_base + pc.q_sub_offset + m;
+    uint complete_groups = (pos_q + 1u) >> 2u;
+
+    // Fast path: all causal complete blocks fit within k_top
+    if (complete_groups <= pc.k_top) {
+        for (uint i = tid; i < pc.k_top; i += 256u) {
+            out_wo.data[out_base + i] = (i < complete_groups) ? i : 0xFFFFFFFFu;
+        }
+        return;
+    }
+
+    // Level-0 descending pivot over 2048 coarse bins
+    find_descending_pivot(tid, wave_id, lane, 2048u, pc.k_top);
+    uint piv0   = s_meta[0];
+    uint above0 = s_meta[1];
+    uint cnt0   = s_meta[2];
+
+    if (tid == 0u) {
+        s_meta[4] = 0u; // s_sel write cursor
+        s_meta[5] = 0u; // s_hist pair cursor
+    }
+    barrier();
+
+    if (cnt0 <= 1024u) {
+        // 1-Pass Fast Path: emit (bin > piv0) to s_sel and collect (bin == piv0) into s_hist
+        for (uint g = tid; g < complete_groups; g += 256u) {
+            uint su = sc_ro.data[s_base + g];
+            uint b  = coarse_bin_11(su);
+            if (b > piv0) {
+                uint pos = atomicAdd(s_meta[4], 1u);
+                if (pos < pc.k_top) s_sel[pos] = g;
+            } else if (b == piv0) {
+                uint p = atomicAdd(s_meta[5], 1u);
+                if (p < 1024u) {
+                    s_hist[p * 2u + 0u] = su;
+                    s_hist[p * 2u + 1u] = g;
+                }
+            }
+        }
+        barrier();
+
+        uint n_cand = min(s_meta[5], 1024u);
+        sort_pairs_desc_in_hist(tid, n_cand);
+
+        uint need = pc.k_top - above0;
+        for (uint i = tid; i < need; i += 256u) {
+            s_sel[above0 + i] = s_hist[i * 2u + 1u];
+        }
+        barrier();
+    } else {
+        // Heavy-Tie Fallback (e.g. thousands of identical 0.0 ReLU scores):
+        // Step A: Level-1 refinement on bits [19:10] (1024 bins)
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) s_hist[tid + i * 256u] = 0u;
+        barrier();
+
+        for (uint g = tid; g < complete_groups; g += 256u) {
+            uint su = sc_ro.data[s_base + g];
+            uint b0 = coarse_bin_11(su);
+            if (b0 > piv0) {
+                uint pos = atomicAdd(s_meta[4], 1u);
+                if (pos < pc.k_top) s_sel[pos] = g;
+            } else if (b0 == piv0) {
+                atomicAdd(s_hist[(su >> 10u) & 0x3FFu], 1u);
+            }
+        }
+        barrier();
+
+        uint rem1 = pc.k_top - above0;
+        find_descending_pivot(tid, wave_id, lane, 1024u, rem1);
+        uint piv1   = s_meta[0];
+        uint above1 = s_meta[1];
+
+        // Step B: Level-2 refinement on bits [9:0] (1024 bins)
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) s_hist[tid + i * 256u] = 0u;
+        barrier();
+
+        for (uint g = tid; g < complete_groups; g += 256u) {
+            uint su = sc_ro.data[s_base + g];
+            if (coarse_bin_11(su) == piv0) {
+                uint b1 = (su >> 10u) & 0x3FFu;
+                if (b1 > piv1) {
+                    uint pos = atomicAdd(s_meta[4], 1u);
+                    if (pos < pc.k_top) s_sel[pos] = g;
+                } else if (b1 == piv1) {
+                    atomicAdd(s_hist[su & 0x3FFu], 1u);
+                }
+            }
+        }
+        barrier();
+
+        uint rem2 = rem1 - above1;
+        find_descending_pivot(tid, wave_id, lane, 1024u, rem2);
+        uint piv2   = s_meta[0];
+        uint above2 = s_meta[1];
+        uint need_ties = rem2 - above2;
+
+        // Emit strict (b2 > piv2) first
+        for (uint g = tid; g < complete_groups; g += 256u) {
+            uint su = sc_ro.data[s_base + g];
+            if (coarse_bin_11(su) == piv0 && ((su >> 10u) & 0x3FFu) == piv1) {
+                if ((su & 0x3FFu) > piv2) {
+                    uint pos = atomicAdd(s_meta[4], 1u);
+                    if (pos < pc.k_top) s_sel[pos] = g;
+                }
+            }
+        }
+        barrier();
+
+        // Ordered lowest-block_id tie-breaking emit for exact (b0==piv0 && b1==piv1 && b2==piv2)
+        if (tid == 0u) s_meta[6] = 0u; // ties emitted so far
+        barrier();
+
+        uint base_write = above0 + above1 + above2;
+        for (uint g_base = 0u; g_base < complete_groups; g_base += 256u) {
+            if (s_meta[6] >= need_ties) break;
+            uint g = g_base + tid;
+            bool is_tie = false;
+            if (g < complete_groups) {
+                uint su = sc_ro.data[s_base + g];
+                is_tie = (coarse_bin_11(su) == piv0 && ((su >> 10u) & 0x3FFu) == piv1 && (su & 0x3FFu) == piv2);
+            }
+            uint w_exc = subgroupExclusiveAdd(is_tie ? 1u : 0u);
+            uint w_tot = subgroupAdd(is_tie ? 1u : 0u);
+            if (lane == 0u) s_wave_sum[wave_id] = w_tot;
+            barrier();
+            if (wave_id == 0u && lane < 8u) {
+                uint ws = s_wave_sum[lane];
+                s_wave_sum[lane] = subgroupExclusiveAdd(ws);
+            }
+            barrier();
+            uint prev_emitted = s_meta[6];
+            if (is_tie) {
+                uint rank = prev_emitted + s_wave_sum[wave_id] + w_exc;
+                if (rank < need_ties) {
+                    s_sel[base_write + rank] = g;
+                }
+            }
+            barrier();
+            if (tid == 0u) {
+                uint chunk_tot = s_wave_sum[7] + ((wave_id == 7u) ? w_tot : 0u);
+                // Recompute exact chunk_tot safely from wave sums
+                s_meta[6] = prev_emitted + s_wave_sum[7];
+            }
+            // Wait: s_wave_sum[7] is exclusive prefix of wave 7! Add wave 7's total cleanly:
+            if (wave_id == 7u && lane == 0u) {
+                s_meta[6] = prev_emitted + s_wave_sum[7] + w_tot;
+            }
+            barrier();
+        }
+    }
+
+    // Final ascending sort of s_sel[0..511]
+    bitonic_sort_512_asc(tid);
+
+    out_wo.data[out_base + tid]         = s_sel[tid];
+    out_wo.data[out_base + tid + 256u]  = s_sel[tid + 256u];
+}

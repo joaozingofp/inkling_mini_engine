@@ -1,0 +1,284 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "rmsnorm_common.glslh"
+
+// Phase 2A Slice 1: Production C=32 Chunkwise Parallel FP32 WY Gated DeltaNet (RDNA 3 Wave32)
+// - Grid: (1, 32, 1) -> 1 WG per V-head (vh = 0..31; kh = vh >> 1 for 2:1 GQA), WG=(1024, 1, 1) = 32 Wave32s.
+// - Matches gated_deltanet_decode.comp Wave32 tiling: each wave owns 4 dv rows (vec4 s[4] = 16 VGPRs/thread),
+//   each lane owns 4 dk cols -> state S [H_v=32, d_v=128, d_k=128] stays 100% in registers across ALL chunks!
+// - Algebraically fused WY update:
+//     v_new = T @ (beta * (V - exp(cum_g) * (K @ S^T)))
+//     O     = exp(cum_g) * (Q @ S_old^T) + intra_attn @ v_new
+//     S_new = S_old * exp(cum_g[31]) + v_new^T @ (K * exp(cum_g[31] - cum_g))
+// - Strictly-negative exponents exp(min(cum_g[i] - cum_g[j], 0.0)) guarantee 0 NaN/Inf even at alpha in [1e-4, 0.99999].
+// - Total LDS = 20,736 B (20.25 KiB <= 24 KiB, s_ut aliased for intra_attn & RMSNorm sq), <= 64 VGPR, 16 waves/SIMD!
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+#define GDN_WY32_FLAG_APPLY_GATED_NORM (1u << 0)
+#define GDN_WY32_FLAG_OUT_FP16         (1u << 1)
+#define GDN_WY32_FLAG_Z_IS_FP16        (1u << 2)
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer Vec4RO { vec4      data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4WO { vec4      data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer F32RO  { float     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer F32WO  { float     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly  buffer F16RO  { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  writeonly buffer F16WO  { float16_t data[]; };
+
+// Exact mirror of qwen4::PcGdnPrefillWy32 (96 B, push_constants_2a.h)
+layout(push_constant) uniform PC {
+    uint64_t q_addr;
+    uint64_t k_addr;
+    uint64_t v_addr;
+    uint64_t g_addr;
+    uint64_t beta_addr;
+    uint64_t z_addr;
+    uint64_t norm_w_addr;
+    uint64_t s_in_addr;
+    uint64_t s_out_addr;
+    uint64_t o_out_addr;
+    uint     seq_len;
+    float    norm_eps;
+    uint     flags;
+    uint     pad0;
+} pc;
+
+shared vec4  s_k[32u * 32u];  // 16,384 B: [32 tokens, 128 dk] as [32, 32] vec4
+shared float s_ut[32u * 32u]; //  4,096 B: T=(I+L)^-1 -> intra_attn[32,32] -> RMSNorm sq[32,32]
+shared float s_cum_g[32];     //    128 B
+shared float s_beta[32];      //    128 B
+// Total LDS = 20,736 B (20.25 KiB <= 24 KiB)
+
+void main() {
+    uint vh      = gl_WorkGroupID.y;       // 0..31
+    uint kh      = vh >> 1u;               // 0..15 (2:1 GQA)
+    uint tid     = gl_LocalInvocationID.x; // 0..1023
+    uint wave_id = tid >> 5u;              // 0..31 (each wave owns 4 dv rows)
+    uint lane    = tid & 31u;              // 0..31 (each lane owns 4 dk cols = 1 vec4)
+
+    Vec4RO s_in  = Vec4RO(pc.s_in_addr);
+    Vec4WO s_out = Vec4WO(pc.s_out_addr);
+    Vec4RO q_buf = Vec4RO(pc.q_addr);
+    Vec4RO k_buf = Vec4RO(pc.k_addr);
+    F32RO  v_buf = F32RO(pc.v_addr);
+    F32RO  g_buf = F32RO(pc.g_addr);
+    F32RO  b_buf = F32RO(pc.beta_addr);
+
+    bool do_norm = ((pc.flags & GDN_WY32_FLAG_APPLY_GATED_NORM) != 0u) &&
+                   (pc.z_addr != 0ul) && (pc.norm_w_addr != 0ul);
+    bool out_f16 = (pc.flags & GDN_WY32_FLAG_OUT_FP16) != 0u;
+    bool z_f16   = (pc.flags & GDN_WY32_FLAG_Z_IS_FP16) != 0u;
+
+    // Load 4 rows of S[vh, wave_id*4 + r, lane*4..+3] ONCE into 16 VGPRs
+    uint s_base = (vh * 128u + wave_id * 4u) * 32u + lane;
+    vec4 s0 = s_in.data[s_base + 0u * 32u];
+    vec4 s1 = s_in.data[s_base + 1u * 32u];
+    vec4 s2 = s_in.data[s_base + 2u * 32u];
+    vec4 s3 = s_in.data[s_base + 3u * 32u];
+
+    uint num_chunks = (pc.seq_len + 31u) >> 5u;
+    uint dv_base    = wave_id * 4u;
+
+    for (uint c = 0u; c < num_chunks; ++c) {
+        uint t0 = c << 5u;
+
+        // 1. Load g, beta (Wave 0) -> prefix sum cum_g; load K[32, 128] (1 vec4 per thread across 1024 threads!)
+        if (wave_id == 0u) {
+            uint gt = t0 + lane;
+            float g_val = (gt < pc.seq_len) ? g_buf.data[gt * 32u + vh] : 0.0;
+            float b_val = (gt < pc.seq_len) ? b_buf.data[gt * 32u + vh] : 0.0;
+            s_cum_g[lane] = subgroupInclusiveAdd(g_val);
+            s_beta[lane]  = b_val;
+        }
+        {
+            uint gt = t0 + wave_id;
+            s_k[tid] = (gt < pc.seq_len) ? k_buf.data[(gt * 16u + kh) * 32u + lane] : vec4(0.0);
+        }
+        barrier();
+
+        // 2. Build strictly-lower negative UT matrix -L[i, j] (1 entry per thread!)
+        {
+            uint i = wave_id;
+            uint j = lane;
+            if (i > j) {
+                float acc = 0.0;
+                uint bi = i * 32u;
+                uint bj = j * 32u;
+                [[dont_unroll]] for (uint d = 0u; d < 32u; ++d) {
+                    acc += dot(s_k[bi + d], s_k[bj + d]);
+                }
+                s_ut[tid] = -(acc * s_beta[i] * exp(min(s_cum_g[i] - s_cum_g[j], 0.0)));
+            } else {
+                s_ut[tid] = (i == j) ? 1.0 : 0.0;
+            }
+        }
+        barrier();
+
+        // Exact FP32 forward-substitution inversion T = (I + L)^-1 in-place in s_ut (Wave 0, 31 steps)
+        if (wave_id == 0u) {
+            [[dont_unroll]] for (uint r = 1u; r < 32u; ++r) {
+                float val = s_ut[r * 32u + lane];
+                if (lane < r) {
+                    for (uint p = lane + 1u; p < r; ++p) {
+                        val = fma(s_ut[r * 32u + p], s_ut[p * 32u + lane], val);
+                    }
+                }
+                subgroupBarrier();
+                if (lane < r) s_ut[r * 32u + lane] = val;
+                subgroupMemoryBarrierShared();
+            }
+        }
+        barrier();
+
+        // 3. Compute rhs[j, 0..3] = beta[j] * (v[j, 0..3] - exp(cum_g[j]) * (k[j] . S[0..3])), stored in lane==j
+        float vn0 = 0.0, vn1 = 0.0, vn2 = 0.0, vn3 = 0.0;
+        [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+            vec4 kj = s_k[j * 32u + lane];
+            float ks0 = subgroupAdd(dot(s0, kj));
+            float ks1 = subgroupAdd(dot(s1, kj));
+            float ks2 = subgroupAdd(dot(s2, kj));
+            float ks3 = subgroupAdd(dot(s3, kj));
+            if (lane == j) {
+                uint gt = t0 + j;
+                float eg = exp(s_cum_g[j]);
+                float bj = s_beta[j];
+                if (gt < pc.seq_len) {
+                    uint vb = (gt * 32u + vh) * 128u + dv_base;
+                    vn0 = bj * (v_buf.data[vb + 0u] - eg * ks0);
+                    vn1 = bj * (v_buf.data[vb + 1u] - eg * ks1);
+                    vn2 = bj * (v_buf.data[vb + 2u] - eg * ks2);
+                    vn3 = bj * (v_buf.data[vb + 3u] - eg * ks3);
+                } else {
+                    vn0 = 0.0; vn1 = 0.0; vn2 = 0.0; vn3 = 0.0;
+                }
+            }
+        }
+
+        // 4. Solve v_new[lane, 0..3] = sum_{j <= lane} T[lane, j] * rhs[j, 0..3]
+        {
+            float t0v = 0.0, t1v = 0.0, t2v = 0.0, t3v = 0.0;
+            [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+                float tij = (j <= lane) ? s_ut[lane * 32u + j] : 0.0;
+                t0v = fma(tij, subgroupShuffle(vn0, j), t0v);
+                t1v = fma(tij, subgroupShuffle(vn1, j), t1v);
+                t2v = fma(tij, subgroupShuffle(vn2, j), t2v);
+                t3v = fma(tij, subgroupShuffle(vn3, j), t3v);
+            }
+            vn0 = t0v; vn1 = t1v; vn2 = t2v; vn3 = t3v;
+        }
+        barrier();
+
+        // 5. Build intra_attn[i, j] = (q[i] . k[j]) * exp(cum_g[i] - cum_g[j]) for i >= j (reusing s_ut)
+        {
+            uint i = wave_id;
+            uint j = lane;
+            uint gti = t0 + i;
+            if (i >= j && gti < pc.seq_len) {
+                float acc = 0.0;
+                uint q_row = (gti * 16u + kh) * 32u;
+                uint k_row = j * 32u;
+                [[dont_unroll]] for (uint d = 0u; d < 32u; ++d) {
+                    acc += dot(q_buf.data[q_row + d], s_k[k_row + d]);
+                }
+                s_ut[tid] = acc * exp(min(s_cum_g[i] - s_cum_g[j], 0.0));
+            } else {
+                s_ut[tid] = 0.0;
+            }
+        }
+        barrier();
+
+        // 6. Compute O[lane, 0..3] = exp(cum_g[lane]) * (q[lane] . S_old) + intra_attn @ v_new
+        float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+        [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+            uint gt = t0 + j;
+            vec4 qj = (gt < pc.seq_len) ? q_buf.data[(gt * 16u + kh) * 32u + lane] : vec4(0.0);
+            float qs0 = subgroupAdd(dot(s0, qj));
+            float qs1 = subgroupAdd(dot(s1, qj));
+            float qs2 = subgroupAdd(dot(s2, qj));
+            float qs3 = subgroupAdd(dot(s3, qj));
+            float aij = (j <= lane) ? s_ut[lane * 32u + j] : 0.0;
+            o0 = fma(aij, subgroupShuffle(vn0, j), o0);
+            o1 = fma(aij, subgroupShuffle(vn1, j), o1);
+            o2 = fma(aij, subgroupShuffle(vn2, j), o2);
+            o3 = fma(aij, subgroupShuffle(vn3, j), o3);
+            if (lane == j) {
+                float eg = exp(s_cum_g[j]);
+                o0 = fma(eg, qs0, o0);
+                o1 = fma(eg, qs1, o1);
+                o2 = fma(eg, qs2, o2);
+                o3 = fma(eg, qs3, o3);
+            }
+        }
+
+        // 7. Update recurrent state S in registers: S = S * exp(cum_g[31]) + v_new^T @ K_decayed
+        {
+            float c_dec = exp(s_cum_g[31]);
+            s0 *= c_dec; s1 *= c_dec; s2 *= c_dec; s3 *= c_dec;
+            [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+                vec4 kj = s_k[j * 32u + lane] * exp(min(s_cum_g[31] - s_cum_g[j], 0.0));
+                s0 = fma(vec4(subgroupShuffle(vn0, j)), kj, s0);
+                s1 = fma(vec4(subgroupShuffle(vn1, j)), kj, s1);
+                s2 = fma(vec4(subgroupShuffle(vn2, j)), kj, s2);
+                s3 = fma(vec4(subgroupShuffle(vn3, j)), kj, s3);
+            }
+        }
+
+        // 8. Optional Qwen4MoeTextRMSNormGated(o, z) (plain weight, NO +1.0, * sigmoid(z)) & store O
+        //    Reuse s_ut[32 * 32] for per-token 32-wave sum-of-squares!
+        uint gt_out = t0 + lane;
+        if (do_norm) {
+            barrier();
+            s_ut[lane * 32u + wave_id] = o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
+            barrier();
+            float tot_sq = 0.0;
+            [[dont_unroll]] for (uint w = 0u; w < 32u; ++w) tot_sq += s_ut[lane * 32u + w];
+            float inv_rms = qwen4_rmsnorm_inv_rms(tot_sq, 1.0 / 128.0, pc.norm_eps);
+            if (gt_out < pc.seq_len) {
+                F32RO nw_buf = F32RO(pc.norm_w_addr);
+                uint z_base = (gt_out * 32u + vh) * 128u + dv_base;
+                float z0 = z_f16 ? float(F16RO(pc.z_addr).data[z_base + 0u]) : F32RO(pc.z_addr).data[z_base + 0u];
+                float z1 = z_f16 ? float(F16RO(pc.z_addr).data[z_base + 1u]) : F32RO(pc.z_addr).data[z_base + 1u];
+                float z2 = z_f16 ? float(F16RO(pc.z_addr).data[z_base + 2u]) : F32RO(pc.z_addr).data[z_base + 2u];
+                float z3 = z_f16 ? float(F16RO(pc.z_addr).data[z_base + 3u]) : F32RO(pc.z_addr).data[z_base + 3u];
+                o0 = qwen4_rmsnorm_gated_plain_sigmoid(o0, inv_rms, nw_buf.data[dv_base + 0u], z0);
+                o1 = qwen4_rmsnorm_gated_plain_sigmoid(o1, inv_rms, nw_buf.data[dv_base + 1u], z1);
+                o2 = qwen4_rmsnorm_gated_plain_sigmoid(o2, inv_rms, nw_buf.data[dv_base + 2u], z2);
+                o3 = qwen4_rmsnorm_gated_plain_sigmoid(o3, inv_rms, nw_buf.data[dv_base + 3u], z3);
+            }
+        }
+
+        if (gt_out < pc.seq_len) {
+            uint o_base = (gt_out * 32u + vh) * 128u + dv_base;
+            if (out_f16) {
+                F16WO o16 = F16WO(pc.o_out_addr);
+                o16.data[o_base + 0u] = float16_t(o0);
+                o16.data[o_base + 1u] = float16_t(o1);
+                o16.data[o_base + 2u] = float16_t(o2);
+                o16.data[o_base + 3u] = float16_t(o3);
+            } else {
+                F32WO o32 = F32WO(pc.o_out_addr);
+                o32.data[o_base + 0u] = o0;
+                o32.data[o_base + 1u] = o1;
+                o32.data[o_base + 2u] = o2;
+                o32.data[o_base + 3u] = o3;
+            }
+        }
+        barrier();
+    }
+
+    // Store final recurrent state S_out ONCE (matches gated_deltanet_decode.comp [H_v, d_v, d_k]!)
+    s_out.data[s_base + 0u * 32u] = s0;
+    s_out.data[s_base + 1u * 32u] = s1;
+    s_out.data[s_base + 2u * 32u] = s2;
+    s_out.data[s_base + 3u * 32u] = s3;
+}

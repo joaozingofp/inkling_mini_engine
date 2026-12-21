@@ -1,0 +1,131 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+// ============================================================================
+// Phase 2A — Slice 3: Composable Prefill MoE & Embed Auxiliary Ops
+// Wave32, WG = (256, 1, 1), 0 B LDS, 0 atomics.
+// Grid: (ceil(dim / 256), rows, 1).
+//
+// op_mode:
+//   0 = GATHER_X:          dst[r, d] = f16(src_a[indices[r], d])
+//   1 = SWIGLU_FUSE:       dst[r, i] = f16(silu(src_a[r, i]) * src_b[r, i])
+//   2 = SCATTER_ADD:       dst[indices[r], d] = fma(weights[r], src_a[r, d], dst[indices[r], d])
+//                          (0-atomic invariant: indices[r] unique within one expert!)
+//   3 = INIT_X_FROM_EMBED: dst[r, s=0..3, d] = f32(src_a[r, d])
+//   4 = SHARED_GATE_SCALE: dst[r, d] = sigmoid(weights[r]) * src_a[r, d] (+ dst if ACCUM_ADD)
+// ============================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16BufR { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16BufW { float16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32BufR { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32BufRW { float d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32BufR { uint d[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t src_a_addr;
+    uint64_t src_b_addr;
+    uint64_t dst_addr;
+    uint64_t indices_addr;
+    uint64_t weights_addr;
+    uint     rows;
+    uint     dim;
+    uint     op_mode;
+    uint     flags;
+} pc;
+
+const uint OP_GATHER_X          = 0u;
+const uint OP_SWIGLU_FUSE       = 1u;
+const uint OP_SCATTER_ADD       = 2u;
+const uint OP_INIT_X_FROM_EMBED = 3u;
+const uint OP_SHARED_GATE_SCALE = 4u;
+
+const uint FLAG_SRC_IS_FP16 = 1u << 0;
+const uint FLAG_ACCUM_ADD   = 1u << 1;
+
+void main() {
+    const uint d = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.y;
+    if (d >= pc.dim || r >= pc.rows) {
+        return;
+    }
+
+    const bool src_f16   = (pc.flags & FLAG_SRC_IS_FP16) != 0u;
+    const bool accum_add = (pc.flags & FLAG_ACCUM_ADD) != 0u;
+    const uint row_off = r * pc.dim + d;
+
+    if (pc.op_mode == OP_GATHER_X) {
+        U32BufR idx_buf = U32BufR(pc.indices_addr);
+        const uint tok = idx_buf.d[r];
+        const uint src_off = tok * pc.dim + d;
+        F16BufW dst_buf = F16BufW(pc.dst_addr);
+        if (src_f16) {
+            F16BufR src_buf = F16BufR(pc.src_a_addr);
+            dst_buf.d[row_off] = src_buf.d[src_off];
+        } else {
+            F32BufR src_buf = F32BufR(pc.src_a_addr);
+            dst_buf.d[row_off] = float16_t(src_buf.d[src_off]);
+        }
+    } else if (pc.op_mode == OP_SWIGLU_FUSE) {
+        F32BufR gate_buf = F32BufR(pc.src_a_addr);
+        F32BufR up_buf   = F32BufR(pc.src_b_addr);
+        F16BufW dst_buf  = F16BufW(pc.dst_addr);
+        const float g = gate_buf.d[row_off];
+        const float u = up_buf.d[row_off];
+        const float silu_g = g / (1.0 + exp(-g));
+        dst_buf.d[row_off] = float16_t(silu_g * u);
+    } else if (pc.op_mode == OP_SCATTER_ADD) {
+        U32BufR idx_buf = U32BufR(pc.indices_addr);
+        F32BufR w_buf   = F32BufR(pc.weights_addr);
+        F32BufRW dst_buf = F32BufRW(pc.dst_addr);
+        const uint tok = idx_buf.d[r];
+        const float w = w_buf.d[r];
+        const uint dst_off = tok * pc.dim + d;
+        float val;
+        if (src_f16) {
+            F16BufR src_buf = F16BufR(pc.src_a_addr);
+            val = float(src_buf.d[row_off]);
+        } else {
+            F32BufR src_buf = F32BufR(pc.src_a_addr);
+            val = src_buf.d[row_off];
+        }
+        dst_buf.d[dst_off] = fma(w, val, dst_buf.d[dst_off]);
+    } else if (pc.op_mode == OP_INIT_X_FROM_EMBED) {
+        F32BufRW dst_buf = F32BufRW(pc.dst_addr);
+        float v;
+        if (src_f16) {
+            F16BufR src_buf = F16BufR(pc.src_a_addr);
+            v = float(src_buf.d[row_off]);
+        } else {
+            F32BufR src_buf = F32BufR(pc.src_a_addr);
+            v = src_buf.d[row_off];
+        }
+        const uint base = r * 4u * pc.dim + d;
+        dst_buf.d[base + 0u * pc.dim] = v;
+        dst_buf.d[base + 1u * pc.dim] = v;
+        dst_buf.d[base + 2u * pc.dim] = v;
+        dst_buf.d[base + 3u * pc.dim] = v;
+    } else if (pc.op_mode == OP_SHARED_GATE_SCALE) {
+        F32BufR gate_buf = F32BufR(pc.weights_addr);
+        F32BufRW dst_buf = F32BufRW(pc.dst_addr);
+        const float g = gate_buf.d[r];
+        const float sig = 1.0 / (1.0 + exp(-g));
+        float val;
+        if (src_f16) {
+            F16BufR src_buf = F16BufR(pc.src_a_addr);
+            val = float(src_buf.d[row_off]);
+        } else {
+            F32BufR src_buf = F32BufR(pc.src_a_addr);
+            val = src_buf.d[row_off];
+        }
+        if (accum_add) {
+            dst_buf.d[row_off] = fma(sig, val, dst_buf.d[row_off]);
+        } else {
+            dst_buf.d[row_off] = sig * val;
+        }
+    }
+}

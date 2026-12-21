@@ -59,7 +59,7 @@ void SingleLayerPipelines::destroy() noexcept {
         return;
     }
 
-    auto destroy_family = [&](std::array<Q4PipelineEntry, 4u>& arr) {
+    auto destroy_family = [&](auto& arr) {
         for (auto& e : arr) destroy_entry(device_, e);
     };
 
@@ -180,18 +180,19 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
         return join_path(shader_dir, filename);
     };
 
-    // Helper: compile SPEC_M in {0=dynamic, 1, 2, 3} family for a GEMV/MoE shader
+    // Helper: compile SPEC_M in {0=dynamic, 1..N-1} family for a GEMV/MoE shader
     auto build_spec_m_family = [&](const char* spv_file,
                                    const char* base_name,
                                    uint32_t pc_bytes,
                                    const Q4IsaAuditThresholds& thresh_m012,
                                    const Q4IsaAuditThresholds& thresh_m3,
-                                   std::array<Q4PipelineEntry, 4u>& out_arr) -> Q4Status {
+                                   auto& out_arr) -> Q4Status {
+        const uint32_t max_sm = static_cast<uint32_t>(out_arr.size() - 1u);
         VkSpecializationMapEntry map_entry{};
         map_entry.constantID = 0u;
         map_entry.offset     = 0u;
         map_entry.size       = sizeof(uint32_t);
-        for (uint32_t sm = 0u; sm <= 3u; ++sm) {
+        for (uint32_t sm = 0u; sm <= max_sm; ++sm) {
             VkSpecializationInfo si{};
             si.mapEntryCount = 1u;
             si.pMapEntries   = &map_entry;
@@ -199,7 +200,7 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
             si.pData         = &sm;
             const std::string label = (sm == 0u) ? std::string(base_name)
                                                  : (std::string(base_name) + "_m" + std::to_string(sm));
-            const Q4IsaAuditThresholds& th = (sm == 3u) ? thresh_m3 : thresh_m012;
+            const Q4IsaAuditThresholds& th = (sm >= 3u) ? thresh_m3 : thresh_m012;
             const Q4Status rc = build_bda_entry(
                 compiler, spv(spv_file), label, pc_bytes, th, &out_arr[sm], &si, isa_dump_dir);
             if (!is_ok(rc)) return rc;
@@ -289,7 +290,7 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
         if (!is_ok(st)) { destroy(); return st; }
     }
     {
-        auto t = make_base_thresholds(96u, 0u, 8u);
+        auto t = make_base_thresholds(64u, 0u, 16u);
         t.min_pk_fma_f16 = 1u;
         t.min_load_b128  = 1u;
         st = build_spec_m_family("moe_nvfp4_gate_up_swiglu_q4.spv", "moe_nvfp4_gate_up_swiglu_q4",
@@ -301,12 +302,8 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
         t.min_pk_fma_f16       = 1u;
         t.min_load_b128        = 1u;
         t.forbid_global_atomic = true;
-        auto t3 = make_base_thresholds(96u, 0u, 8u);
-        t3.min_pk_fma_f16       = 1u;
-        t3.min_load_b128        = 1u;
-        t3.forbid_global_atomic = true;
         st = build_spec_m_family("moe_nvfp4_down_proj_q4.spv", "moe_nvfp4_down_proj_q4",
-                                 sizeof(PcMoeNvfp4DownProj), t, t3, moe_nvfp4_down_proj_q4_);
+                                 sizeof(PcMoeNvfp4DownProj), t, t, moe_nvfp4_down_proj_q4_);
         if (!is_ok(st)) { destroy(); return st; }
     }
 
@@ -507,12 +504,14 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
                                           const char* base_name,
                                           uint32_t pc_bytes,
                                           bool forbid_atomic,
-                                          std::array<Q4PipelineEntry, 4u>& out_arr) -> Q4Status {
+                                          auto& out_arr,
+                                          uint32_t max_lds = 0u) -> Q4Status {
+            const uint32_t max_sm = static_cast<uint32_t>(out_arr.size() - 1u);
             VkSpecializationMapEntry map_entry{};
             map_entry.constantID = 0u;
             map_entry.offset     = 0u;
             map_entry.size       = sizeof(uint32_t);
-            for (uint32_t sm = 0u; sm <= 3u; ++sm) {
+            for (uint32_t sm = 0u; sm <= max_sm; ++sm) {
                 VkSpecializationInfo si{};
                 si.mapEntryCount = 1u;
                 si.pMapEntries   = &map_entry;
@@ -520,11 +519,9 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
                 si.pData         = &sm;
                 const std::string label = (sm == 0u) ? std::string(base_name)
                                                      : (std::string(base_name) + "_m" + std::to_string(sm));
-                Q4IsaAuditThresholds th = (sm == 1u)
-                    ? make_base_thresholds(/*max_vgprs=*/64u, /*max_lds=*/0u, /*min_waves=*/16u)
-                    : (sm == 2u || sm == 3u)
-                        ? make_base_thresholds(/*max_vgprs=*/72u, /*max_lds=*/0u, /*min_waves=*/14u)
-                        : make_base_thresholds(/*max_vgprs=*/80u, /*max_lds=*/0u, /*min_waves=*/12u);
+                Q4IsaAuditThresholds th = (sm >= 1u && sm <= 4u)
+                    ? make_base_thresholds(/*max_vgprs=*/64u, /*max_lds=*/max_lds, /*min_waves=*/16u)
+                    : make_base_thresholds(/*max_vgprs=*/80u, /*max_lds=*/max_lds, /*min_waves=*/12u);
                 th.min_load_b128        = 1u;
                 th.forbid_global_atomic = forbid_atomic;
                 const Q4Status rc = build_bda_entry(
@@ -535,17 +532,17 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
         };
 
         st = build_q8_spec_m_family("dense_q8_gemv.spv", "dense_q8_gemv",
-                                    sizeof(PcDenseNvfp4Gemv), false, dense_q8_gemv_);
+                                    sizeof(PcDenseNvfp4Gemv), false, dense_q8_gemv_, /*max_lds=*/1024u);
         if (!is_ok(st)) { destroy(); return st; }
 
-        // Milestone 1G Slice 4: Fused HC W_up [8192, 256] Q8_0_BLK32 + Sigmoid + 4-Stream Combine
-        // Strict ACO gate across ALL SPEC_M in {0, 1, 2, 3}: <= 64 VGPR, >= 16 waves, 0 B LDS, 0 spills, 0 cyc.
+        // Milestone 1G Slice 4 / Slice 8: Fused HC W_up [8192, 256] Q8_0_BLK32 + Sigmoid + 4-Stream Combine
+        // Strict ACO gate across SPEC_M in {0..3}: <= 64 VGPR / 16 waves; SPEC_M=4: <= 80 VGPR / >= 12 waves.
         {
             VkSpecializationMapEntry map_entry{};
             map_entry.constantID = 0u;
             map_entry.offset     = 0u;
             map_entry.size       = sizeof(uint32_t);
-            for (uint32_t sm = 0u; sm <= 3u; ++sm) {
+            for (uint32_t sm = 0u; sm <= 4u; ++sm) {
                 VkSpecializationInfo si{};
                 si.mapEntryCount = 1u;
                 si.pMapEntries   = &map_entry;
@@ -553,7 +550,7 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
                 si.pData         = &sm;
                 const std::string label = (sm == 0u) ? std::string("hc_wup_combine_q8")
                                                      : ("hc_wup_combine_q8_m" + std::to_string(sm));
-                auto th = make_base_thresholds(/*max_vgprs=*/64u, /*max_lds=*/0u, /*min_waves=*/16u);
+                auto th = make_base_thresholds(/*max_vgprs=*/64u, /*max_lds=*/1024u, /*min_waves=*/16u);
                 th.min_load_b128 = 1u;
                 st = build_bda_entry(compiler, spv("hc_wup_combine_q8.spv"), label,
                                      sizeof(PcHcWupCombineNvfp4), th, &hc_wup_combine_q8_[sm], &si, isa_dump_dir);

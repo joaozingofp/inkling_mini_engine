@@ -36,10 +36,14 @@ public:
     }
 
     // Dispatches a single-phase parallel job across all workers and spins until complete.
-    void run_parallel(TaskFn fn, void* ctx) noexcept;
+    // When caller_participates == true, the calling thread (pinned to Core 0) participates
+    // as worker `num_workers_` (6 physical cores total, strictly No-SMT).
+    void run_parallel(TaskFn fn, void* ctx, bool caller_participates = false) noexcept;
 
     // Dispatches a two-phase parallel job with an internal worker barrier between phase1 and phase2.
-    void run_two_phase(TaskFn phase1, TaskFn phase2, void* ctx) noexcept;
+    // When caller_participates == true, the calling thread (pinned to Core 0) participates
+    // as worker `num_workers_` (6 physical cores total, strictly No-SMT).
+    void run_two_phase(TaskFn phase1, TaskFn phase2, void* ctx, bool caller_participates = false) noexcept;
 
     // Topology & affinity utilities.
     static std::vector<int> discover_physical_cores();
@@ -54,7 +58,8 @@ private:
         TaskFn phase1_fn = nullptr;
         TaskFn phase2_fn = nullptr;
         void*  ctx       = nullptr;
-        int    num_workers = 0;
+        int    num_workers    = 0;
+        int    active_workers = 0;
         alignas(64) std::atomic<uint64_t> epoch{0};
         alignas(64) std::atomic<int>      done_phase1{0};
         alignas(64) std::atomic<int>      done_phase2{0};

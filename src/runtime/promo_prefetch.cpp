@@ -17,6 +17,7 @@ void PromoPrefetchController::init(const PromoPrefetchConfig& cfg, uint32_t tota
     if (cfg_.headless_lfu_age_period == 0u) {
         cfg_.headless_lfu_age_period = kHeadlessLfuDefaultAgePeriod;
     }
+    base_vram_hot_slots_  = total_vram_hot_slots;
     total_vram_hot_slots_ = total_vram_hot_slots;
     reset_all();
 }
@@ -24,7 +25,9 @@ void PromoPrefetchController::init(const PromoPrefetchConfig& cfg, uint32_t tota
 void PromoPrefetchController::reset_all() noexcept {
     epoch_                     = 0u;
     headless_committed_tokens_ = 0ULL;
-    headless_next_swap_token_  = cfg_.headless_lfu_cadence;
+    headless_next_swap_token_  = cfg_.headless_lfu_adaptive_cadence
+                                     ? std::min<uint64_t>(cfg_.headless_lfu_cadence, 8ULL)
+                                     : cfg_.headless_lfu_cadence;
     headless_next_age_token_   = cfg_.headless_lfu_age_period;
     heat_.fill(0u);
     pending_promos_.clear();
@@ -41,7 +44,9 @@ void PromoPrefetchController::reset_stats() noexcept {
 void PromoPrefetchController::seed_headless_vram_prior(const ErtTable& ert) noexcept {
     heat_.fill(0u);
     headless_committed_tokens_ = 0ULL;
-    headless_next_swap_token_  = cfg_.headless_lfu_cadence;
+    headless_next_swap_token_  = cfg_.headless_lfu_adaptive_cadence
+                                     ? std::min<uint64_t>(cfg_.headless_lfu_cadence, 8ULL)
+                                     : cfg_.headless_lfu_cadence;
     headless_next_age_token_   = cfg_.headless_lfu_age_period;
     if (cfg_.headless_lfu_boot_prior == 0u) return;
 
@@ -74,13 +79,45 @@ bool PromoPrefetchController::advance_headless_committed_tokens(uint32_t count) 
     if (!headless_lfu_active() || count == 0u) return false;
     headless_committed_tokens_ += count;
     if (headless_committed_tokens_ >= headless_next_swap_token_) {
-        const uint64_t cadence = std::max<uint64_t>(1ULL, cfg_.headless_lfu_cadence);
+        uint64_t cadence = std::max<uint64_t>(1ULL, cfg_.headless_lfu_cadence);
+        if (cfg_.headless_lfu_adaptive_cadence) {
+            if (headless_committed_tokens_ < 128ULL) {
+                cadence = std::min<uint64_t>(cadence, 8ULL);
+            } else if (headless_committed_tokens_ < 256ULL) {
+                cadence = std::max<uint64_t>(cadence, 24ULL);
+            } else {
+                cadence = std::max<uint64_t>(cadence, 32ULL);
+            }
+        }
         while (headless_next_swap_token_ <= headless_committed_tokens_) {
             headless_next_swap_token_ += cadence;
         }
         return true;
     }
     return false;
+}
+
+void PromoPrefetchController::note_headless_swap_batch_result(uint32_t swaps_done) noexcept {
+    if (!headless_lfu_active() || !cfg_.headless_lfu_adaptive_cadence) return;
+    if (swaps_done == 0u) {
+        const uint64_t backoff = (headless_committed_tokens_ >= 256ULL)
+                                     ? std::max<uint64_t>(cfg_.headless_lfu_cadence, 32ULL)
+                                     : std::max<uint64_t>(cfg_.headless_lfu_cadence, 24ULL);
+        const uint64_t target = headless_committed_tokens_ + backoff;
+        if (headless_next_swap_token_ < target) {
+            headless_next_swap_token_ = target;
+        }
+    }
+}
+
+void PromoPrefetchController::seed_expert_heat(uint32_t layer_id,
+                                               uint32_t expert_id,
+                                               uint16_t min_heat) noexcept {
+    if (layer_id < 2u || layer_id >= cfg_.num_layers || expert_id >= kExpertsPerLayer) return;
+    const uint32_t flat = ert_flat_index(layer_id, expert_id);
+    if (heat_[flat] < min_heat) {
+        heat_[flat] = min_heat;
+    }
 }
 
 void PromoPrefetchController::maybe_age_headless_heat() noexcept {
@@ -102,7 +139,7 @@ void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
     out_swaps->clear();
     if (!headless_lfu_active()) return;
 
-    const uint32_t max_k = std::min<uint32_t>(cfg_.headless_lfu_max_swaps, kHeadlessLfuMaxSwapsPerStep);
+    const uint32_t max_k = std::min<uint32_t>(cfg_.headless_lfu_max_swaps, kHeadlessLfuMaxSwapsCap);
     if (max_k == 0u) return;
 
     struct RankedSlot {
@@ -112,10 +149,11 @@ void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
     };
 
     // Keep only top-K hottest RAM 4.5-bpw candidates and bottom-K coldest UNLOCKED VRAM victims
+    // (covering both evictable base L2..L39 VRAM and active elastic VRAM slots)
     // using fixed-size stack arrays (zero heap allocations, 100% deterministic tie-breaking).
-    RankedSlot top_cands[kHeadlessLfuMaxSwapsPerStep]{};
+    RankedSlot top_cands[kHeadlessLfuMaxSwapsCap]{};
     uint32_t   num_cands = 0u;
-    RankedSlot bot_victims[kHeadlessLfuMaxSwapsPerStep]{};
+    RankedSlot bot_victims[kHeadlessLfuMaxSwapsCap]{};
     uint32_t   num_victims = 0u;
 
     auto cand_better = [](const RankedSlot& a, const RankedSlot& b) noexcept -> bool {
@@ -130,6 +168,7 @@ void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
     };
 
     const bool allow_exit_ram4p5 = ert.allow_exit_boundary_ram4p5();
+    const bool elastic_only_victims = (total_vram_hot_slots_ > base_vram_hot_slots_);
     for (uint32_t l = 2u; l < cfg_.num_layers; ++l) {
         const bool is_exit_bnd = is_exit_boundary_layer(l, cfg_.num_layers);
         for (uint32_t e = 0u; e < kExpertsPerLayer; ++e) {
@@ -167,8 +206,17 @@ void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
                     (is_exit_bnd && !allow_exit_ram4p5)) {
                     continue;
                 }
-                if (ert_get_vram_slot(ent) >= total_vram_hot_slots_) {
+                const uint32_t vslot = ert_get_vram_slot(ent);
+                if (vslot >= total_vram_hot_slots_) {
                     continue;
+                }
+                // Slice 6 Part B: When elastic shadow slots are active, restrict fast LFU victims
+                // strictly to elastic shadow slots (preserved ram_slot_idx -> ZERO D2H copy!).
+                if (elastic_only_victims) {
+                    if (vslot < base_vram_hot_slots_ ||
+                        ert_get_ram_slot(ent) > kErtMaxValidRamSlot) {
+                        continue;
+                    }
                 }
                 const RankedSlot s{l, e, h};
                 if (num_victims < max_k) {
@@ -190,8 +238,8 @@ void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
     for (uint32_t i = 0u; i < pairs; ++i) {
         const uint32_t ch = top_cands[i].heat;
         const uint32_t vh = bot_victims[i].heat;
-        // >= 1.25x hysteresis (cand_heat * 4 >= victim_heat * 5) and strict improvement (ch > vh)
-        if (ch <= vh || (ch * 4u) < (vh * 5u)) {
+        // Slice 6 Part B: >= 1.5x hysteresis (cand_heat * 2 >= victim_heat * 3) + >= +2 delta
+        if (ch < vh + 2u || (ch * 2u) < (vh * 3u)) {
             break;
         }
         out_swaps->push_back(HeadlessSwapPair{

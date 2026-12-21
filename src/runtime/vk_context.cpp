@@ -48,6 +48,10 @@ VkContext::~VkContext() {
 void VkContext::shutdown() noexcept {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
+        if (transfer_cmd_pool_ != VK_NULL_HANDLE) {
+            vkDestroyCommandPool(device_, transfer_cmd_pool_, nullptr);
+            transfer_cmd_pool_ = VK_NULL_HANDLE;
+        }
         if (cmd_pool_ != VK_NULL_HANDLE) {
             vkDestroyCommandPool(device_, cmd_pool_, nullptr);
             cmd_pool_ = VK_NULL_HANDLE;
@@ -62,6 +66,11 @@ void VkContext::shutdown() noexcept {
     phys_ = VK_NULL_HANDLE;
     compute_queue_ = VK_NULL_HANDLE;
     compute_qfam_ = UINT32_MAX;
+    transfer_queue_ = VK_NULL_HANDLE;
+    transfer_qfam_ = UINT32_MAX;
+    has_async_transfer_ = false;
+    has_dedicated_sdma_ = false;
+    has_timeline_semaphore_ = false;
     vram_mem_type_ = UINT32_MAX;
     gtt_staging_mem_type_ = UINT32_MAX;
     rebar_mailbox_mem_type_ = UINT32_MAX;
@@ -288,6 +297,37 @@ Q4Status VkContext::init(const VkContextConfig& cfg, std::string* err) {
         return Q4Status::VK_INIT_FAILED;
     }
 
+    // Phase 2A Slice 4A: Probe for dedicated SDMA transfer queue family (TRANSFER && !GRAPHICS && !COMPUTE),
+    // else secondary pure-compute family, else fallback to compute_qfam_.
+    transfer_qfam_      = compute_qfam_;
+    has_async_transfer_ = false;
+    has_dedicated_sdma_ = false;
+    for (uint32_t i = 0u; i < qf_count; ++i) {
+        const VkQueueFlags fl = qfs[i].queueFlags;
+        if ((fl & VK_QUEUE_TRANSFER_BIT) != 0u &&
+            (fl & VK_QUEUE_GRAPHICS_BIT) == 0u &&
+            (fl & VK_QUEUE_COMPUTE_BIT) == 0u &&
+            qfs[i].queueCount > 0u) {
+            transfer_qfam_      = i;
+            has_async_transfer_ = true;
+            has_dedicated_sdma_ = true;
+            break;
+        }
+    }
+    if (!has_async_transfer_) {
+        for (uint32_t i = 0u; i < qf_count; ++i) {
+            const VkQueueFlags fl = qfs[i].queueFlags;
+            if (i != compute_qfam_ &&
+                (fl & VK_QUEUE_TRANSFER_BIT) != 0u &&
+                (fl & VK_QUEUE_GRAPHICS_BIT) == 0u &&
+                qfs[i].queueCount > 0u) {
+                transfer_qfam_      = i;
+                has_async_transfer_ = true;
+                break;
+            }
+        }
+    }
+
     // Resolve VRAM / GTT_STAGING (!AMD_UC) / M_REBAR (AMD_COHERENT | AMD_UC) memory types
     const Q4Status mt_st = resolve_memory_types(err);
     if (!is_ok(mt_st)) {
@@ -332,6 +372,7 @@ Q4Status VkContext::init(const VkContextConfig& cfg, std::string* err) {
     v12.bufferDeviceAddress = VK_TRUE;
     v12.vulkanMemoryModel = VK_TRUE;
     v12.vulkanMemoryModelDeviceScope = VK_TRUE;
+    v12.timelineSemaphore = VK_TRUE;
 
     VkPhysicalDeviceVulkan11Features v11{};
     v11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -346,17 +387,25 @@ Q4Status VkContext::init(const VkContextConfig& cfg, std::string* err) {
     f2.features.shaderInt64 = VK_TRUE;
 
     const float q_prio = 1.0f;
-    VkDeviceQueueCreateInfo qci{};
-    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    qci.queueFamilyIndex = compute_qfam_;
-    qci.queueCount = 1u;
-    qci.pQueuePriorities = &q_prio;
+    VkDeviceQueueCreateInfo qcis[2]{};
+    uint32_t qci_count = 1u;
+    qcis[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qcis[0].queueFamilyIndex = compute_qfam_;
+    qcis[0].queueCount = 1u;
+    qcis[0].pQueuePriorities = &q_prio;
+    if (has_async_transfer_ && transfer_qfam_ != compute_qfam_) {
+        qcis[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qcis[1].queueFamilyIndex = transfer_qfam_;
+        qcis[1].queueCount = 1u;
+        qcis[1].pQueuePriorities = &q_prio;
+        qci_count = 2u;
+    }
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &f2;
-    dci.queueCreateInfoCount = 1u;
-    dci.pQueueCreateInfos = &qci;
+    dci.queueCreateInfoCount = qci_count;
+    dci.pQueueCreateInfos = qcis;
     dci.enabledExtensionCount = static_cast<uint32_t>(req_exts.size());
     dci.ppEnabledExtensionNames = req_exts.data();
 
@@ -366,7 +415,13 @@ Q4Status VkContext::init(const VkContextConfig& cfg, std::string* err) {
         return Q4Status::VK_INIT_FAILED;
     }
 
+    has_timeline_semaphore_ = true;
     vkGetDeviceQueue(device_, compute_qfam_, 0u, &compute_queue_);
+    if (has_async_transfer_ && transfer_qfam_ != compute_qfam_) {
+        vkGetDeviceQueue(device_, transfer_qfam_, 0u, &transfer_queue_);
+    } else {
+        transfer_queue_ = compute_queue_;
+    }
 
     VkCommandPoolCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -376,6 +431,17 @@ Q4Status VkContext::init(const VkContextConfig& cfg, std::string* err) {
         if (err) *err = "vkCreateCommandPool failed";
         shutdown();
         return Q4Status::VK_INIT_FAILED;
+    }
+    if (has_async_transfer_ && transfer_qfam_ != compute_qfam_) {
+        VkCommandPoolCreateInfo tcpci{};
+        tcpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        tcpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        tcpci.queueFamilyIndex = transfer_qfam_;
+        if (vkCreateCommandPool(device_, &tcpci, nullptr, &transfer_cmd_pool_) != VK_SUCCESS) {
+            if (err) *err = "vkCreateCommandPool (transfer) failed";
+            shutdown();
+            return Q4Status::VK_INIT_FAILED;
+        }
     }
 
     // Unconditional <= 5.0 ms startup ACO self-test hook (§4.2)

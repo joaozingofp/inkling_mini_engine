@@ -92,10 +92,11 @@ bool WorkerPool::init(uint32_t num_workers, bool pin_coordinator_core0) {
         worker_cores_.push_back(phys_cores[idx]);
     }
 
-    state_.phase1_fn   = nullptr;
-    state_.phase2_fn   = nullptr;
-    state_.ctx         = nullptr;
-    state_.num_workers = static_cast<int>(num_workers_);
+    state_.phase1_fn      = nullptr;
+    state_.phase2_fn      = nullptr;
+    state_.ctx            = nullptr;
+    state_.num_workers    = static_cast<int>(num_workers_);
+    state_.active_workers = static_cast<int>(num_workers_);
     state_.epoch.store(0, std::memory_order_relaxed);
     state_.done_phase1.store(0, std::memory_order_relaxed);
     state_.done_phase2.store(0, std::memory_order_relaxed);
@@ -134,7 +135,6 @@ void WorkerPool::worker_loop(int tid, int phys_core) noexcept {
     }
 
     uint64_t seen = 0;
-    const int n = state_.num_workers;
 
     while (true) {
         while (state_.epoch.load(std::memory_order_acquire) == seen) {
@@ -148,9 +148,10 @@ void WorkerPool::worker_loop(int tid, int phys_core) noexcept {
             return;
         }
 
-        TaskFn p1 = state_.phase1_fn;
-        TaskFn p2 = state_.phase2_fn;
-        void* ctx = state_.ctx;
+        TaskFn p1     = state_.phase1_fn;
+        TaskFn p2     = state_.phase2_fn;
+        void* ctx     = state_.ctx;
+        const int n   = state_.active_workers;
 
         if (p1 != nullptr) {
             p1(tid, n, ctx);
@@ -168,11 +169,11 @@ void WorkerPool::worker_loop(int tid, int phys_core) noexcept {
     }
 }
 
-void WorkerPool::run_parallel(TaskFn fn, void* ctx) noexcept {
-    run_two_phase(fn, nullptr, ctx);
+void WorkerPool::run_parallel(TaskFn fn, void* ctx, bool caller_participates) noexcept {
+    run_two_phase(fn, nullptr, ctx, caller_participates);
 }
 
-void WorkerPool::run_two_phase(TaskFn phase1, TaskFn phase2, void* ctx) noexcept {
+void WorkerPool::run_two_phase(TaskFn phase1, TaskFn phase2, void* ctx, bool caller_participates) noexcept {
     if (!initialized_) {
         if (phase1 != nullptr) {
             phase1(0, 1, ctx);
@@ -183,15 +184,32 @@ void WorkerPool::run_two_phase(TaskFn phase1, TaskFn phase2, void* ctx) noexcept
         return;
     }
 
-    state_.phase1_fn = phase1;
-    state_.phase2_fn = phase2;
-    state_.ctx       = ctx;
+    const int n_threads = state_.num_workers;
+    const int active_n  = caller_participates ? (n_threads + 1) : n_threads;
+
+    state_.phase1_fn      = phase1;
+    state_.phase2_fn      = phase2;
+    state_.ctx            = ctx;
+    state_.active_workers = active_n;
     state_.done_phase1.store(0, std::memory_order_relaxed);
     state_.done_phase2.store(0, std::memory_order_relaxed);
     state_.epoch.fetch_add(1, std::memory_order_release);
 
-    const int n = state_.num_workers;
-    while (state_.done_phase2.load(std::memory_order_acquire) < n) {
+    if (caller_participates) {
+        const int caller_tid = n_threads;
+        if (phase1 != nullptr) {
+            phase1(caller_tid, active_n, ctx);
+        }
+        if (phase2 != nullptr) {
+            state_.done_phase1.fetch_add(1, std::memory_order_release);
+            while (state_.done_phase1.load(std::memory_order_acquire) < active_n) {
+                _mm_pause();
+            }
+            phase2(caller_tid, active_n, ctx);
+        }
+    }
+
+    while (state_.done_phase2.load(std::memory_order_acquire) < n_threads) {
         _mm_pause();
     }
 }

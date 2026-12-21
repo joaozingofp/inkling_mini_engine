@@ -29,6 +29,7 @@ layout(constant_id = 0) const uint SPEC_M = 0u; // 0 = dynamic pc.m_count, 1..3 
 #define DENSE_FLAG_ACCUMULATE_Y     (1u << 2)
 #define DENSE_FLAG_ONE_ROW_PER_WG   (1u << 3)
 #define DENSE_FLAG_PLE_STRIDE_10240 (1u << 4)
+#define DENSE_FLAG_X_STRIDE_PAD64   (1u << 5)
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32RO {
     float data[];
@@ -100,18 +101,26 @@ float reduce_sub(float v, uint sub_mode) {
     }
 }
 
+shared float s_red[4][4];
+
 void main() {
     uint tid        = gl_LocalInvocationID.x;
     uint wave_id    = tid >> 5;   // 0..3
     uint lane       = tid & 31u;  // 0..31
     uint num_blocks = pc.k_dim >> 5;
+    bool one_row_wg = (pc.flags & DENSE_FLAG_ONE_ROW_PER_WG) != 0u;
 
     uint sub_mode = 0u; // 0 = 32 lanes/row, 1 = 16 lanes/row (K=512), 2 = 8 lanes/row (K=256)
     uint row;
     uint k_start;
     uint k_step;
 
-    if (num_blocks == 8u) {
+    if (one_row_wg) {
+        sub_mode = 0u;
+        k_start  = wave_id * 32u + lane;
+        k_step   = 128u;
+        row      = gl_WorkGroupID.x;
+    } else if (num_blocks == 8u) {
         sub_mode = 2u;
         uint sub_id = lane >> 3;
         k_start     = lane & 7u;
@@ -132,28 +141,46 @@ void main() {
 
     if (row >= pc.n_dim) return;
 
-    Q8Uvec4RO w_q8  = Q8Uvec4RO(pc.w_nib_addr);
-    Q8F16RO   w_scl = Q8F16RO(pc.w_scl_addr);
-
+    Q8Uvec4RO w_q8    = Q8Uvec4RO(pc.w_nib_addr);
+    Q8F16RO   w_scl   = Q8F16RO(pc.w_scl_addr);
     uint w_row_u4     = row * (pc.k_dim >> 4);
     uint scl_row_base = row * num_blocks;
 
     bool x_is_f32 = (pc.flags & DENSE_FLAG_X_IS_FP32) != 0u;
     bool y_is_f16 = (pc.flags & DENSE_FLAG_Y_IS_FP16) != 0u;
     bool accum_y  = (pc.flags & DENSE_FLAG_ACCUMULATE_Y) != 0u;
+    uint x_stride = ((pc.flags & DENSE_FLAG_X_STRIDE_PAD64) != 0u) ? (pc.k_dim + 64u) : pc.k_dim;
 
     if (SPEC_M == 1u || (SPEC_M == 0u && pc.m_count == 1u)) {
         float acc = 0.0;
-        for (uint b = k_start; b < num_blocks; b += k_step) {
-            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
-            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
-            float sc   = float(w_scl.data[scl_row_base + b]);
-            float d    = q8_dot32_x(w_lo, w_hi, pc.x_addr, b * 32u, x_is_f32);
-            acc        = fma(d, sc, acc);
+        if (x_is_f32) {
+            for (uint b = k_start; b < num_blocks; b += k_step) {
+                uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+                uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+                float sc   = float(w_scl.data[scl_row_base + b]);
+                acc = fma(q8_dot32_f32_blk(w_lo, w_hi, Q8Vec4RO(pc.x_addr + uint64_t(b) * 128ul)), sc, acc);
+            }
+        } else {
+            for (uint b = k_start; b < num_blocks; b += k_step) {
+                uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+                uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+                float sc   = float(w_scl.data[scl_row_base + b]);
+                acc = fma(q8_dot32_f16_blk(w_lo, w_hi, Q8Uvec4RO(pc.x_addr + uint64_t(b) * 64ul)), sc, acc);
+            }
         }
-        acc = reduce_sub(acc, sub_mode);
-        if (k_start == 0u) {
-            store_y(0u, row, acc, y_is_f16, accum_y);
+        if (one_row_wg) {
+            acc = subgroupAdd(acc);
+            if (lane == 0u) s_red[0][wave_id] = acc;
+            barrier();
+            if (tid == 0u) {
+                float tot = s_red[0][0] + s_red[0][1] + s_red[0][2] + s_red[0][3];
+                store_y(0u, row, tot, y_is_f16, accum_y);
+            }
+        } else {
+            acc = reduce_sub(acc, sub_mode);
+            if (k_start == 0u) {
+                store_y(0u, row, acc, y_is_f16, accum_y);
+            }
         }
     } else if (SPEC_M == 2u) {
         float m0 = 0.0, m1 = 0.0;
@@ -162,14 +189,28 @@ void main() {
             uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
             float sc   = float(w_scl.data[scl_row_base + b]);
             uint  koff = b * 32u;
-            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_f32), sc, m0);
-            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_f32), sc, m1);
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * x_stride + koff, x_is_f32), sc, m0);
+            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * x_stride + koff, x_is_f32), sc, m1);
         }
-        m0 = reduce_sub(m0, sub_mode);
-        m1 = reduce_sub(m1, sub_mode);
-        if (k_start == 0u) {
-            store_y(0u, row, m0, y_is_f16, accum_y);
-            store_y(1u, row, m1, y_is_f16, accum_y);
+        if (one_row_wg) {
+            m0 = subgroupAdd(m0);
+            m1 = subgroupAdd(m1);
+            if (lane == 0u) {
+                s_red[0][wave_id] = m0;
+                s_red[1][wave_id] = m1;
+            }
+            barrier();
+            if (tid == 0u) {
+                store_y(0u, row, s_red[0][0] + s_red[0][1] + s_red[0][2] + s_red[0][3], y_is_f16, accum_y);
+                store_y(1u, row, s_red[1][0] + s_red[1][1] + s_red[1][2] + s_red[1][3], y_is_f16, accum_y);
+            }
+        } else {
+            m0 = reduce_sub(m0, sub_mode);
+            m1 = reduce_sub(m1, sub_mode);
+            if (k_start == 0u) {
+                store_y(0u, row, m0, y_is_f16, accum_y);
+                store_y(1u, row, m1, y_is_f16, accum_y);
+            }
         }
     } else if (SPEC_M == 3u) {
         float m0 = 0.0, m1 = 0.0, m2 = 0.0;
@@ -178,17 +219,76 @@ void main() {
             uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
             float sc   = float(w_scl.data[scl_row_base + b]);
             uint  koff = b * 32u;
-            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_f32), sc, m0);
-            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_f32), sc, m1);
-            m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_f32), sc, m2);
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * x_stride + koff, x_is_f32), sc, m0);
+            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * x_stride + koff, x_is_f32), sc, m1);
+            m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * x_stride + koff, x_is_f32), sc, m2);
         }
-        m0 = reduce_sub(m0, sub_mode);
-        m1 = reduce_sub(m1, sub_mode);
-        m2 = reduce_sub(m2, sub_mode);
-        if (k_start == 0u) {
-            store_y(0u, row, m0, y_is_f16, accum_y);
-            store_y(1u, row, m1, y_is_f16, accum_y);
-            store_y(2u, row, m2, y_is_f16, accum_y);
+        if (one_row_wg) {
+            m0 = subgroupAdd(m0);
+            m1 = subgroupAdd(m1);
+            m2 = subgroupAdd(m2);
+            if (lane == 0u) {
+                s_red[0][wave_id] = m0;
+                s_red[1][wave_id] = m1;
+                s_red[2][wave_id] = m2;
+            }
+            barrier();
+            if (tid == 0u) {
+                store_y(0u, row, s_red[0][0] + s_red[0][1] + s_red[0][2] + s_red[0][3], y_is_f16, accum_y);
+                store_y(1u, row, s_red[1][0] + s_red[1][1] + s_red[1][2] + s_red[1][3], y_is_f16, accum_y);
+                store_y(2u, row, s_red[2][0] + s_red[2][1] + s_red[2][2] + s_red[2][3], y_is_f16, accum_y);
+            }
+        } else {
+            m0 = reduce_sub(m0, sub_mode);
+            m1 = reduce_sub(m1, sub_mode);
+            m2 = reduce_sub(m2, sub_mode);
+            if (k_start == 0u) {
+                store_y(0u, row, m0, y_is_f16, accum_y);
+                store_y(1u, row, m1, y_is_f16, accum_y);
+                store_y(2u, row, m2, y_is_f16, accum_y);
+            }
+        }
+    } else if (SPEC_M == 4u) {
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+        for (uint b = k_start; b < num_blocks; b += k_step) {
+            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+            float sc   = float(w_scl.data[scl_row_base + b]);
+            uint  koff = b * 32u;
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * x_stride + koff, x_is_f32), sc, m0);
+            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * x_stride + koff, x_is_f32), sc, m1);
+            m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * x_stride + koff, x_is_f32), sc, m2);
+            m3 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 3u * x_stride + koff, x_is_f32), sc, m3);
+        }
+        if (one_row_wg) {
+            m0 = subgroupAdd(m0);
+            m1 = subgroupAdd(m1);
+            m2 = subgroupAdd(m2);
+            m3 = subgroupAdd(m3);
+            if (lane == 0u) {
+                s_red[0][wave_id] = m0;
+                s_red[1][wave_id] = m1;
+                s_red[2][wave_id] = m2;
+                s_red[3][wave_id] = m3;
+            }
+            barrier();
+            if (tid == 0u) {
+                store_y(0u, row, s_red[0][0] + s_red[0][1] + s_red[0][2] + s_red[0][3], y_is_f16, accum_y);
+                store_y(1u, row, s_red[1][0] + s_red[1][1] + s_red[1][2] + s_red[1][3], y_is_f16, accum_y);
+                store_y(2u, row, s_red[2][0] + s_red[2][1] + s_red[2][2] + s_red[2][3], y_is_f16, accum_y);
+                store_y(3u, row, s_red[3][0] + s_red[3][1] + s_red[3][2] + s_red[3][3], y_is_f16, accum_y);
+            }
+        } else {
+            m0 = reduce_sub(m0, sub_mode);
+            m1 = reduce_sub(m1, sub_mode);
+            m2 = reduce_sub(m2, sub_mode);
+            m3 = reduce_sub(m3, sub_mode);
+            if (k_start == 0u) {
+                store_y(0u, row, m0, y_is_f16, accum_y);
+                store_y(1u, row, m1, y_is_f16, accum_y);
+                store_y(2u, row, m2, y_is_f16, accum_y);
+                store_y(3u, row, m3, y_is_f16, accum_y);
+            }
         }
     } else {
         float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
@@ -197,20 +297,40 @@ void main() {
             uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
             float sc   = float(w_scl.data[scl_row_base + b]);
             uint  koff = b * 32u;
-            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_f32), sc, m0);
-            if (pc.m_count > 1u) m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_f32), sc, m1);
-            if (pc.m_count > 2u) m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_f32), sc, m2);
-            if (pc.m_count > 3u) m3 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 3u * pc.k_dim + koff, x_is_f32), sc, m3);
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * x_stride + koff, x_is_f32), sc, m0);
+            if (pc.m_count > 1u) m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * x_stride + koff, x_is_f32), sc, m1);
+            if (pc.m_count > 2u) m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * x_stride + koff, x_is_f32), sc, m2);
+            if (pc.m_count > 3u) m3 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 3u * x_stride + koff, x_is_f32), sc, m3);
         }
-        m0 = reduce_sub(m0, sub_mode);
-        if (pc.m_count > 1u) m1 = reduce_sub(m1, sub_mode);
-        if (pc.m_count > 2u) m2 = reduce_sub(m2, sub_mode);
-        if (pc.m_count > 3u) m3 = reduce_sub(m3, sub_mode);
-        if (k_start == 0u) {
-            store_y(0u, row, m0, y_is_f16, accum_y);
-            if (pc.m_count > 1u) store_y(1u, row, m1, y_is_f16, accum_y);
-            if (pc.m_count > 2u) store_y(2u, row, m2, y_is_f16, accum_y);
-            if (pc.m_count > 3u) store_y(3u, row, m3, y_is_f16, accum_y);
+        if (one_row_wg) {
+            m0 = subgroupAdd(m0);
+            if (pc.m_count > 1u) m1 = subgroupAdd(m1);
+            if (pc.m_count > 2u) m2 = subgroupAdd(m2);
+            if (pc.m_count > 3u) m3 = subgroupAdd(m3);
+            if (lane == 0u) {
+                s_red[0][wave_id] = m0;
+                if (pc.m_count > 1u) s_red[1][wave_id] = m1;
+                if (pc.m_count > 2u) s_red[2][wave_id] = m2;
+                if (pc.m_count > 3u) s_red[3][wave_id] = m3;
+            }
+            barrier();
+            if (tid == 0u) {
+                store_y(0u, row, s_red[0][0] + s_red[0][1] + s_red[0][2] + s_red[0][3], y_is_f16, accum_y);
+                if (pc.m_count > 1u) store_y(1u, row, s_red[1][0] + s_red[1][1] + s_red[1][2] + s_red[1][3], y_is_f16, accum_y);
+                if (pc.m_count > 2u) store_y(2u, row, s_red[2][0] + s_red[2][1] + s_red[2][2] + s_red[2][3], y_is_f16, accum_y);
+                if (pc.m_count > 3u) store_y(3u, row, s_red[3][0] + s_red[3][1] + s_red[3][2] + s_red[3][3], y_is_f16, accum_y);
+            }
+        } else {
+            m0 = reduce_sub(m0, sub_mode);
+            if (pc.m_count > 1u) m1 = reduce_sub(m1, sub_mode);
+            if (pc.m_count > 2u) m2 = reduce_sub(m2, sub_mode);
+            if (pc.m_count > 3u) m3 = reduce_sub(m3, sub_mode);
+            if (k_start == 0u) {
+                store_y(0u, row, m0, y_is_f16, accum_y);
+                if (pc.m_count > 1u) store_y(1u, row, m1, y_is_f16, accum_y);
+                if (pc.m_count > 2u) store_y(2u, row, m2, y_is_f16, accum_y);
+                if (pc.m_count > 3u) store_y(3u, row, m3, y_is_f16, accum_y);
+            }
         }
     }
 }

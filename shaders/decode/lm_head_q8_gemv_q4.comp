@@ -16,6 +16,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint SPEC_M = 0u;
 
 #define LM_HEAD_FLAG_X_IS_FP16 (1u << 0)
+#define LM_HEAD_FLAG_SHORTLIST (1u << 2)
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO {
     uvec4 data[];
@@ -26,27 +27,41 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ve
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16RO {
     float16_t data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32RO {
+    uint data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WO {
     float data[];
 };
 
 layout(push_constant) uniform PC {
-    uint64_t x_addr;          // +0x00: [M, 2048] FP32 (or FP16 if X_IS_FP16) h_final
-    uint64_t w_q8_addr;       // +0x08: [V, 2048] int8_t planar Q8_0 weights
-    uint64_t w_scl_fp16_addr; // +0x10: [V, 64] uint16_t FP16 block-32 scales
-    uint64_t logits_out_addr; // +0x18: [M, V] FP32 logits
-    uint     active_m;        // +0x20: 1..4
-    uint     vocab_size;      // +0x24: 248320
-    uint     hidden_dim;      // +0x28: 2048
-    uint     flags;           // +0x2C: Q4LmHeadFlags
+    uint64_t x_addr;             // +0x00: [M, 2048] FP32 (or FP16 if X_IS_FP16) h_final
+    uint64_t w_q8_addr;          // +0x08: [V, 2048] int8_t planar Q8_0 weights
+    uint64_t w_scl_fp16_addr;    // +0x10: [V, 64] uint16_t FP16 block-32 scales
+    uint64_t logits_out_addr;    // +0x18: [M, V_out] FP32 logits
+    uint     active_m;           // +0x20: 1..4
+    uint     vocab_size;         // +0x24: 248320 (or K_shortlist)
+    uint     hidden_dim;         // +0x28: 2048
+    uint     flags;              // +0x2C: Q4LmHeadFlags
+    uint64_t shortlist_ids_addr; // +0x30: optional [K_shortlist] uint32_t vocab IDs
 } pc;
 
+vec4 unpack4_i8(uint packed_i8) {
+    uint u = packed_i8 ^ 0x80808080u;
+    return vec4(
+        float(u & 0xFFu),
+        float((u >> 8u) & 0xFFu),
+        float((u >> 16u) & 0xFFu),
+        float(u >> 24u)
+    ) - vec4(128.0);
+}
+
+float dot4_w_vec4(vec4 w, vec4 x) {
+    return fma(w.w, x.w, fma(w.z, x.z, fma(w.y, x.y, w.x * x.x)));
+}
+
 float dot4_i8_vec4(uint packed_i8, vec4 x) {
-    float w0 = float(bitfieldExtract(int(packed_i8),  0, 8));
-    float w1 = float(bitfieldExtract(int(packed_i8),  8, 8));
-    float w2 = float(bitfieldExtract(int(packed_i8), 16, 8));
-    float w3 = float(bitfieldExtract(int(packed_i8), 24, 8));
-    return fma(w3, x.w, fma(w2, x.z, fma(w1, x.y, w0 * x.x)));
+    return dot4_w_vec4(unpack4_i8(packed_i8), x);
 }
 
 float dot16_i8_x_f32(uvec4 wq, Vec4RO x32, uint x_v4_base) {
@@ -80,10 +95,15 @@ void main() {
     uint wave_id = tid >> 5;   // 0..3
     uint lane    = tid & 31u;  // 0..31
     uint row     = gl_WorkGroupID.x * 4u + wave_id;
+    if (row >= pc.vocab_size) return;
+
+    uint vocab_row = ((pc.flags & LM_HEAD_FLAG_SHORTLIST) != 0u && pc.shortlist_ids_addr != 0UL)
+                         ? U32RO(pc.shortlist_ids_addr).data[row]
+                         : row;
 
     uint num_blocks   = pc.hidden_dim >> 5; // 64 for H=2048
-    uint w_row_u4     = row * (pc.hidden_dim >> 4); // row * 128 uvec4
-    uint scl_row_base = row * num_blocks;           // row * 64 fp16 scales
+    uint w_row_u4     = vocab_row * (pc.hidden_dim >> 4); // vocab_row * 128 uvec4
+    uint scl_row_base = vocab_row * num_blocks;           // vocab_row * 64 fp16 scales
 
     Uvec4RO w_q8  = Uvec4RO(pc.w_q8_addr);
     F16RO   w_scl = F16RO(pc.w_scl_fp16_addr);
@@ -91,11 +111,58 @@ void main() {
 
     if (SPEC_M >= 2u) {
         if (row >= pc.vocab_size) return;
-        const uint M_CNT = (SPEC_M == 2u) ? 2u : 3u;
-        float acc[M_CNT];
+        const uint M_CNT = (SPEC_M == 2u) ? 2u : ((SPEC_M == 3u) ? 3u : 4u);
+        float acc[4];
         [[unroll]] for (uint m = 0u; m < M_CNT; ++m) acc[m] = 0.0;
 
-        if (num_blocks == 64u) {
+        if (M_CNT == 4u && num_blocks == 64u) {
+            uint b0 = lane;
+            uint b1 = lane + 32u;
+            uvec4 w0_lo = w_q8.data[w_row_u4 + b0 * 2u + 0u];
+            uvec4 w0_hi = w_q8.data[w_row_u4 + b0 * 2u + 1u];
+            float s0    = float(w_scl.data[scl_row_base + b0]);
+            if (!x_f16) {
+                Vec4RO x32 = Vec4RO(pc.x_addr);
+                uint x_stride_v4 = pc.hidden_dim >> 2;
+                [[unroll]] for (uint m = 0u; m < 4u; ++m) {
+                    uint x_row_v4 = m * x_stride_v4;
+                    float d0 = dot16_i8_x_f32(w0_lo, x32, x_row_v4 + b0 * 8u + 0u)
+                             + dot16_i8_x_f32(w0_hi, x32, x_row_v4 + b0 * 8u + 4u);
+                    acc[m] = d0 * s0;
+                }
+            } else {
+                Uvec4RO x16 = Uvec4RO(pc.x_addr);
+                uint x_stride_u4 = pc.hidden_dim >> 3;
+                [[unroll]] for (uint m = 0u; m < 4u; ++m) {
+                    uint x_row_u4 = m * x_stride_u4;
+                    float d0 = dot16_i8_x_f16(w0_lo, x16, x_row_u4 + b0 * 4u + 0u)
+                             + dot16_i8_x_f16(w0_hi, x16, x_row_u4 + b0 * 4u + 2u);
+                    acc[m] = d0 * s0;
+                }
+            }
+            uvec4 w1_lo = w_q8.data[w_row_u4 + b1 * 2u + 0u];
+            uvec4 w1_hi = w_q8.data[w_row_u4 + b1 * 2u + 1u];
+            float s1    = float(w_scl.data[scl_row_base + b1]);
+            if (!x_f16) {
+                Vec4RO x32 = Vec4RO(pc.x_addr);
+                uint x_stride_v4 = pc.hidden_dim >> 2;
+                [[unroll]] for (uint m = 0u; m < 4u; ++m) {
+                    uint x_row_v4 = m * x_stride_v4;
+                    float d1 = dot16_i8_x_f32(w1_lo, x32, x_row_v4 + b1 * 8u + 0u)
+                             + dot16_i8_x_f32(w1_hi, x32, x_row_v4 + b1 * 8u + 4u);
+                    acc[m] = fma(d1, s1, acc[m]);
+                }
+            } else {
+                Uvec4RO x16 = Uvec4RO(pc.x_addr);
+                uint x_stride_u4 = pc.hidden_dim >> 3;
+                [[unroll]] for (uint m = 0u; m < 4u; ++m) {
+                    uint x_row_u4 = m * x_stride_u4;
+                    float d1 = dot16_i8_x_f16(w1_lo, x16, x_row_u4 + b1 * 4u + 0u)
+                             + dot16_i8_x_f16(w1_hi, x16, x_row_u4 + b1 * 4u + 2u);
+                    acc[m] = fma(d1, s1, acc[m]);
+                }
+            }
+        } else if (M_CNT != 4u && num_blocks == 64u) {
             uint b0 = lane;
             uint b1 = lane + 32u;
 
@@ -107,11 +174,41 @@ void main() {
             if (!x_f16) {
                 Vec4RO x32 = Vec4RO(pc.x_addr);
                 uint x_stride_v4 = pc.hidden_dim >> 2;
+                float s_lo[M_CNT], s_hi[M_CNT];
+                {
+                    vec4 w = unpack4_i8(w0_lo.x);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_lo[m] = dot4_w_vec4(w, x32.data[m * x_stride_v4 + b0 * 8u + 0u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w0_lo.y);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_lo[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b0 * 8u + 1u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w0_lo.z);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_lo[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b0 * 8u + 2u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w0_lo.w);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_lo[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b0 * 8u + 3u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w0_hi.x);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_hi[m] = dot4_w_vec4(w, x32.data[m * x_stride_v4 + b0 * 8u + 4u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w0_hi.y);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_hi[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b0 * 8u + 5u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w0_hi.z);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_hi[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b0 * 8u + 6u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w0_hi.w);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_hi[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b0 * 8u + 7u]);
+                }
                 [[unroll]] for (uint m = 0u; m < M_CNT; ++m) {
-                    uint x_row_v4 = m * x_stride_v4;
-                    float d0 = dot16_i8_x_f32(w0_lo, x32, x_row_v4 + b0 * 8u + 0u)
-                             + dot16_i8_x_f32(w0_hi, x32, x_row_v4 + b0 * 8u + 4u);
-                    acc[m] = d0 * s0;
+                    acc[m] = (s_lo[m] + s_hi[m]) * s0;
                 }
             } else {
                 Uvec4RO x16 = Uvec4RO(pc.x_addr);
@@ -132,11 +229,41 @@ void main() {
             if (!x_f16) {
                 Vec4RO x32 = Vec4RO(pc.x_addr);
                 uint x_stride_v4 = pc.hidden_dim >> 2;
+                float s_lo[M_CNT], s_hi[M_CNT];
+                {
+                    vec4 w = unpack4_i8(w1_lo.x);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_lo[m] = dot4_w_vec4(w, x32.data[m * x_stride_v4 + b1 * 8u + 0u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w1_lo.y);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_lo[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b1 * 8u + 1u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w1_lo.z);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_lo[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b1 * 8u + 2u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w1_lo.w);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_lo[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b1 * 8u + 3u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w1_hi.x);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_hi[m] = dot4_w_vec4(w, x32.data[m * x_stride_v4 + b1 * 8u + 4u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w1_hi.y);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_hi[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b1 * 8u + 5u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w1_hi.z);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_hi[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b1 * 8u + 6u]);
+                }
+                {
+                    vec4 w = unpack4_i8(w1_hi.w);
+                    [[unroll]] for (uint m = 0u; m < M_CNT; ++m) s_hi[m] += dot4_w_vec4(w, x32.data[m * x_stride_v4 + b1 * 8u + 7u]);
+                }
                 [[unroll]] for (uint m = 0u; m < M_CNT; ++m) {
-                    uint x_row_v4 = m * x_stride_v4;
-                    float d1 = dot16_i8_x_f32(w1_lo, x32, x_row_v4 + b1 * 8u + 0u)
-                             + dot16_i8_x_f32(w1_hi, x32, x_row_v4 + b1 * 8u + 4u);
-                    acc[m] = fma(d1, s1, acc[m]);
+                    acc[m] = fma(s_lo[m] + s_hi[m], s1, acc[m]);
                 }
             } else {
                 Uvec4RO x16 = Uvec4RO(pc.x_addr);

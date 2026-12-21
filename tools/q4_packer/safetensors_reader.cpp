@@ -394,7 +394,7 @@ bool SafeTensorsReader::index_single_file(const std::string& file_path, std::str
     return true;
 }
 
-bool SafeTensorsReader::open(const std::string& path, std::string* err) {
+bool SafeTensorsReader::open(const std::string& path, std::string* err, bool allow_partial_shards) {
     close();
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) {
@@ -464,9 +464,19 @@ bool SafeTensorsReader::open(const std::string& path, std::string* err) {
             if (err) *err = "Empty weight_map in " + index_path;
             return false;
         }
+        size_t indexed_shards = 0;
         for (const std::string& shard : shard_files) {
             std::string full_shard = path + "/" + shard;
+            if (allow_partial_shards) {
+                struct stat sh_st{};
+                if (::stat(full_shard.c_str(), &sh_st) != 0) continue;
+            }
             if (!index_single_file(full_shard, err)) return false;
+            ++indexed_shards;
+        }
+        if (indexed_shards == 0) {
+            if (err) *err = "No safetensors shards found in " + path;
+            return false;
         }
         return true;
     }

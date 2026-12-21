@@ -11,13 +11,14 @@
 #include "rebar_sync.glslh"
 #include "rmsnorm_common.glslh"
 
-// Milestone 1C Shared Shader 1.5: router_top8_ert_dispatch_q4.comp
-// - WG=(256,1,1), grid=(1,1,1), SPEC_IS_MTP in {0, 1}.
-// - Deterministic Top-8 softmax routing (vram_affinity_beta == 0.0 #45, lowest expert_id tie-break).
-// - SPEC_IS_MTP == 0: probes 80 KiB ERT, applies Wayland ResSkip (#32), writes M_REBAR misses + doorbell.
-// - SPEC_IS_MTP == 1: bypasses ERT (vram_slot_idx = expert_id, num_cpu_misses = 0).
-// - Writes Q4RoutingPlan (1,216 B) and Q4IndirectDispatchBlock (cmds[0]=gate_up, cmds[1]=down_proj).
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+// Decode Slice 7 Part B: router_top8_ert_dispatch_q4.comp
+// - WG=(128,1,1) = 4 Wave32s, grid=(1,1,1), SPEC_IS_MTP in {0, 1}.
+// - Wave m (0..active_m-1) runs token m's 256-expert softmax, entropy, Top-8 selection, and
+//   renormalization 100% in parallel with 0 workgroup barriers (exact 0-ULP identical reduction
+//   order vs original 8-wave serial loop!).
+// - After ONE barrier(), Wave-0 Lane-0 (#56) performs canonical ERT lookup, deduplication,
+//   indirect dispatch block write, and M_REBAR miss publish + doorbell.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_IS_MTP = 0u;
 
@@ -75,106 +76,129 @@ layout(push_constant) uniform PC {
     uint     pad0;                // +0x4C
 } pc;
 
-shared float s_prob[256];
-shared float s_wave_val[8];
-shared uint  s_wave_idx[8];
 shared uint  s_topk_id[4 * 8];
 shared float s_topk_w[4 * 8];
 shared float s_topk_raw_p[4 * 8];
+shared uint  s_topk_ert_lo[4 * 8];
+shared uint  s_topk_ert_hi[4 * 8];
 shared float s_entropy[4];
+shared uint  s_vram_eid[32];
 
 void main() {
-    uint tid     = gl_LocalInvocationID.x; // 0..255 (1 thread per expert)
-    uint wave_id = tid >> 5;               // 0..7
+    uint tid     = gl_LocalInvocationID.x; // 0..127 (4 Wave32s, 1 wave per token m)
+    uint wave_id = tid >> 5;               // 0..3
     uint lane    = tid & 31u;              // 0..31
 
     F32RO logits_ro = F32RO(pc.logits_addr);
 
-    for (uint m = 0u; m < pc.active_m; ++m) {
-        float logit = logits_ro.data[m * QWEN4_EXPERTS_PER_LAYER + tid];
+    if (wave_id < pc.active_m) {
+        uint m = wave_id;
+        float lg[8];
+        uint base = m * QWEN4_EXPERTS_PER_LAYER + lane;
+        lg[0] = logits_ro.data[base +   0u];
+        lg[1] = logits_ro.data[base +  32u];
+        lg[2] = logits_ro.data[base +  64u];
+        lg[3] = logits_ro.data[base +  96u];
+        lg[4] = logits_ro.data[base + 128u];
+        lg[5] = logits_ro.data[base + 160u];
+        lg[6] = logits_ro.data[base + 192u];
+        lg[7] = logits_ro.data[base + 224u];
 
-        // 1. Softmax max
-        float wmax = subgroupMax(logit);
-        if (lane == 0u) s_wave_val[wave_id] = wmax;
-        barrier();
-        if (wave_id == 0u) {
-            float v = (lane < 8u) ? s_wave_val[lane] : -3.402823466e+38;
-            float gmax = subgroupMax(v);
-            if (lane == 0u) s_wave_val[0] = gmax;
-        }
-        barrier();
-        float m_max = s_wave_val[0];
+        // 1. Softmax max (0-ULP identical to 8-wave reduction)
+        float m_max = subgroupMax(max(
+            max(max(lg[0], lg[1]), max(lg[2], lg[3])),
+            max(max(lg[4], lg[5]), max(lg[6], lg[7]))
+        ));
 
-        // 2. Softmax exp & sum
-        float ex = exp(logit - m_max);
-        float wsum = subgroupAdd(ex);
-        if (lane == 0u) s_wave_val[wave_id] = wsum;
-        barrier();
-        if (wave_id == 0u) {
-            float v = (lane < 8u) ? s_wave_val[lane] : 0.0;
-            float gsum = subgroupAdd(v);
-            if (lane == 0u) s_wave_val[0] = gsum;
-        }
-        barrier();
-        float inv_sum = (s_wave_val[0] > 0.0) ? (1.0 / s_wave_val[0]) : 0.0;
-        s_prob[tid] = ex * inv_sum;
-        barrier();
+        // 2. Softmax exp & sum (exact 8-chunk subgroupAdd order -> 0-ULP!)
+        float p[8];
+        float wsum0 = subgroupAdd(p[0] = exp(lg[0] - m_max));
+        float wsum1 = subgroupAdd(p[1] = exp(lg[1] - m_max));
+        float wsum2 = subgroupAdd(p[2] = exp(lg[2] - m_max));
+        float wsum3 = subgroupAdd(p[3] = exp(lg[3] - m_max));
+        float wsum4 = subgroupAdd(p[4] = exp(lg[4] - m_max));
+        float wsum5 = subgroupAdd(p[5] = exp(lg[5] - m_max));
+        float wsum6 = subgroupAdd(p[6] = exp(lg[6] - m_max));
+        float wsum7 = subgroupAdd(p[7] = exp(lg[7] - m_max));
 
-        // 2b. Full-256 softmax entropy H = -sum(p * ln(p))
+        float wv = (lane == 0u) ? wsum0 : (lane == 1u) ? wsum1 :
+                   (lane == 2u) ? wsum2 : (lane == 3u) ? wsum3 :
+                   (lane == 4u) ? wsum4 : (lane == 5u) ? wsum5 :
+                   (lane == 6u) ? wsum6 : (lane == 7u) ? wsum7 : 0.0;
+        float gsum = subgroupAdd(wv);
+        float inv_sum = (gsum > 0.0) ? (1.0 / gsum) : 0.0;
+        p[0] *= inv_sum; p[1] *= inv_sum; p[2] *= inv_sum; p[3] *= inv_sum;
+        p[4] *= inv_sum; p[5] *= inv_sum; p[6] *= inv_sum; p[7] *= inv_sum;
+
+        // 2b. Full-256 softmax entropy H = -sum(p * ln(p)) (exact 8-chunk subgroupAdd order)
         {
-            float p = s_prob[tid];
-            float h = (p > 1e-12) ? (-p * log(p)) : 0.0;
-            float wh = subgroupAdd(h);
-            if (lane == 0u) s_wave_val[wave_id] = wh;
-            barrier();
-            if (wave_id == 0u) {
-                float v = (lane < 8u) ? s_wave_val[lane] : 0.0;
-                float gh = subgroupAdd(v);
-                if (lane == 0u) s_entropy[m] = gh;
-            }
-            barrier();
+            float wh0 = subgroupAdd((p[0] > 1e-12) ? (-p[0] * log(p[0])) : 0.0);
+            float wh1 = subgroupAdd((p[1] > 1e-12) ? (-p[1] * log(p[1])) : 0.0);
+            float wh2 = subgroupAdd((p[2] > 1e-12) ? (-p[2] * log(p[2])) : 0.0);
+            float wh3 = subgroupAdd((p[3] > 1e-12) ? (-p[3] * log(p[3])) : 0.0);
+            float wh4 = subgroupAdd((p[4] > 1e-12) ? (-p[4] * log(p[4])) : 0.0);
+            float wh5 = subgroupAdd((p[5] > 1e-12) ? (-p[5] * log(p[5])) : 0.0);
+            float wh6 = subgroupAdd((p[6] > 1e-12) ? (-p[6] * log(p[6])) : 0.0);
+            float wh7 = subgroupAdd((p[7] > 1e-12) ? (-p[7] * log(p[7])) : 0.0);
+            float hv = (lane == 0u) ? wh0 : (lane == 1u) ? wh1 :
+                       (lane == 2u) ? wh2 : (lane == 3u) ? wh3 :
+                       (lane == 4u) ? wh4 : (lane == 5u) ? wh5 :
+                       (lane == 6u) ? wh6 : (lane == 7u) ? wh7 : 0.0;
+            float gh = subgroupAdd(hv);
+            if (lane == 0u) s_entropy[m] = gh;
         }
 
-        // 3. Exact deterministic Top-8 selection (lowest expert_id wins ties)
+        // 3. Exact deterministic Top-8 selection (lowest expert_id wins ties, 1 subgroupMax + 1 subgroupMin per k!)
         for (uint k = 0u; k < QWEN4_TOP_K; ++k) {
-            float pv = s_prob[tid];
-            float wm = subgroupMax(pv);
-            uvec4 eq_b = subgroupBallot(pv == wm);
-            uint best_lane = findLSB(eq_b.x);
-            if (lane == 0u) {
-                s_wave_val[wave_id] = wm;
-                s_wave_idx[wave_id] = (wave_id << 5) | best_lane;
-            }
-            barrier();
+            float lv = p[0]; uint li = 0u;
+            if (p[1] > lv) { lv = p[1]; li = 1u; }
+            if (p[2] > lv) { lv = p[2]; li = 2u; }
+            if (p[3] > lv) { lv = p[3]; li = 3u; }
+            if (p[4] > lv) { lv = p[4]; li = 4u; }
+            if (p[5] > lv) { lv = p[5]; li = 5u; }
+            if (p[6] > lv) { lv = p[6]; li = 6u; }
+            if (p[7] > lv) { lv = p[7]; li = 7u; }
 
-            if (tid == 0u) {
-                float best_v = -1.0;
-                uint  best_e = 0u;
-                for (uint w = 0u; w < 8u; ++w) {
-                    float cv = s_wave_val[w];
-                    uint  ce = s_wave_idx[w];
-                    if (cv > best_v || (cv == best_v && ce < best_e)) {
-                        best_v = cv;
-                        best_e = ce;
-                    }
-                }
+            float best_v = subgroupMax(lv);
+            uint  cand_e = (lv == best_v) ? ((li << 5) | lane) : 0xFFFFFFFFu;
+            uint  best_e = subgroupMin(cand_e);
+
+            if (lane == 0u) {
                 s_topk_id[m * 8u + k]    = best_e;
                 s_topk_w[m * 8u + k]     = best_v;
                 s_topk_raw_p[m * 8u + k] = best_v;
-                s_prob[best_e] = -2.0;
             }
-            barrier();
+            if (lane == (best_e & 31u)) {
+                uint bi = best_e >> 5;
+                if      (bi == 0u) p[0] = -2.0;
+                else if (bi == 1u) p[1] = -2.0;
+                else if (bi == 2u) p[2] = -2.0;
+                else if (bi == 3u) p[3] = -2.0;
+                else if (bi == 4u) p[4] = -2.0;
+                else if (bi == 5u) p[5] = -2.0;
+                else if (bi == 6u) p[6] = -2.0;
+                else               p[7] = -2.0;
+            }
         }
 
-        // 4. Optional Top-8 probability renormalization
-        if ((pc.flags & ROUTER_DISP_FLAG_NORM_TOPK) != 0u && tid == 0u) {
+        // 4. Optional Top-8 probability renormalization (parallel across m!)
+        if ((pc.flags & ROUTER_DISP_FLAG_NORM_TOPK) != 0u && lane == 0u) {
             float tsum = 0.0;
             for (uint k = 0u; k < QWEN4_TOP_K; ++k) tsum += s_topk_w[m * 8u + k];
             float inv_t = (tsum > 0.0) ? (1.0 / tsum) : 0.0;
             for (uint k = 0u; k < QWEN4_TOP_K; ++k) s_topk_w[m * 8u + k] *= inv_t;
         }
-        barrier();
+        // 4b. Prefetch all 8 ERT entries in parallel across lanes 0..7 of Wave m!
+        if (SPEC_IS_MTP == 0u && lane < QWEN4_TOP_K) {
+            uint eid = s_topk_id[m * 8u + lane];
+            ErtBufRO ert = ErtBufRO(pc.ert_addr);
+            Q4ErtEntry ent = ert.data[ert_flat_index(pc.layer_id, eid)];
+            s_topk_ert_lo[m * 8u + lane] = ent.word0;
+            s_topk_ert_hi[m * 8u + lane] = ent.word1;
+        }
     }
+
+    barrier();
 
     // 5. Wave-0 Lane-0 builds Q4RoutingPlan, Q4IndirectDispatchBlock, M_REBAR misses + doorbell
     if (tid == 0u) {
@@ -221,8 +245,7 @@ void main() {
                     vslot   = eid;
                     sflags  = QWEN4_ROUTING_SLOT_IS_MTP;
                 } else {
-                    ErtBufRO ert = ErtBufRO(pc.ert_addr);
-                    Q4ErtEntry ent = ert.data[ert_flat_index(pc.layer_id, eid)];
+                    Q4ErtEntry ent = Q4ErtEntry(s_topk_ert_lo[m * 8u + k], s_topk_ert_hi[m * 8u + k]);
                     tier   = ert_get_tier(ent);
                     fmt_id = ert_get_format_id(ent);
                     if (tier == QWEN4_TIER_VRAM_SLOT) {
@@ -235,15 +258,16 @@ void main() {
 
                 if (is_vram) {
                     vhit[m] += 1u;
-                    // Dedup into unique VRAM expert slot list
+                    // Dedup into unique VRAM expert slot list via LDS mirror (0 global VRAM read-after-write!)
                     uint found = num_vram;
                     for (uint s = 0u; s < num_vram; ++s) {
-                        if (rp.plan.slots[s].expert_id == eid) {
+                        if (s_vram_eid[s] == eid) {
                             found = s;
                             break;
                         }
                     }
                     if (found == num_vram) {
+                        s_vram_eid[found] = eid;
                         rp.plan.slots[found].expert_id     = eid;
                         rp.plan.slots[found].vram_slot_idx = vslot;
                         rp.plan.slots[found].active_mask   = (1u << m);
@@ -326,7 +350,7 @@ void main() {
 
         // Indirect dispatch commands: cmds[0] = gate_up_swiglu, cmds[1] = down_proj
         uint ind_disp = ((pc.flags & ROUTER_DISP_FLAG_SHARED_Q8_SEPARATE) != 0u) ? num_vram : total_disp;
-        ind.cmds[0] = Q4IndirectDispatchCmd(128u, ind_disp, 1u, 0u);
+        ind.cmds[0] = Q4IndirectDispatchCmd(512u, ind_disp, 1u, 0u);
         ind.cmds[1] = Q4IndirectDispatchCmd(128u, ind_disp, 1u, 0u);
 
         // Update layer telemetry log & ring GPU -> CPU doorbell if any CPU misses

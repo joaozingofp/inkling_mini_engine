@@ -404,7 +404,7 @@ int main() {
     std::printf("  %-38s %4s %4s %4s %5s %6s %7s %5s %3s\n",
                 "Pipeline", "Wave", "VGPR", "SGPR", "LDS_B", "Spills", "Scratch", "Waves", "Cyc");
 
-    auto audit_entry = [](const Q4PipelineEntry& e, bool is_q8, uint32_t spec_m) {
+    auto audit_entry = [](const Q4PipelineEntry& e, bool is_q8, uint32_t /*spec_m*/) {
         const auto& r = e.audit;
         std::printf("  %-38s %4u %4u %4u %5u %2u/%-3u %7u %5u %3u\n",
                     r.pipeline_name, r.subgroup_size, r.vgprs_used, r.sgprs_used,
@@ -418,20 +418,20 @@ int main() {
         Q4_EXPECT_MSG(r.scratch_bytes == 0u, "%s scratch=%u", r.pipeline_name, r.scratch_bytes);
         Q4_EXPECT_MSG(r.hw_reg_shader_cycles_count == 0u, "%s cyc=%u", r.pipeline_name, r.hw_reg_shader_cycles_count);
         if (is_q8) {
-            Q4_EXPECT_MSG(r.lds_bytes == 0u, "%s lds=%u != 0", r.pipeline_name, r.lds_bytes);
-            const uint32_t vgpr_cap = (spec_m == 1u) ? 64u : 72u;
-            const uint32_t wave_min = (spec_m == 1u) ? 16u : 14u;
-            Q4_EXPECT_MSG(r.vgprs_used <= vgpr_cap, "%s vgpr=%u > %u", r.pipeline_name, r.vgprs_used, vgpr_cap);
-            Q4_EXPECT_MSG(r.waves_per_simd >= wave_min, "%s waves=%u < %u", r.pipeline_name, r.waves_per_simd, wave_min);
+            const uint32_t lds_cap = (std::strstr(r.pipeline_name, "dense_q8_gemv") != nullptr ||
+                                      std::strstr(r.pipeline_name, "hc_wup_combine_q8") != nullptr) ? 1024u : 0u;
+            Q4_EXPECT_MSG(r.lds_bytes <= lds_cap, "%s lds=%u > %u", r.pipeline_name, r.lds_bytes, lds_cap);
+            Q4_EXPECT_MSG(r.vgprs_used <= 64u, "%s vgpr=%u > 64", r.pipeline_name, r.vgprs_used);
+            Q4_EXPECT_MSG(r.waves_per_simd >= 16u, "%s waves=%u < 16", r.pipeline_name, r.waves_per_simd);
         }
     };
 
-    for (uint32_t sm = 1u; sm <= 3u; ++sm) audit_entry(p1c.dense_q8_gemv_spec(sm), true, sm);
-    for (uint32_t sm = 0u; sm <= 3u; ++sm) {
-        audit_entry(p1c.hc_wup_combine_q8(sm), true, /*spec_m=*/1u); // strict <= 64 VGPR, >= 16 waves for ALL SPEC_M
+    for (uint32_t sm = 1u; sm <= 4u; ++sm) audit_entry(p1c.dense_q8_gemv_spec(sm), true, sm);
+    for (uint32_t sm = 0u; sm <= 4u; ++sm) {
+        audit_entry(p1c.hc_wup_combine_q8(sm), true, (sm == 4u) ? 4u : 1u);
     }
-    for (uint32_t sm = 1u; sm <= 3u; ++sm) audit_entry(p1c.gdn_inproj_q8_spec(sm), true, sm);
-    for (uint32_t sm = 1u; sm <= 3u; ++sm) audit_entry(p1c.qsa_qkv_idx_q8_spec(sm), true, sm);
+    for (uint32_t sm = 1u; sm <= 4u; ++sm) audit_entry(p1c.gdn_inproj_q8_spec(sm), true, sm);
+    for (uint32_t sm = 1u; sm <= 4u; ++sm) audit_entry(p1c.qsa_qkv_idx_q8_spec(sm), true, sm);
     for (uint32_t sm = 1u; sm <= 3u; ++sm) audit_entry(p1c.shared_expert_q8_gate_up_spec(sm), true, sm);
     for (uint32_t sm = 1u; sm <= 3u; ++sm) audit_entry(p1c.shared_expert_q8_down_spec(sm), true, sm);
     audit_entry(p1c.router_top8_ert_dispatch_main(), false, 0u);
@@ -469,7 +469,7 @@ int main() {
         Q4_EXPECT(runner.upload(vk, stg, w.q8.data(), w.q8.size(), b_wq.buf));
         Q4_EXPECT(runner.upload(vk, stg, w.scl.data(), w.scl.size() * sizeof(uint16_t), b_ws.buf));
 
-        for (uint32_t m = 1u; m <= 3u; ++m) {
+        for (uint32_t m = 1u; m <= 4u; ++m) {
             std::vector<float> x_f32 = make_outlier_activations(m, dc.k_dim, rng);
             std::vector<uint16_t> x_f16;
             if (dc.x_is_f16) {
@@ -498,14 +498,42 @@ int main() {
             pc.k_dim        = dc.k_dim;
             pc.tensor_scale = dc.out_scale;
             pc.act_mode     = dc.act_mode;
-            pc.flags        = dc.x_is_f16 ? DENSE_FLAG_NONE : DENSE_FLAG_X_IS_FP32;
+            const bool use_one_row = (dc.n_dim == 256u && dc.k_dim == 8192u);
+            pc.flags        = (dc.x_is_f16 ? DENSE_FLAG_NONE : DENSE_FLAG_X_IS_FP32) |
+                              (use_one_row ? DENSE_FLAG_ONE_ROW_PER_WG : 0u);
 
-            Q4_EXPECT(runner.dispatch_once(p1c.dense_q8_gemv_spec(m), pc, dense_q8_grid_x(dc.n_dim, dc.k_dim)));
+            const uint32_t gx = use_one_row ? dc.n_dim : dense_q8_grid_x(dc.n_dim, dc.k_dim);
+            Q4_EXPECT(runner.dispatch_once(p1c.dense_q8_gemv_spec(m), pc, gx));
 
             std::vector<float> y_gpu(y_elems), y_ref(y_elems);
             Q4_EXPECT(runner.download(vk, stg, b_y.buf, y_elems * sizeof(float), y_gpu.data()));
             cpu_ref_q8_gemv(w, x_f32.data(), m, dc.out_scale, dc.act_mode, y_ref.data());
             check_parity_gate(dc.name, m, compare_vectors(y_gpu.data(), y_ref.data(), y_elems));
+
+            // Slice 6 Part C: verify DENSE_FLAG_X_STRIDE_PAD64 (4096 -> 4160 float stride) is bit-identical to unpadded
+            if (dc.n_dim == 2048u && dc.k_dim == 4096u && !dc.x_is_f16) {
+                const uint32_t pad_stride = dc.k_dim + 64u;
+                std::vector<float> x_pad(static_cast<size_t>(m) * pad_stride, -999.0f);
+                for (uint32_t tm = 0u; tm < m; ++tm) {
+                    std::memcpy(x_pad.data() + static_cast<size_t>(tm) * pad_stride,
+                                x_f32.data() + static_cast<size_t>(tm) * dc.k_dim,
+                                dc.k_dim * sizeof(float));
+                }
+                GpuBuf b_xpad, b_ypad;
+                Q4_EXPECT(b_xpad.init_vram(vk, x_pad.size() * sizeof(float)));
+                Q4_EXPECT(b_ypad.init_vram(vk, y_elems * sizeof(float)));
+                Q4_EXPECT(runner.upload(vk, stg, x_pad.data(), x_pad.size() * sizeof(float), b_xpad.buf));
+                PcDenseNvfp4Gemv pc_pad = pc;
+                pc_pad.x_addr = b_xpad.bda;
+                pc_pad.y_addr = b_ypad.bda;
+                pc_pad.flags  = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_X_STRIDE_PAD64;
+                Q4_EXPECT(runner.dispatch_once(p1c.dense_q8_gemv_spec(m), pc_pad, gx));
+                std::vector<float> y_pad(y_elems);
+                Q4_EXPECT(runner.download(vk, stg, b_ypad.buf, y_elems * sizeof(float), y_pad.data()));
+                Q4_EXPECT(std::memcmp(y_gpu.data(), y_pad.data(), y_elems * sizeof(float)) == 0);
+                check_parity_gate("dense_q8 [2048,4096] PAD64 F32", m,
+                                  compare_vectors(y_pad.data(), y_ref.data(), y_elems));
+            }
         }
     }
 
@@ -520,7 +548,7 @@ int main() {
 
         for (int mirror_mode = 0; mirror_mode < 2; ++mirror_mode) {
             const bool mirror_on = (mirror_mode == 1);
-            for (uint32_t m = 1u; m <= 3u; ++m) {
+            for (uint32_t m = 1u; m <= 4u; ++m) {
                 std::vector<float> z256   = make_outlier_activations(m, 256u, rng);
                 std::vector<float> h_norm = make_outlier_activations(m, 4u * 2048u, rng);
                 // Keep z256 moderate so sigmoid isn't 100% saturated to 0/1
@@ -599,7 +627,7 @@ int main() {
         Q4_EXPECT(runner.upload(vk, stg, w_z.scl.data(), w_z.scl.size() * sizeof(uint16_t), b_z_s.buf));
         Q4_EXPECT(runner.upload(vk, stg, w_ba.data(), w_ba.size() * sizeof(uint16_t), b_ba_w.buf));
 
-        for (uint32_t m = 1u; m <= 3u; ++m) {
+        for (uint32_t m = 1u; m <= 4u; ++m) {
             std::vector<float> x = make_outlier_activations(m, 2048u, rng);
             GpuBuf b_x, b_out_qkv, b_out_z, b_out_ba;
             Q4_EXPECT(b_x.init_vram(vk, x.size() * sizeof(float)));
@@ -675,7 +703,7 @@ int main() {
         Q4_EXPECT(runner.upload(vk, stg, w_idx.q8.data(), w_idx.q8.size(), b_iq.buf));
         Q4_EXPECT(runner.upload(vk, stg, w_idx.scl.data(),w_idx.scl.size()*2u, b_is.buf));
 
-        for (uint32_t m = 1u; m <= 3u; ++m) {
+        for (uint32_t m = 1u; m <= 4u; ++m) {
             std::vector<float> x = make_outlier_activations(m, 2048u, rng);
             const size_t total_out = static_cast<size_t>(m) * 9856u;
             GpuBuf b_x, b_out;
@@ -755,7 +783,7 @@ int main() {
             Q4_EXPECT(b_down.init_vram(vk, 33ULL * 4ULL * 2048ULL * sizeof(float)));
             Q4_EXPECT(runner.upload(vk, stg, ert.data(), ert.size() * sizeof(Q4ErtEntry), b_ert.buf));
 
-            for (uint32_t m = 1u; m <= 3u; ++m) {
+            for (uint32_t m = 1u; m <= 4u; ++m) {
                 std::vector<float> logits(m * 256u);
                 for (float& v : logits) v = rng.next_f32_normal(1.0f);
                 std::vector<float> sgate(m);
@@ -891,8 +919,8 @@ int main() {
         return static_cast<double>(n * k + n * (k / 32ULL) * 2ULL);
     };
 
-    double proj_q8_ms[4]{};
-    for (uint32_t m = 1u; m <= 3u; ++m) {
+    double proj_q8_ms[5]{};
+    for (uint32_t m = 1u; m <= 4u; ++m) {
         auto report_bench = [&](const char* name, double bytes, double us, uint32_t calls_per_step) {
             const double gbs = (us > 0.0) ? (bytes / (us * 1e3)) : 0.0;
             std::printf("  %-34s %3u %9.2f %9.1f %9.1f %5ux\n",
@@ -909,13 +937,26 @@ int main() {
             const double us = runner.bench_median_us(p1c.dense_q8_gemv_spec(m), pc, dense_q8_grid_x(2048u, 4096u));
             report_bench("dense_q8 [2048,4096] out_proj", q8_bytes(2048, 4096), us, 40u);
         }
-        // 2. dense_q8 [256, 8192] (HC W_down = 81x)
+        // 1b. dense_q8 [2048, 4096] with DENSE_FLAG_X_STRIDE_PAD64 (stride=4160 floats, breaks L0 set aliasing!)
+        {
+            PcDenseNvfp4Gemv pc{};
+            pc.x_addr = b_bw_x.bda; pc.w_nib_addr = b_bw_q.bda; pc.w_scl_addr = b_bw_s.bda;
+            pc.y_addr = b_bw_y.bda; pc.m_count = m; pc.n_dim = 2048u; pc.k_dim = 4096u;
+            pc.tensor_scale = 1.0f; pc.act_mode = DENSE_ACT_NONE;
+            pc.flags = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_X_STRIDE_PAD64;
+            const double us = runner.bench_median_us(p1c.dense_q8_gemv_spec(m), pc, dense_q8_grid_x(2048u, 4096u));
+            const double gbs = (us > 0.0) ? (q8_bytes(2048, 4096) / (us * 1e3)) : 0.0;
+            std::printf("  %-34s %3u %9.2f %9.1f %9.1f %5ux\n",
+                        "dense_q8 [2048,4096] pad64_L0", m, q8_bytes(2048, 4096) / (1024.0 * 1024.0), us, gbs, 30u);
+        }
+        // 2. dense_q8 [256, 8192] (HC W_down = 81x, 4-wave split-K ONE_ROW_PER_WG)
         {
             PcDenseNvfp4Gemv pc{};
             pc.x_addr = b_bw_x.bda; pc.w_nib_addr = b_bw_q.bda; pc.w_scl_addr = b_bw_s.bda;
             pc.y_addr = b_bw_y.bda; pc.m_count = m; pc.n_dim = 256u; pc.k_dim = 8192u;
-            pc.tensor_scale = 0.25f; pc.act_mode = DENSE_ACT_SILU; pc.flags = DENSE_FLAG_X_IS_FP32;
-            const double us = runner.bench_median_us(p1c.dense_q8_gemv_spec(m), pc, dense_q8_grid_x(256u, 8192u));
+            pc.tensor_scale = 0.25f; pc.act_mode = DENSE_ACT_SILU;
+            pc.flags = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
+            const double us = runner.bench_median_us(p1c.dense_q8_gemv_spec(m), pc, 256u);
             report_bench("dense_q8 [256,8192] HC W_down", q8_bytes(256, 8192), us, 81u);
         }
         // 3. hc_wup_combine_q8 [8192, 256] fused W_up + Sigmoid + Combine (81x)
@@ -978,7 +1019,7 @@ int main() {
     // Total 40-layer Full Dense8 weight bytes vs NVFP4:
     // Full Dense8 = 1,720 MiB vs NVFP4 = 900 MiB (delta = +820 MiB -> ~+3.4 ms @ 240 GB/s)
     std::printf("\n  [Projection] 40-layer Full Dense8 GPU compute subtotal:\n");
-    for (uint32_t m = 1u; m <= 3u; ++m) {
+    for (uint32_t m = 1u; m <= 4u; ++m) {
         // NVFP4 dense subtotal is ~0.53x of Q8 bytes at similar GDDR6 roofline
         const double est_nvfp4_ms = proj_q8_ms[m] * (900.0 / 1720.0);
         const double delta_ms     = proj_q8_ms[m] - est_nvfp4_ms;

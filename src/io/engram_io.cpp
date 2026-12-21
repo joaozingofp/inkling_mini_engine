@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 
 namespace qwen4::io {
 
@@ -635,6 +636,149 @@ Q4Status EngramReader::poll_fetch_batch(UringPool& pool,
         out_stats->cache_hits           = state->cache_hits;
         out_stats->cache_misses         = state->num_misses;
         out_stats->unique_pages_read    = state->num_unique_pages;
+    }
+    return Q4Status::OK;
+}
+
+Q4Status EngramReader::fetch_chunk(UringPool& pool,
+                                   const uint32_t* token_ids,
+                                   uint32_t count,
+                                   const uint32_t prev_ctx[2],
+                                   float* out_rows_f32,
+                                   uint32_t out_next_ctx[2],
+                                   EngramFetchStats* out_stats,
+                                   std::string* err) {
+    if (!is_open() || !token_ids || count == 0u || !out_rows_f32) {
+        return Q4Status::INVALID_ARGUMENT;
+    }
+    if (header_.row_dtype != static_cast<uint32_t>(EngramRowDtype::Q8_0_BLK32)) {
+        if (err) *err = "EngramReader::fetch_chunk requires Q8_0_BLK32 dtype";
+        return Q4Status::INVALID_FORMAT_ID;
+    }
+
+    std::vector<uint64_t> row_ids(static_cast<size_t>(count) * 16u);
+    tables_.hash_sequence(token_ids, count, prev_ctx, row_ids.data(), out_next_ctx);
+
+    struct ChunkMissRef {
+        uint32_t token_idx;
+        uint32_t head_idx;
+        uint32_t unique_page_idx;
+        uint32_t in_page_row_idx;
+        uint32_t row_idx;
+    };
+
+    std::vector<uint64_t> unique_page_offsets;
+    std::unordered_map<uint64_t, uint32_t> page_to_slot;
+    std::vector<ChunkMissRef> misses;
+    unique_page_offsets.reserve(std::min<size_t>(static_cast<size_t>(count) * 16u, 32768u));
+    page_to_slot.reserve(std::min<size_t>(static_cast<size_t>(count) * 16u, 32768u));
+    misses.reserve(std::min<size_t>(static_cast<size_t>(count) * 16u, 32768u));
+
+    uint32_t cache_hits = 0u;
+    const uint32_t rpp = header_.rows_per_4k_page;
+
+    for (uint32_t t = 0u; t < count; ++t) {
+        for (uint32_t h = 0u; h < 16u; ++h) {
+            const uint32_t r_idx = static_cast<uint32_t>(row_ids[static_cast<size_t>(t) * 16u + h]);
+            const uint8_t* cached = cache_.lookup(r_idx);
+            if (cached != nullptr) {
+                unpack_q8_0_blk32_row(cached, out_rows_f32 + (static_cast<size_t>(t) * 16u + h) * 128u);
+                ++cache_hits;
+            } else {
+                const uint64_t f_off = engram_page_file_offset(r_idx, rpp);
+                auto it = page_to_slot.find(f_off);
+                uint32_t pidx = 0u;
+                if (it == page_to_slot.end()) {
+                    pidx = static_cast<uint32_t>(unique_page_offsets.size());
+                    unique_page_offsets.push_back(f_off);
+                    page_to_slot.emplace(f_off, pidx);
+                } else {
+                    pidx = it->second;
+                }
+                misses.push_back(ChunkMissRef{t, h, pidx, r_idx % rpp, r_idx});
+            }
+        }
+    }
+
+    const uint32_t total_pages = static_cast<uint32_t>(unique_page_offsets.size());
+    if (total_pages > 0u) {
+        // Group misses by unique_page_idx so each 64-page READ_FIXED batch immediately unpacks its rows
+        std::vector<uint32_t> head_of_page(total_pages, UINT32_MAX);
+        std::vector<uint32_t> next_of_miss(misses.size(), UINT32_MAX);
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(misses.size()); ++i) {
+            const uint32_t p = misses[i].unique_page_idx;
+            next_of_miss[i] = head_of_page[p];
+            head_of_page[p] = i;
+        }
+
+        void* fallback_page = nullptr;
+        auto free_fallback = [&]() {
+            if (fallback_page) {
+                std::free(fallback_page);
+                fallback_page = nullptr;
+            }
+        };
+
+        constexpr uint32_t kMaxBatch = 64u;
+        for (uint32_t p0 = 0u; p0 < total_pages; p0 += kMaxBatch) {
+            const uint32_t bn = std::min(kMaxBatch, total_pages - p0);
+            bool used_uring = false;
+            if (pool.is_initialized() && pool.engram_buf_ptr() != nullptr) {
+                const Q4Status rd = pool.read_fixed_engram_pages(fd_, unique_page_offsets.data() + p0, bn, err);
+                if (is_ok(rd)) {
+                    used_uring = true;
+                } else if (rd != Q4Status::IO_URING_INIT_FAILED) {
+                    free_fallback();
+                    return rd;
+                }
+            }
+
+            if (used_uring) {
+                const auto* base = static_cast<const uint8_t*>(pool.engram_buf_ptr());
+                for (uint32_t j = 0u; j < bn; ++j) {
+                    const uint32_t p = p0 + j;
+                    const uint8_t* page_ptr = base + static_cast<size_t>(j) * kPageAlignBytes;
+                    for (uint32_t mi = head_of_page[p]; mi != UINT32_MAX; mi = next_of_miss[mi]) {
+                        const ChunkMissRef& mr = misses[mi];
+                        const uint8_t* row_ptr = page_ptr + static_cast<size_t>(mr.in_page_row_idx) * kEngramQ8RowStride;
+                        cache_.insert(mr.row_idx, row_ptr);
+                        unpack_q8_0_blk32_row(row_ptr, out_rows_f32 + (static_cast<size_t>(mr.token_idx) * 16u + mr.head_idx) * 128u);
+                    }
+                }
+            } else {
+                if (!fallback_page) {
+                    if (posix_memalign(&fallback_page, kPageAlignBytes, kPageAlignBytes) != 0 || !fallback_page) {
+                        if (err) *err = "EngramReader::fetch_chunk: OOM allocating 4 KiB fallback page";
+                        return Q4Status::OUT_OF_MEMORY;
+                    }
+                }
+                for (uint32_t j = 0u; j < bn; ++j) {
+                    const uint32_t p = p0 + j;
+                    const ssize_t n = ::pread(fd_, fallback_page, kPageAlignBytes,
+                                              static_cast<off_t>(unique_page_offsets[p]));
+                    if (n != static_cast<ssize_t>(kPageAlignBytes)) {
+                        free_fallback();
+                        if (err) *err = "EngramReader::fetch_chunk: pread fallback failed";
+                        return Q4Status::IO_READ_FAILED;
+                    }
+                    const auto* page_ptr = static_cast<const uint8_t*>(fallback_page);
+                    for (uint32_t mi = head_of_page[p]; mi != UINT32_MAX; mi = next_of_miss[mi]) {
+                        const ChunkMissRef& mr = misses[mi];
+                        const uint8_t* row_ptr = page_ptr + static_cast<size_t>(mr.in_page_row_idx) * kEngramQ8RowStride;
+                        cache_.insert(mr.row_idx, row_ptr);
+                        unpack_q8_0_blk32_row(row_ptr, out_rows_f32 + (static_cast<size_t>(mr.token_idx) * 16u + mr.head_idx) * 128u);
+                    }
+                }
+            }
+        }
+        free_fallback();
+    }
+
+    if (out_stats) {
+        out_stats->total_rows_requested = count * 16u;
+        out_stats->cache_hits           = cache_hits;
+        out_stats->cache_misses         = static_cast<uint32_t>(misses.size());
+        out_stats->unique_pages_read    = total_pages;
     }
     return Q4Status::OK;
 }

@@ -1,0 +1,132 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "rmsnorm_common.glslh"
+
+// Phase 2A Slice 1: Batched Multi-Token GDN Causal Depthwise Conv1d (K=4, 8192 ch) + SiLU + L2-Norm + Gate Prep
+// - WG=(128,1,1) = 4 Wave32s, grid=(64,1,1): 64 WGs x 128 channels = 8,192 channels
+//   (WGs 0..15: Q[16,128], WGs 16..31: K[16,128], WGs 32..63: V[32,128]).
+// - Prepends conv_state_in[3, 8192] (read-only), updates sequentially for t=0..seq_len-1 in 3 registers (s0,s1,s2),
+//   writes exact last 3 raw pre-conv tokens to conv_state_out[3, 8192] (exact even when seq_len < 3!).
+// - WG 0 lanes 0..31 compute g = -exp(A_log) * softplus(a + dt_bias) (<= 0) and beta = sigmoid(b) for 32 V-heads.
+// - Target: <= 64 VGPR, >= 16 waves/SIMD, 16 B LDS, 0/0 spills.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#define GDN_CONV_PREFILL_FLAG_QKV_IS_F16 (1u << 0)
+#define GDN_CONV_PREFILL_FLAG_AB_IS_F16  (1u << 1)
+
+const uint  GDN_CONV_CHANNELS = 8192u;
+const float INV_SQRT_128      = 0.08838834764831845;
+const float GDN_L2_EPS        = 1e-6;
+
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer F32RO  { float     data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer F16RO  { float16_t data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO { vec4      data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer F32WO { float     data[]; };
+
+// Exact mirror of qwen4::PcGdnConv1dPrefill (112 B, push_constants_2a.h)
+layout(push_constant) uniform PC {
+    uint64_t qkv_in_addr;
+    uint64_t a_in_addr;
+    uint64_t b_in_addr;
+    uint64_t conv_w_addr;
+    uint64_t a_log_addr;
+    uint64_t dt_bias_addr;
+    uint64_t conv_state_in_addr;
+    uint64_t conv_state_out_addr;
+    uint64_t q_out_addr;
+    uint64_t k_out_addr;
+    uint64_t v_out_addr;
+    uint64_t g_out_addr;
+    uint64_t beta_out_addr;
+    uint     seq_len;
+    uint     flags;
+} pc;
+
+shared float s_wave_sq[4]; // 16 B LDS
+
+float load_qkv(uint idx, bool is_f16) {
+    if (is_f16) return float(F16RO(pc.qkv_in_addr).data[idx]);
+    return F32RO(pc.qkv_in_addr).data[idx];
+}
+
+float load_ab(uint64_t addr, uint idx, bool is_f16) {
+    if (is_f16) return float(F16RO(addr).data[idx]);
+    return F32RO(addr).data[idx];
+}
+
+void main() {
+    uint wg_id   = gl_WorkGroupID.x;
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5u;
+    uint lane    = tid & 31u;
+    uint ch      = wg_id * 128u + tid;
+
+    bool qkv_f16 = (pc.flags & GDN_CONV_PREFILL_FLAG_QKV_IS_F16) != 0u;
+    bool ab_f16  = (pc.flags & GDN_CONV_PREFILL_FLAG_AB_IS_F16)  != 0u;
+
+    F32RO  st_in  = F32RO(pc.conv_state_in_addr);
+    F32WO  st_out = F32WO(pc.conv_state_out_addr);
+    Vec4RO conv_w = Vec4RO(pc.conv_w_addr);
+    F32WO  q_out  = F32WO(pc.q_out_addr);
+    F32WO  k_out  = F32WO(pc.k_out_addr);
+    F32WO  v_out  = F32WO(pc.v_out_addr);
+
+    float s0 = st_in.data[0u * GDN_CONV_CHANNELS + ch];
+    float s1 = st_in.data[1u * GDN_CONV_CHANNELS + ch];
+    float s2 = st_in.data[2u * GDN_CONV_CHANNELS + ch];
+    vec4  cw = conv_w.data[ch];
+
+    for (uint t = 0u; t < pc.seq_len; ++t) {
+        float x = load_qkv(t * GDN_CONV_CHANNELS + ch, qkv_f16);
+        float conv_val = fma(cw.w, x, fma(cw.z, s2, fma(cw.y, s1, cw.x * s0)));
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+
+        float y = conv_val * qwen4_sigmoid_f32(conv_val);
+
+        if (wg_id < 32u) {
+            float wsq = subgroupAdd(y * y);
+            if (lane == 0u) s_wave_sq[wave_id] = wsq;
+            barrier();
+            float total_sq = (s_wave_sq[0] + s_wave_sq[1]) + (s_wave_sq[2] + s_wave_sq[3]);
+            float inv_norm = inversesqrt(total_sq + GDN_L2_EPS);
+            if (wg_id < 16u) {
+                q_out.data[t * 2048u + ch] = (y * inv_norm) * INV_SQRT_128;
+            } else {
+                k_out.data[t * 2048u + (ch - 2048u)] = y * inv_norm;
+            }
+            barrier();
+        } else {
+            v_out.data[t * 4096u + (ch - 4096u)] = y;
+        }
+    }
+
+    st_out.data[0u * GDN_CONV_CHANNELS + ch] = s0;
+    st_out.data[1u * GDN_CONV_CHANNELS + ch] = s1;
+    st_out.data[2u * GDN_CONV_CHANNELS + ch] = s2;
+
+    // WG 0 lanes 0..31 compute log-decay g <= 0 and beta = sigmoid(b) for all 32 V-heads
+    if (wg_id == 0u && tid < 32u) {
+        float neg_exp_a = -exp(F32RO(pc.a_log_addr).data[tid]);
+        float dt_bias   = F32RO(pc.dt_bias_addr).data[tid];
+        F32WO g_wo      = F32WO(pc.g_out_addr);
+        F32WO beta_wo   = F32WO(pc.beta_out_addr);
+
+        for (uint t = 0u; t < pc.seq_len; ++t) {
+            float a_t = load_ab(pc.a_in_addr, t * 32u + tid, ab_f16);
+            float b_t = load_ab(pc.b_in_addr, t * 32u + tid, ab_f16);
+            float apd = a_t + dt_bias;
+            float sp  = (apd <= 20.0) ? log(1.0 + exp(apd)) : apd;
+            g_wo.data[t * 32u + tid]    = neg_exp_a * sp;
+            beta_wo.data[t * 32u + tid] = qwen4_sigmoid_f32(b_t);
+        }
+    }
+}

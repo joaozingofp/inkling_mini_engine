@@ -113,4 +113,211 @@ float dot32_pk_f16_fast(uvec4 p, uint scl_u16, f16vec2 xv[16]) {
     return fma(float(b1.x) + float(b1.y), float(scl_x16.y), acc) * 16.0;
 }
 
+// Hoisted 2-token NVFP4 dot: unpacks each e2m1 byte & e4m3 scale ONCE across xv0, xv1 (0-ULP vs dot32_pk_f16_fast).
+vec2 dot32_pk_f16_fast_m2(uvec4 p, uint scl_u16, f16vec2 xv0[16], f16vec2 xv1[16]) {
+    f16vec2 a0 = f16vec2(float16_t(0.0)), a1 = f16vec2(float16_t(0.0));
+    f16vec2 b0 = f16vec2(float16_t(0.0)), b1 = f16vec2(float16_t(0.0));
+    f16vec2 w;
+    w = unpack_2_e2m1_raw(p.x);       a0 = fma(w, xv0[0],  a0); b0 = fma(w, xv1[0],  b0);
+    w = unpack_2_e2m1_raw(p.x >> 8);  a0 = fma(w, xv0[1],  a0); b0 = fma(w, xv1[1],  b0);
+    w = unpack_2_e2m1_raw(p.x >> 16); a0 = fma(w, xv0[2],  a0); b0 = fma(w, xv1[2],  b0);
+    w = unpack_2_e2m1_raw(p.x >> 24); a0 = fma(w, xv0[3],  a0); b0 = fma(w, xv1[3],  b0);
+    w = unpack_2_e2m1_raw(p.y);       a0 = fma(w, xv0[4],  a0); b0 = fma(w, xv1[4],  b0);
+    w = unpack_2_e2m1_raw(p.y >> 8);  a0 = fma(w, xv0[5],  a0); b0 = fma(w, xv1[5],  b0);
+    w = unpack_2_e2m1_raw(p.y >> 16); a0 = fma(w, xv0[6],  a0); b0 = fma(w, xv1[6],  b0);
+    w = unpack_2_e2m1_raw(p.y >> 24); a0 = fma(w, xv0[7],  a0); b0 = fma(w, xv1[7],  b0);
+
+    w = unpack_2_e2m1_raw(p.z);       a1 = fma(w, xv0[8],  a1); b1 = fma(w, xv1[8],  b1);
+    w = unpack_2_e2m1_raw(p.z >> 8);  a1 = fma(w, xv0[9],  a1); b1 = fma(w, xv1[9],  b1);
+    w = unpack_2_e2m1_raw(p.z >> 16); a1 = fma(w, xv0[10], a1); b1 = fma(w, xv1[10], b1);
+    w = unpack_2_e2m1_raw(p.z >> 24); a1 = fma(w, xv0[11], a1); b1 = fma(w, xv1[11], b1);
+    w = unpack_2_e2m1_raw(p.w);       a1 = fma(w, xv0[12], a1); b1 = fma(w, xv1[12], b1);
+    w = unpack_2_e2m1_raw(p.w >> 8);  a1 = fma(w, xv0[13], a1); b1 = fma(w, xv1[13], b1);
+    w = unpack_2_e2m1_raw(p.w >> 16); a1 = fma(w, xv0[14], a1); b1 = fma(w, xv1[14], b1);
+    w = unpack_2_e2m1_raw(p.w >> 24); a1 = fma(w, xv0[15], a1); b1 = fma(w, xv1[15], b1);
+
+    f16vec2 scl_x16 = unpack_2_e4m3_scale_x16(scl_u16);
+    float s0 = float(scl_x16.x);
+    float s1 = float(scl_x16.y);
+    return vec2(
+        fma(float(a1.x) + float(a1.y), s1, (float(a0.x) + float(a0.y)) * s0) * 16.0,
+        fma(float(b1.x) + float(b1.y), s1, (float(b0.x) + float(b0.y)) * s0) * 16.0
+    );
+}
+
+// Hoisted 3-token NVFP4 dot: unpacks each e2m1 byte & e4m3 scale ONCE across xv0, xv1, xv2 (0-ULP vs dot32_pk_f16_fast).
+vec3 dot32_pk_f16_fast_m3(uvec4 p, uint scl_u16, f16vec2 xv0[16], f16vec2 xv1[16], f16vec2 xv2[16]) {
+    f16vec2 a0 = f16vec2(float16_t(0.0)), a1 = f16vec2(float16_t(0.0));
+    f16vec2 b0 = f16vec2(float16_t(0.0)), b1 = f16vec2(float16_t(0.0));
+    f16vec2 c0 = f16vec2(float16_t(0.0)), c1 = f16vec2(float16_t(0.0));
+    f16vec2 w;
+    w = unpack_2_e2m1_raw(p.x);       a0 = fma(w, xv0[0],  a0); b0 = fma(w, xv1[0],  b0); c0 = fma(w, xv2[0],  c0);
+    w = unpack_2_e2m1_raw(p.x >> 8);  a0 = fma(w, xv0[1],  a0); b0 = fma(w, xv1[1],  b0); c0 = fma(w, xv2[1],  c0);
+    w = unpack_2_e2m1_raw(p.x >> 16); a0 = fma(w, xv0[2],  a0); b0 = fma(w, xv1[2],  b0); c0 = fma(w, xv2[2],  c0);
+    w = unpack_2_e2m1_raw(p.x >> 24); a0 = fma(w, xv0[3],  a0); b0 = fma(w, xv1[3],  b0); c0 = fma(w, xv2[3],  c0);
+    w = unpack_2_e2m1_raw(p.y);       a0 = fma(w, xv0[4],  a0); b0 = fma(w, xv1[4],  b0); c0 = fma(w, xv2[4],  c0);
+    w = unpack_2_e2m1_raw(p.y >> 8);  a0 = fma(w, xv0[5],  a0); b0 = fma(w, xv1[5],  b0); c0 = fma(w, xv2[5],  c0);
+    w = unpack_2_e2m1_raw(p.y >> 16); a0 = fma(w, xv0[6],  a0); b0 = fma(w, xv1[6],  b0); c0 = fma(w, xv2[6],  c0);
+    w = unpack_2_e2m1_raw(p.y >> 24); a0 = fma(w, xv0[7],  a0); b0 = fma(w, xv1[7],  b0); c0 = fma(w, xv2[7],  c0);
+
+    w = unpack_2_e2m1_raw(p.z);       a1 = fma(w, xv0[8],  a1); b1 = fma(w, xv1[8],  b1); c1 = fma(w, xv2[8],  c1);
+    w = unpack_2_e2m1_raw(p.z >> 8);  a1 = fma(w, xv0[9],  a1); b1 = fma(w, xv1[9],  b1); c1 = fma(w, xv2[9],  c1);
+    w = unpack_2_e2m1_raw(p.z >> 16); a1 = fma(w, xv0[10], a1); b1 = fma(w, xv1[10], b1); c1 = fma(w, xv2[10], c1);
+    w = unpack_2_e2m1_raw(p.z >> 24); a1 = fma(w, xv0[11], a1); b1 = fma(w, xv1[11], b1); c1 = fma(w, xv2[11], c1);
+    w = unpack_2_e2m1_raw(p.w);       a1 = fma(w, xv0[12], a1); b1 = fma(w, xv1[12], b1); c1 = fma(w, xv2[12], c1);
+    w = unpack_2_e2m1_raw(p.w >> 8);  a1 = fma(w, xv0[13], a1); b1 = fma(w, xv1[13], b1); c1 = fma(w, xv2[13], c1);
+    w = unpack_2_e2m1_raw(p.w >> 16); a1 = fma(w, xv0[14], a1); b1 = fma(w, xv1[14], b1); c1 = fma(w, xv2[14], c1);
+    w = unpack_2_e2m1_raw(p.w >> 24); a1 = fma(w, xv0[15], a1); b1 = fma(w, xv1[15], b1); c1 = fma(w, xv2[15], c1);
+
+    f16vec2 scl_x16 = unpack_2_e4m3_scale_x16(scl_u16);
+    float s0 = float(scl_x16.x);
+    float s1 = float(scl_x16.y);
+    return vec3(
+        fma(float(a1.x) + float(a1.y), s1, (float(a0.x) + float(a0.y)) * s0) * 16.0,
+        fma(float(b1.x) + float(b1.y), s1, (float(b0.x) + float(b0.y)) * s0) * 16.0,
+        fma(float(c1.x) + float(c1.y), s1, (float(c0.x) + float(c0.y)) * s0) * 16.0
+    );
+}
+
+// Fast overflow-free unpack_2_e2m1_norm using single-bit-place + * 1024.0 (0 denorms, |x| <= 5000+ safe!).
+f16vec2 unpack_2_e2m1_norm_fast(uint b) {
+    return unpack_2_e2m1_raw(b) * f16vec2(float16_t(1024.0));
+}
+
+// Hoisted 1-token overflow-free NVFP4 dot (zero pre-scale on xv -> safe for unnormalized SwiGLU intermediates!).
+float dot32_pk_f16_norm(uvec4 p, uint scl_u16, f16vec2 xv[16]) {
+    f16vec2 b0 = f16vec2(float16_t(0.0));
+    b0 = fma(unpack_2_e2m1_norm_fast(p.x),       xv[0], b0);
+    b0 = fma(unpack_2_e2m1_norm_fast(p.x >> 8),  xv[1], b0);
+    b0 = fma(unpack_2_e2m1_norm_fast(p.x >> 16), xv[2], b0);
+    b0 = fma(unpack_2_e2m1_norm_fast(p.x >> 24), xv[3], b0);
+    b0 = fma(unpack_2_e2m1_norm_fast(p.y),       xv[4], b0);
+    b0 = fma(unpack_2_e2m1_norm_fast(p.y >> 8),  xv[5], b0);
+    b0 = fma(unpack_2_e2m1_norm_fast(p.y >> 16), xv[6], b0);
+    b0 = fma(unpack_2_e2m1_norm_fast(p.y >> 24), xv[7], b0);
+    f16vec2 scl_x16 = unpack_2_e4m3_scale_x16(scl_u16);
+    float acc = (float(b0.x) + float(b0.y)) * float(scl_x16.x);
+
+    f16vec2 b1 = f16vec2(float16_t(0.0));
+    b1 = fma(unpack_2_e2m1_norm_fast(p.z),       xv[8],  b1);
+    b1 = fma(unpack_2_e2m1_norm_fast(p.z >> 8),  xv[9],  b1);
+    b1 = fma(unpack_2_e2m1_norm_fast(p.z >> 16), xv[10], b1);
+    b1 = fma(unpack_2_e2m1_norm_fast(p.z >> 24), xv[11], b1);
+    b1 = fma(unpack_2_e2m1_norm_fast(p.w),       xv[12], b1);
+    b1 = fma(unpack_2_e2m1_norm_fast(p.w >> 8),  xv[13], b1);
+    b1 = fma(unpack_2_e2m1_norm_fast(p.w >> 16), xv[14], b1);
+    b1 = fma(unpack_2_e2m1_norm_fast(p.w >> 24), xv[15], b1);
+    return fma(float(b1.x) + float(b1.y), float(scl_x16.y), acc);
+}
+
+// Hoisted 2-token overflow-free NVFP4 dot: unpacks each e2m1 byte & e4m3 scale ONCE across xv0, xv1!
+vec2 dot32_pk_f16_norm_m2(uvec4 p, uint scl_u16, f16vec2 xv0[16], f16vec2 xv1[16]) {
+    f16vec2 a0 = f16vec2(float16_t(0.0)), b0 = f16vec2(float16_t(0.0));
+    f16vec2 w;
+    w = unpack_2_e2m1_norm_fast(p.x);       a0 = fma(w, xv0[0], a0); b0 = fma(w, xv1[0], b0);
+    w = unpack_2_e2m1_norm_fast(p.x >> 8);  a0 = fma(w, xv0[1], a0); b0 = fma(w, xv1[1], b0);
+    w = unpack_2_e2m1_norm_fast(p.x >> 16); a0 = fma(w, xv0[2], a0); b0 = fma(w, xv1[2], b0);
+    w = unpack_2_e2m1_norm_fast(p.x >> 24); a0 = fma(w, xv0[3], a0); b0 = fma(w, xv1[3], b0);
+    w = unpack_2_e2m1_norm_fast(p.y);       a0 = fma(w, xv0[4], a0); b0 = fma(w, xv1[4], b0);
+    w = unpack_2_e2m1_norm_fast(p.y >> 8);  a0 = fma(w, xv0[5], a0); b0 = fma(w, xv1[5], b0);
+    w = unpack_2_e2m1_norm_fast(p.y >> 16); a0 = fma(w, xv0[6], a0); b0 = fma(w, xv1[6], b0);
+    w = unpack_2_e2m1_norm_fast(p.y >> 24); a0 = fma(w, xv0[7], a0); b0 = fma(w, xv1[7], b0);
+    f16vec2 scl_x16 = unpack_2_e4m3_scale_x16(scl_u16);
+    float s0 = float(scl_x16.x);
+    float acc0 = (float(a0.x) + float(a0.y)) * s0;
+    float acc1 = (float(b0.x) + float(b0.y)) * s0;
+
+    a0 = f16vec2(float16_t(0.0)); b0 = f16vec2(float16_t(0.0));
+    w = unpack_2_e2m1_norm_fast(p.z);       a0 = fma(w, xv0[8],  a0); b0 = fma(w, xv1[8],  b0);
+    w = unpack_2_e2m1_norm_fast(p.z >> 8);  a0 = fma(w, xv0[9],  a0); b0 = fma(w, xv1[9],  b0);
+    w = unpack_2_e2m1_norm_fast(p.z >> 16); a0 = fma(w, xv0[10], a0); b0 = fma(w, xv1[10], b0);
+    w = unpack_2_e2m1_norm_fast(p.z >> 24); a0 = fma(w, xv0[11], a0); b0 = fma(w, xv1[11], b0);
+    w = unpack_2_e2m1_norm_fast(p.w);       a0 = fma(w, xv0[12], a0); b0 = fma(w, xv1[12], b0);
+    w = unpack_2_e2m1_norm_fast(p.w >> 8);  a0 = fma(w, xv0[13], a0); b0 = fma(w, xv1[13], b0);
+    w = unpack_2_e2m1_norm_fast(p.w >> 16); a0 = fma(w, xv0[14], a0); b0 = fma(w, xv1[14], b0);
+    w = unpack_2_e2m1_norm_fast(p.w >> 24); a0 = fma(w, xv0[15], a0); b0 = fma(w, xv1[15], b0);
+    float s1 = float(scl_x16.y);
+    return vec2(
+        fma(float(a0.x) + float(a0.y), s1, acc0),
+        fma(float(b0.x) + float(b0.y), s1, acc1)
+    );
+}
+
+// Hoisted 3-token overflow-free NVFP4 dot: reuses a0/b0/c0 across halves for <= 64 VGPR!
+vec3 dot32_pk_f16_norm_m3(uvec4 p, uint scl_u16, f16vec2 xv0[16], f16vec2 xv1[16], f16vec2 xv2[16]) {
+    f16vec2 a0 = f16vec2(float16_t(0.0)), b0 = f16vec2(float16_t(0.0)), c0 = f16vec2(float16_t(0.0));
+    f16vec2 w;
+    w = unpack_2_e2m1_norm_fast(p.x);       a0 = fma(w, xv0[0], a0); b0 = fma(w, xv1[0], b0); c0 = fma(w, xv2[0], c0);
+    w = unpack_2_e2m1_norm_fast(p.x >> 8);  a0 = fma(w, xv0[1], a0); b0 = fma(w, xv1[1], b0); c0 = fma(w, xv2[1], c0);
+    w = unpack_2_e2m1_norm_fast(p.x >> 16); a0 = fma(w, xv0[2], a0); b0 = fma(w, xv1[2], b0); c0 = fma(w, xv2[2], c0);
+    w = unpack_2_e2m1_norm_fast(p.x >> 24); a0 = fma(w, xv0[3], a0); b0 = fma(w, xv1[3], b0); c0 = fma(w, xv2[3], c0);
+    w = unpack_2_e2m1_norm_fast(p.y);       a0 = fma(w, xv0[4], a0); b0 = fma(w, xv1[4], b0); c0 = fma(w, xv2[4], c0);
+    w = unpack_2_e2m1_norm_fast(p.y >> 8);  a0 = fma(w, xv0[5], a0); b0 = fma(w, xv1[5], b0); c0 = fma(w, xv2[5], c0);
+    w = unpack_2_e2m1_norm_fast(p.y >> 16); a0 = fma(w, xv0[6], a0); b0 = fma(w, xv1[6], b0); c0 = fma(w, xv2[6], c0);
+    w = unpack_2_e2m1_norm_fast(p.y >> 24); a0 = fma(w, xv0[7], a0); b0 = fma(w, xv1[7], b0); c0 = fma(w, xv2[7], c0);
+    f16vec2 scl_x16 = unpack_2_e4m3_scale_x16(scl_u16);
+    float s0 = float(scl_x16.x);
+    float acc0 = (float(a0.x) + float(a0.y)) * s0;
+    float acc1 = (float(b0.x) + float(b0.y)) * s0;
+    float acc2 = (float(c0.x) + float(c0.y)) * s0;
+
+    a0 = f16vec2(float16_t(0.0)); b0 = f16vec2(float16_t(0.0)); c0 = f16vec2(float16_t(0.0));
+    w = unpack_2_e2m1_norm_fast(p.z);       a0 = fma(w, xv0[8],  a0); b0 = fma(w, xv1[8],  b0); c0 = fma(w, xv2[8],  c0);
+    w = unpack_2_e2m1_norm_fast(p.z >> 8);  a0 = fma(w, xv0[9],  a0); b0 = fma(w, xv1[9],  b0); c0 = fma(w, xv2[9],  c0);
+    w = unpack_2_e2m1_norm_fast(p.z >> 16); a0 = fma(w, xv0[10], a0); b0 = fma(w, xv1[10], b0); c0 = fma(w, xv2[10], c0);
+    w = unpack_2_e2m1_norm_fast(p.z >> 24); a0 = fma(w, xv0[11], a0); b0 = fma(w, xv1[11], b0); c0 = fma(w, xv2[11], c0);
+    w = unpack_2_e2m1_norm_fast(p.w);       a0 = fma(w, xv0[12], a0); b0 = fma(w, xv1[12], b0); c0 = fma(w, xv2[12], c0);
+    w = unpack_2_e2m1_norm_fast(p.w >> 8);  a0 = fma(w, xv0[13], a0); b0 = fma(w, xv1[13], b0); c0 = fma(w, xv2[13], c0);
+    w = unpack_2_e2m1_norm_fast(p.w >> 16); a0 = fma(w, xv0[14], a0); b0 = fma(w, xv1[14], b0); c0 = fma(w, xv2[14], c0);
+    w = unpack_2_e2m1_norm_fast(p.w >> 24); a0 = fma(w, xv0[15], a0); b0 = fma(w, xv1[15], b0); c0 = fma(w, xv2[15], c0);
+    float s1 = float(scl_x16.y);
+    return vec3(
+        fma(float(a0.x) + float(a0.y), s1, acc0),
+        fma(float(b0.x) + float(b0.y), s1, acc1),
+        fma(float(c0.x) + float(c0.y), s1, acc2)
+    );
+}
+
+// 16-element half-block hoisted 3-token NVFP4 dot (uses only 24 VGPRs for xv0..2!).
+vec3 dot16_pk_f16_fast_m3(uvec2 p, float scl_f32, f16vec2 xv0[8], f16vec2 xv1[8], f16vec2 xv2[8]) {
+    f16vec2 a0 = f16vec2(float16_t(0.0)), b0 = f16vec2(float16_t(0.0)), c0 = f16vec2(float16_t(0.0));
+    f16vec2 w;
+    w = unpack_2_e2m1_raw(p.x);       a0 = fma(w, xv0[0], a0); b0 = fma(w, xv1[0], b0); c0 = fma(w, xv2[0], c0);
+    w = unpack_2_e2m1_raw(p.x >> 8);  a0 = fma(w, xv0[1], a0); b0 = fma(w, xv1[1], b0); c0 = fma(w, xv2[1], c0);
+    w = unpack_2_e2m1_raw(p.x >> 16); a0 = fma(w, xv0[2], a0); b0 = fma(w, xv1[2], b0); c0 = fma(w, xv2[2], c0);
+    w = unpack_2_e2m1_raw(p.x >> 24); a0 = fma(w, xv0[3], a0); b0 = fma(w, xv1[3], b0); c0 = fma(w, xv2[3], c0);
+    w = unpack_2_e2m1_raw(p.y);       a0 = fma(w, xv0[4], a0); b0 = fma(w, xv1[4], b0); c0 = fma(w, xv2[4], c0);
+    w = unpack_2_e2m1_raw(p.y >> 8);  a0 = fma(w, xv0[5], a0); b0 = fma(w, xv1[5], b0); c0 = fma(w, xv2[5], c0);
+    w = unpack_2_e2m1_raw(p.y >> 16); a0 = fma(w, xv0[6], a0); b0 = fma(w, xv1[6], b0); c0 = fma(w, xv2[6], c0);
+    w = unpack_2_e2m1_raw(p.y >> 24); a0 = fma(w, xv0[7], a0); b0 = fma(w, xv1[7], b0); c0 = fma(w, xv2[7], c0);
+    float s16 = scl_f32 * 16.0;
+    return vec3(
+        (float(a0.x) + float(a0.y)) * s16,
+        (float(b0.x) + float(b0.y)) * s16,
+        (float(c0.x) + float(c0.y)) * s16
+    );
+}
+
+// 16-element half-block hoisted 4-token NVFP4 dot (uses 32 VGPRs for xv0..3 -> <= 80 VGPR, 0 spills).
+vec4 dot16_pk_f16_fast_m4(uvec2 p, float scl_f32, f16vec2 xv0[8], f16vec2 xv1[8], f16vec2 xv2[8], f16vec2 xv3[8]) {
+    f16vec2 a0 = f16vec2(float16_t(0.0)), b0 = f16vec2(float16_t(0.0));
+    f16vec2 c0 = f16vec2(float16_t(0.0)), d0 = f16vec2(float16_t(0.0));
+    f16vec2 w;
+    w = unpack_2_e2m1_raw(p.x);       a0 = fma(w, xv0[0], a0); b0 = fma(w, xv1[0], b0); c0 = fma(w, xv2[0], c0); d0 = fma(w, xv3[0], d0);
+    w = unpack_2_e2m1_raw(p.x >> 8);  a0 = fma(w, xv0[1], a0); b0 = fma(w, xv1[1], b0); c0 = fma(w, xv2[1], c0); d0 = fma(w, xv3[1], d0);
+    w = unpack_2_e2m1_raw(p.x >> 16); a0 = fma(w, xv0[2], a0); b0 = fma(w, xv1[2], b0); c0 = fma(w, xv2[2], c0); d0 = fma(w, xv3[2], d0);
+    w = unpack_2_e2m1_raw(p.x >> 24); a0 = fma(w, xv0[3], a0); b0 = fma(w, xv1[3], b0); c0 = fma(w, xv2[3], c0); d0 = fma(w, xv3[3], d0);
+    w = unpack_2_e2m1_raw(p.y);       a0 = fma(w, xv0[4], a0); b0 = fma(w, xv1[4], b0); c0 = fma(w, xv2[4], c0); d0 = fma(w, xv3[4], d0);
+    w = unpack_2_e2m1_raw(p.y >> 8);  a0 = fma(w, xv0[5], a0); b0 = fma(w, xv1[5], b0); c0 = fma(w, xv2[5], c0); d0 = fma(w, xv3[5], d0);
+    w = unpack_2_e2m1_raw(p.y >> 16); a0 = fma(w, xv0[6], a0); b0 = fma(w, xv1[6], b0); c0 = fma(w, xv2[6], c0); d0 = fma(w, xv3[6], d0);
+    w = unpack_2_e2m1_raw(p.y >> 24); a0 = fma(w, xv0[7], a0); b0 = fma(w, xv1[7], b0); c0 = fma(w, xv2[7], c0); d0 = fma(w, xv3[7], d0);
+    float s16 = scl_f32 * 16.0;
+    return vec4(
+        (float(a0.x) + float(a0.y)) * s16,
+        (float(b0.x) + float(b0.y)) * s16,
+        (float(c0.x) + float(c0.y)) * s16,
+        (float(d0.x) + float(d0.y)) * s16
+    );
+}
+
 #endif

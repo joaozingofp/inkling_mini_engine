@@ -1,0 +1,176 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// ============================================================================
+// Phase 2A — Slice 4B: Wave32 FP16/FP32 WMMA Batched GEMM
+// Y[M, N] = X[M, K] @ W[N, K]^T
+// Used for small PINNED_STATIC FP16/FP32 projections:
+//   - MoE Router:         [N=256, K=2048] FP16
+//   - Shared Expert Gate: [N=1,   K=2048] FP32 (W_IS_FP32)
+//   - GDN in_proj_a/b:    [N=32,  K=2048] FP16
+//
+// Grid: (ceil(N / 32), ceil(M / 64), 1), WG = (128, 1, 1) (4 Wave32s).
+// Tile: 64x32 output (2x2 warp grid: 32 rows x 16 cols = 2x1 16x16 coopmat/wave).
+// K_tile = 32, STRIDE_U32 = 18 (bank-conflict-free).
+// LDS: A_lds (4,608 B, aliased for epilogue E_lds) + B_lds (2,304 B) = 6,912 B (6.75 KiB).
+// ============================================================================
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4RO { uvec4 data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO  { vec4  data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer          F32RW   { float data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  buffer          F16RW   { float16_t data[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t y_addr;
+    uint     m_dim;
+    uint     n_dim;
+    uint     k_dim;
+    uint     flags;
+} pc;
+
+const uint FLAG_X_IS_FP32   = 1u << 0;
+const uint FLAG_W_IS_FP32   = 1u << 1;
+const uint FLAG_OUT_IS_FP16 = 1u << 2;
+
+#define TILE_M 64u
+#define TILE_N 32u
+#define TILE_K 32u
+#define STRIDE_U32 18u
+
+shared uint A_lds[TILE_M * STRIDE_U32]; // 4,608 B (aliased for E_lds after K-loop!)
+shared uint B_lds[TILE_N * STRIDE_U32]; // 2,304 B (total LDS = 6,912 B = 6.75 KiB)
+
+uvec4 load_8_as_f16_uvec4(uint64_t addr, uint row, bool valid, uint k0_elem, uint c4, bool is_f32) {
+    if (!valid) return uvec4(0u);
+    if (is_f32) {
+        Vec4RO b32 = Vec4RO(addr);
+        uint base4 = (row * pc.k_dim + k0_elem) >> 2u;
+        vec4 v0 = b32.data[base4 + c4 * 2u + 0u];
+        vec4 v1 = b32.data[base4 + c4 * 2u + 1u];
+        return uvec4(
+            packFloat2x16(f16vec2(float16_t(v0.x), float16_t(v0.y))),
+            packFloat2x16(f16vec2(float16_t(v0.z), float16_t(v0.w))),
+            packFloat2x16(f16vec2(float16_t(v1.x), float16_t(v1.y))),
+            packFloat2x16(f16vec2(float16_t(v1.z), float16_t(v1.w)))
+        );
+    }
+    Uvec4RO b16 = Uvec4RO(addr);
+    return b16.data[row * (pc.k_dim >> 3u) + (k0_elem >> 3u) + c4];
+}
+
+void store_subtile(uint e_base, uint lane, uint m_base, uint n_base, bool out_f16) {
+    subgroupMemoryBarrierShared();
+    F32RW y32 = F32RW(pc.y_addr);
+    F16RW y16 = F16RW(pc.y_addr);
+    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane + e * 32u;
+        uint gm  = m_base + (idx >> 4u);
+        uint gn  = n_base + (idx & 15u);
+        if (gm < pc.m_dim && gn < pc.n_dim) {
+            float val = uintBitsToFloat(A_lds[e_base + idx]);
+            uint y_idx = gm * pc.n_dim + gn;
+            if (out_f16) {
+                y16.data[y_idx] = float16_t(val);
+            } else {
+                y32.data[y_idx] = val;
+            }
+        }
+    }
+    subgroupMemoryBarrierShared();
+}
+
+void main() {
+    uint tile_n  = gl_WorkGroupID.x;
+    uint tile_m  = gl_WorkGroupID.y;
+    uint tid     = gl_LocalInvocationID.x;
+    uint wave_id = tid >> 5u; // 0..3
+    uint lane    = tid & 31u;
+    uint wm      = wave_id >> 1u; // 0..1 (32 rows each)
+    uint wn      = wave_id & 1u;  // 0..1 (16 cols each)
+
+    uint m_wg   = tile_m * TILE_M;
+    uint n_wg   = tile_n * TILE_N;
+    uint m_wave = m_wg + wm * 32u;
+    uint n_wave = n_wg + wn * 16u;
+
+    bool x_f32   = (pc.flags & FLAG_X_IS_FP32)   != 0u;
+    bool w_f32   = (pc.flags & FLAG_W_IS_FP32)   != 0u;
+    bool out_f16 = (pc.flags & FLAG_OUT_IS_FP16) != 0u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // A staging: 128 threads x 2 rows x 8 elems = 64 x 32 elems
+    uint a_r0 = tid >> 2u;
+    uint a_r1 = a_r0 + 32u;
+    uint a_c4 = tid & 3u;
+    uint gm0  = m_wg + a_r0;
+    uint gm1  = m_wg + a_r1;
+    bool va0  = (gm0 < pc.m_dim);
+    bool va1  = (gm1 < pc.m_dim);
+
+    // B staging: 128 threads x 1 row x 8 elems = 32 x 32 elems
+    uint b_r  = tid >> 2u;
+    uint b_c4 = tid & 3u;
+    uint gn   = n_wg + b_r;
+    bool vb   = (gn < pc.n_dim);
+
+    for (uint k0 = 0u; k0 < pc.k_dim; k0 += TILE_K) {
+        uvec4 xv0 = load_8_as_f16_uvec4(pc.x_addr, gm0, va0, k0, a_c4, x_f32);
+        uvec4 xv1 = load_8_as_f16_uvec4(pc.x_addr, gm1, va1, k0, a_c4, x_f32);
+        uint dst_a0 = a_r0 * STRIDE_U32 + a_c4 * 4u;
+        uint dst_a1 = a_r1 * STRIDE_U32 + a_c4 * 4u;
+        A_lds[dst_a0 + 0u] = xv0.x; A_lds[dst_a0 + 1u] = xv0.y;
+        A_lds[dst_a0 + 2u] = xv0.z; A_lds[dst_a0 + 3u] = xv0.w;
+        A_lds[dst_a1 + 0u] = xv1.x; A_lds[dst_a1 + 1u] = xv1.y;
+        A_lds[dst_a1 + 2u] = xv1.z; A_lds[dst_a1 + 3u] = xv1.w;
+
+        uvec4 wv = load_8_as_f16_uvec4(pc.w_addr, gn, vb, k0, b_c4, w_f32);
+        uint dst_b = b_r * STRIDE_U32 + b_c4 * 4u;
+        B_lds[dst_b + 0u] = wv.x; B_lds[dst_b + 1u] = wv.y;
+        B_lds[dst_b + 2u] = wv.z; B_lds[dst_b + 3u] = wv.w;
+
+        barrier();
+
+        [[unroll]] for (uint kk = 0u; kk < 2u; ++kk) {
+            uint k_u32 = kk * 8u;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+
+            coopMatLoad(a0, A_lds, (wm * 32u +  0u) * STRIDE_U32 + k_u32, STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, A_lds, (wm * 32u + 16u) * STRIDE_U32 + k_u32, STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, B_lds, (wn * 16u +  0u) * STRIDE_U32 + k_u32, STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+
+            acc0 = coopMatMulAdd(a0, b0, acc0);
+            acc1 = coopMatMulAdd(a1, b0, acc1);
+        }
+
+        barrier();
+    }
+
+    if (m_wave + 32u <= pc.m_dim && n_wave + 16u <= pc.n_dim && !out_f16) {
+        F32RW y32 = F32RW(pc.y_addr);
+        coopMatStore(acc0, y32.data, (m_wave +  0u) * pc.n_dim + n_wave, pc.n_dim, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc1, y32.data, (m_wave + 16u) * pc.n_dim + n_wave, pc.n_dim, gl_CooperativeMatrixLayoutRowMajor);
+    } else {
+        uint e_base = wave_id * 256u;
+        coopMatStore(acc0, A_lds, e_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        store_subtile(e_base, lane, m_wave +  0u, n_wave, out_f16);
+        coopMatStore(acc1, A_lds, e_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        store_subtile(e_base, lane, m_wave + 16u, n_wave, out_f16);
+    }
+}

@@ -23,6 +23,7 @@
 #include "io/q4k_reader.h"
 #include "io/uring_pool.h"
 #include "runtime/ert_table.h"
+#include "runtime/prefill_orchestrator.h"
 #include "runtime/preflight.h"
 #include "runtime/promo_prefetch.h"
 #include "runtime/rebar_mailbox.h"
@@ -61,10 +62,18 @@ struct DecodeSchedulerInitParams {
     bool           unpin_cold_exit_boundary_to_ram4p5 = true;
     bool           enable_headless_lfu_promo          = false;
     uint32_t       lfu_promo_cadence                  = 16u;
+    uint32_t       lfu_max_swaps                      = 4u;
+    uint32_t       lfu_age_period                     = 128u;
     bool           allow_nvme_promo_headless          = false;
     // Milestone 1G Slice 1: opt-in vpmaddubsw (Q8_0_BLK16) CPU MoE activations for MC in 1..3
     // (default false preserves 0-ULP identity for all legacy 1A..1F suites)
     bool           cpu_moe_int8_act                   = false;
+    // Slice 4A / Slice 6: Elastic bidirectional VRAM arena, prefill-guided warmup & draft-only lm_head shortlist
+    bool           elastic_vram                       = true;
+    bool           enable_prefill_warmup              = true;
+    uint32_t       draft_shortlist_k                  = 49152u;
+    // Slice 7C: opt-in FP16 gdn_o path for gdn_out_proj_q8 (default false; gated on zero KLD)
+    bool           gdn_o_fp16                         = false;
 };
 using Q4DecodeInitParams = DecodeSchedulerInitParams;
 
@@ -87,11 +96,12 @@ struct DecodeStepOutput {
 };
 
 struct KernelProfileResult {
-    uint32_t active_m         = 1u;
-    uint32_t total_dispatches = 0u;
-    double   cb_gpu_ms        = 0.0;
-    double   gpu_spin_ms      = 0.0;
-    double   pure_gpu_ms      = 0.0;
+    uint32_t active_m            = 1u;
+    uint32_t total_dispatches    = 0u;
+    uint32_t unique_vram_experts = 0u; // Sum of unique VRAM experts dispatched across all 40 layers
+    double   cb_gpu_ms           = 0.0;
+    double   gpu_spin_ms         = 0.0;
+    double   pure_gpu_ms         = 0.0;
     std::array<double, static_cast<size_t>(Q4KernelBucket::COUNT)>   bucket_ms{};
     std::array<uint32_t, static_cast<size_t>(Q4KernelBucket::COUNT)> bucket_count{};
 };
@@ -127,6 +137,17 @@ public:
 
     uint32_t seq_len() const noexcept { return seq_len_; }
     uint32_t gdn_state_buf_idx() const noexcept { return gdn_state_buf_idx_; }
+    // Slice 4A: Draft-only shortlist accessors (0 = full vocab)
+    uint32_t        draft_shortlist_k() const noexcept { return draft_shortlist_k_; }
+    const uint32_t* draft_shortlist_ids() const noexcept {
+        return (draft_shortlist_k_ > 0u && !draft_shortlist_ids_.empty())
+                   ? draft_shortlist_ids_.data()
+                   : nullptr;
+    }
+    VkDeviceAddress draft_shortlist_bda() const noexcept { return draft_shortlist_bda_; }
+    // Slice 4A: Elastic VRAM shadow slots accessors & explicit watermark advance (also called automatically)
+    uint32_t elastic_vram_slot_count() const noexcept { return elastic_active_count_; }
+    Q4Status ensure_kv_capacity(uint32_t target_seq_len, std::string* err = nullptr);
     const std::vector<uint32_t>& token_history() const noexcept { return token_history_; }
     void flip_state_buf_idx() noexcept { gdn_state_buf_idx_ ^= 1u; }
     void set_seq_len(uint32_t new_len) noexcept {
@@ -147,7 +168,18 @@ public:
                          uint32_t active_m,
                          DecodeStepOutput* out,
                          bool auto_commit_state = true,
-                         std::string* err = nullptr);
+                         std::string* err = nullptr,
+                         bool copy_logits_to_host = false);
+
+    // Phase 2A Slice 3: 40-layer chunked prefill (B_chunk <= 2,048, B_sub = 256, transient VRAM tail
+    // borrow/restore, double-buffered cold MoE streaming). For `count <= 16`, bypasses borrow/restore
+    // and delegates directly to step_decode(M=1).
+    Q4Status prefill_tokens(const uint32_t* token_ids,
+                            uint32_t count,
+                            PrefillStats* out_stats = nullptr,
+                            std::string* err = nullptr);
+
+    const PrefillOrchestrator& prefill_orchestrator() const noexcept { return prefill_orch_; }
 
     // Opt-in single-step non-static CB kernel-family GPU profiler (zero overhead when unused).
     Q4Status profile_decode_step(const uint32_t* token_ids,
@@ -155,6 +187,11 @@ public:
                                  KernelProfileResult* out,
                                  bool auto_commit_state = false,
                                  std::string* err = nullptr);
+
+    // Slice 8C: Persistent warm ERT heat snapshot (~20.6 KiB, magic + model_sha256 + CRC32C).
+    // Saves learned L2..L39 4.5-bpw heat on exit; reloads and warms elastic_vram on next boot.
+    Q4Status save_ert_state(const std::string& path, std::string* err = nullptr) const;
+    Q4Status load_ert_state(const std::string& path, uint32_t* out_warmed = nullptr, std::string* err = nullptr);
 
     // Executes one 1-layer QSA MTP draft step (layer 40) from `draft_token_id` + hidden state.
     // `draft_step_idx == 0` reads `anchor_slot` (a-1) from main X_40/h_final; `draft_step_idx >= 1`
@@ -164,7 +201,8 @@ public:
                                 Q4LmHeadOut* out_lm,
                                 std::string* err = nullptr,
                                 uint32_t draft_step_idx = 0u,
-                                uint32_t anchor_slot = 0u);
+                                uint32_t anchor_slot = 0u,
+                                bool copy_logits_to_host = false);
 
     // Live sysfs GPU DPM clock/power-level query (pp_dpm_sclk, pp_dpm_mclk, power_dpm_force_performance_level).
     static GpuDpmStatus query_gpu_dpm_status(const std::string& drm_card_path = "/sys/class/drm/card1/device");
@@ -179,6 +217,11 @@ public:
 
     // Reads back full [M, vocab_size] FP32 logits from the most recent step_decode().
     Q4Status read_last_logits(uint32_t m_idx, std::vector<float>* out_logits, std::string* err = nullptr) const;
+
+    // Zero-fence pointer into persistent HOST_CACHED MemType[5] staging buffer when the most
+    // recent step_decode() or run_mtp_draft_step() ran with copy_logits_to_host == true.
+    // Returns nullptr if logits were not piggybacked or m_idx is out of range.
+    const float* mapped_last_logits(uint32_t m_idx) const noexcept;
 
     // Reads back committed GDN S_state (60 MiB), GDN conv1d (3.75 MiB), PLE conv1d (288 KiB),
     // or 11L QSA tail (24 KiB) for 0-ULP rollback & .kvc v2 memcmp parity verification.
@@ -226,8 +269,13 @@ public:
     // Resets accumulated telemetry counters/averages (for post-warmup steady-state sweeps).
     void reset_telemetry() noexcept;
 
-    // Accumulates per-round MTP phase timings (draft/verify/rollback) into telemetry_.
-    void record_mtp_round_timing(double draft_ms, double verify_ms, double rollback_ms) noexcept;
+    // Accumulates per-round MTP phase timings (draft/verify/rollback) and true accepted token counts
+    // into telemetry_, updating effective decode_tok_s, avg_round_ms, and tokens_generated.
+    void record_mtp_round_timing(double draft_ms,
+                                 double verify_ms,
+                                 double rollback_ms,
+                                 uint32_t accepted_count = 0u,
+                                 uint32_t verified_m = 0u) noexcept;
 
 private:
     struct VramBuf {
@@ -247,6 +295,12 @@ private:
     Q4Status allocate_runtime_state_and_scratch(std::string* err);
     Q4Status load_experts_into_vram_and_ram(const DecodeSchedulerInitParams& params, std::string* err);
     Q4Status sync_ert_to_gpu(std::string* err);
+    Q4Status apply_prefill_elastic_warmup(const uint32_t* prompt_expert_hits,
+                                          std::string* err,
+                                          uint32_t max_upload = 256u,
+                                          uint32_t* out_uploaded = nullptr,
+                                          bool force_when_disabled = false,
+                                          uint32_t min_hits = 1u);
 
     Q4Status submit_cb_and_serve_rebar(VkCommandBuffer cmd,
                                        bool run_engram_async,
@@ -273,6 +327,7 @@ private:
     bool                initialized_           = false;
     bool                force_uniform_4p5_cpu_ = false;
     bool                cpu_moe_int8_act_      = false;
+    bool                enable_prefill_warmup_ = true;
     bool                mtp_used_since_reset_  = false;
     Q4DecodeConfig      cfg_{};
     Q4DecodeTelemetry   telemetry_{};
@@ -323,15 +378,54 @@ private:
     uint64_t off_lm_logits_        = 0ULL;
     uint64_t off_kv_page_table_    = 0ULL;
     uint64_t off_idx_page_table_   = 0ULL;
+    uint64_t off_x_stream_         = 0ULL;
+    uint64_t off_draft_shortlist_  = 0ULL;
+
+    // Slice 4A: Elastic bidirectional VRAM shadow slots (NVFP4_4_5BPW only, always RAM-backed)
+    struct ElasticSlotInfo {
+        uint16_t layer_id      = 0u;
+        uint16_t expert_id     = 0u;
+        uint32_t vram_slot     = kErtInvalidVramSlot;
+        uint32_t ram_slot      = kErtInvalidRamSlot;
+        void*    ram_ptr       = nullptr;
+        bool     is_bnd        = false;
+        bool     active        = false;
+    };
+    std::vector<ElasticSlotInfo> elastic_slots_;
+    uint32_t                     elastic_active_count_       = 0u;
+    bool                         unpin_exit_bnd_cached_      = false;
+    Q4Status repopulate_elastic_slots_for_seq_len(uint32_t target_seq_len, std::string* err = nullptr);
+
+    // Slice 4A: Prompt-adaptive draft-only lm_head shortlist (192 KiB VRAM + 192 KiB host mirror)
+    static constexpr uint32_t kDraftShortlistMaxK         = 49152u;
+    static constexpr uint32_t kDraftShortlistBaseFreq     = 48000u;
+    static constexpr uint32_t kDraftShortlistSpecialStart = 248044u;
+    static constexpr uint32_t kDraftShortlistSpecialCount = 64u;
+    uint32_t              draft_shortlist_k_          = 0u;
+    VkDeviceAddress       draft_shortlist_bda_        = 0ULL;
+    std::vector<uint32_t> draft_shortlist_ids_;
+    std::vector<uint8_t>  draft_shortlist_bitmap_; // (kVocabSize + 7) / 8 = 31 KiB, 0 heap allocs in hot path
+    uint32_t              draft_shortlist_dyn_start_  = 0u;
+    uint32_t              draft_shortlist_dyn_cursor_ = 0u;
+    bool                  draft_shortlist_dirty_      = false;
+    bool                  gdn_o_fp16_                 = false;
+    void     init_draft_shortlist() noexcept;
+    void     note_shortlist_tokens(const uint32_t* toks, uint32_t count) noexcept;
+    Q4Status sync_draft_shortlist_if_dirty(std::string* err = nullptr);
+
+    PrefillOrchestrator prefill_orch_{};
+    std::string         shader_dir_;
+    std::string         isa_dump_dir_;
 
     Q4ModelWeightBdas   weights_{};
     Q4DecodeRuntimeBdas rt_bdas_{};
 
     VkCommandBuffer cmd_                = VK_NULL_HANDLE;
     struct StaticCbSlot {
-        VkCommandBuffer cb         = VK_NULL_HANDLE;
-        uint32_t        dispatches = 0u;
-        bool            recorded   = false;
+        VkCommandBuffer cb                  = VK_NULL_HANDLE;
+        uint32_t        dispatches          = 0u;
+        bool            recorded            = false;
+        bool            copy_logits_to_host = false;
     };
     StaticCbSlot    cb_headless_m1_[kStaticCbPingPongCount]{};
     StaticCbSlot    cb_headless_verify_[kStaticCbVerifyMCount][kStaticCbPingPongCount]{};
@@ -345,7 +439,14 @@ private:
                                        const Q4CbRecordParams& rp,
                                        bool record_gpu_timestamps,
                                        double* out_cb_record_ms,
-                                       uint32_t* out_dispatches);
+                                       uint32_t* out_dispatches,
+                                       bool copy_logits_to_host = false,
+                                       uint32_t copy_logits_m = 0u);
+    void invalidate_piggybacked_logits(uint32_t active_m) noexcept;
+
+    bool     staging_host_coherent_     = false;
+    bool     ert_state_loaded_          = false;
+    uint32_t last_logits_piggybacked_m_ = 0u;
 
     // Pre-allocated per-worker 4 KiB-aligned bounce slots for parallel honest LOC_DISK_ONLY / uniform-4.5 evaluation
     static constexpr uint32_t kDiskBounceWorkers = 5u;

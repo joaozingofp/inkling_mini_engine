@@ -224,63 +224,49 @@ void run_section1_unit_parity(WorkerPool& pool,
     for (int fmt = 0; fmt < 2; ++fmt) {
         const char* name = (fmt == 0) ? "NVFP4_4_5BPW" : "Q3_SYM_E4M3 ";
         for (int M = 1; M <= 4; ++M) {
-            if (M <= 3) {
-                alignas(64) float g_fp32[4 * kMoeInterDim]{};
-                alignas(64) float g_i8[4 * kMoeInterDim]{};
-                if (fmt == 0) {
-                    avx2_nvfp4_gemv_rows(nv.gate_nib, nv.gate_scl, nv.meta_tail.tensor_scale[0],
-                                         x_int, M, static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim), g_fp32);
-                    avx2_nvfp4_gemv_rows_i8(nv.gate_nib, nv.gate_scl, nv.meta_tail.tensor_scale[0],
-                                            &x_int_q8.q[0][0], &x_int_q8.s[0][0], M,
-                                            static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim), g_i8);
-                } else {
-                    avx2_cold3p5_gemv_rows(q3.gate_qlo, q3.gate_qhi, q3.gate_scl, q3.meta_tail.tensor_scale[0],
-                                           x_int, M, static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim), g_fp32);
-                    avx2_cold3p5_gemv_rows_i8(q3.gate_qlo, q3.gate_qhi, q3.gate_scl, q3.meta_tail.tensor_scale[0],
-                                              &x_int_q8.q[0][0], &x_int_q8.s[0][0], M,
-                                              static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim), g_i8);
-                }
-                const AccMetrics ex = compare_vectors(g_fp32, g_i8, M * static_cast<int>(kMoeInterDim));
-                Q4_EXPECT_MSG(ex.nans == 0, "%s M=%d exact-int had %d NaNs", name, M, ex.nans);
-                Q4_EXPECT_MSG(ex.cos >= 0.9999995, "%s M=%d exact-int cos=%.8f < 1.0", name, M, ex.cos);
-                Q4_EXPECT_MSG(ex.maxd <= 1e-4, "%s M=%d exact-int max_diff=%.3e > 1e-4", name, M, ex.maxd);
-
-                // Realistic SwiGLU expert parity (5-core cooperative)
-                if (fmt == 0) {
-                    avx2_nvfp4_expert_swiglu(pool, nv, x_real, M, mid_fp32, y_fp32);
-                    avx2_nvfp4_expert_swiglu_i8(pool, nv, x_real, x_real_q8, M, &scratch, y_i8);
-                } else {
-                    avx2_cold3p5_expert_swiglu(pool, q3, x_real, M, mid_fp32, y_fp32);
-                    avx2_cold3p5_expert_swiglu_i8(pool, q3, x_real, x_real_q8, M, &scratch, y_i8);
-                }
-                const AccMetrics sw = compare_vectors(y_fp32, y_i8, M * static_cast<int>(kHiddenDim));
-                Q4_EXPECT_MSG(sw.nans == 0, "%s M=%d SwiGLU had %d NaNs", name, M, sw.nans);
-                Q4_EXPECT_MSG(sw.cos >= 0.9998, "%s M=%d SwiGLU cos=%.6f < 0.9998", name, M, sw.cos);
-                Q4_EXPECT_MSG(sw.rrmse <= 0.02, "%s M=%d SwiGLU rrmse=%.5f > 0.02", name, M, sw.rrmse);
-                std::printf("  %s M=%d | Exact-Int: cos=%.7f max_diff=%.3e nan=%d | SwiGLU: cos=%.6f rrmse=%.5f nan=%d [PASS]\n",
-                            name, M, ex.cos, ex.maxd, ex.nans, sw.cos, sw.rrmse, sw.nans);
+            alignas(64) float g_fp32[4 * kMoeInterDim]{};
+            alignas(64) float g_i8[4 * kMoeInterDim]{};
+            if (fmt == 0) {
+                avx2_nvfp4_gemv_rows(nv.gate_nib, nv.gate_scl, nv.meta_tail.tensor_scale[0],
+                                     x_int, M, static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim), g_fp32);
+                avx2_nvfp4_gemv_rows_i8(nv.gate_nib, nv.gate_scl, nv.meta_tail.tensor_scale[0],
+                                        &x_int_q8.q[0][0], &x_int_q8.s[0][0], M,
+                                        static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim), g_i8);
             } else {
-                // M == 4 MUST fall back to FP32 with 0-ULP memcmp == 0!
-                if (fmt == 0) {
-                    avx2_nvfp4_expert_swiglu(pool, nv, x_real, 4, mid_fp32, y_fp32);
-                    avx2_nvfp4_expert_swiglu_i8(pool, nv, x_real, x_real_q8, 4, &scratch, y_i8);
-                } else {
-                    avx2_cold3p5_expert_swiglu(pool, q3, x_real, 4, mid_fp32, y_fp32);
-                    avx2_cold3p5_expert_swiglu_i8(pool, q3, x_real, x_real_q8, 4, &scratch, y_i8);
-                }
-                const int cmp_rc = std::memcmp(y_fp32, y_i8, 4 * kHiddenDim * sizeof(float));
-                Q4_EXPECT_MSG(cmp_rc == 0, "%s M=4 fallback NOT 0-ULP exact (memcmp=%d)", name, cmp_rc);
-                std::printf("  %s M=4 | FP32 Fallback Parity: memcmp==0 [PASS]\n", name);
+                avx2_cold3p5_gemv_rows(q3.gate_qlo, q3.gate_qhi, q3.gate_scl, q3.meta_tail.tensor_scale[0],
+                                       x_int, M, static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim), g_fp32);
+                avx2_cold3p5_gemv_rows_i8(q3.gate_qlo, q3.gate_qhi, q3.gate_scl, q3.meta_tail.tensor_scale[0],
+                                          &x_int_q8.q[0][0], &x_int_q8.s[0][0], M,
+                                          static_cast<int>(kMoeInterDim), static_cast<int>(kHiddenDim), g_i8);
             }
+            const AccMetrics ex = compare_vectors(g_fp32, g_i8, M * static_cast<int>(kMoeInterDim));
+            Q4_EXPECT_MSG(ex.nans == 0, "%s M=%d exact-int had %d NaNs", name, M, ex.nans);
+            Q4_EXPECT_MSG(ex.cos >= 0.9999995, "%s M=%d exact-int cos=%.8f < 1.0", name, M, ex.cos);
+            Q4_EXPECT_MSG(ex.maxd <= 1e-4, "%s M=%d exact-int max_diff=%.3e > 1e-4", name, M, ex.maxd);
+
+            // Realistic SwiGLU expert parity (5-core cooperative)
+            if (fmt == 0) {
+                avx2_nvfp4_expert_swiglu(pool, nv, x_real, M, mid_fp32, y_fp32);
+                avx2_nvfp4_expert_swiglu_i8(pool, nv, x_real, x_real_q8, M, &scratch, y_i8);
+            } else {
+                avx2_cold3p5_expert_swiglu(pool, q3, x_real, M, mid_fp32, y_fp32);
+                avx2_cold3p5_expert_swiglu_i8(pool, q3, x_real, x_real_q8, M, &scratch, y_i8);
+            }
+            const AccMetrics sw = compare_vectors(y_fp32, y_i8, M * static_cast<int>(kHiddenDim));
+            Q4_EXPECT_MSG(sw.nans == 0, "%s M=%d SwiGLU had %d NaNs", name, M, sw.nans);
+            Q4_EXPECT_MSG(sw.cos >= 0.9998, "%s M=%d SwiGLU cos=%.6f < 0.9998", name, M, sw.cos);
+            Q4_EXPECT_MSG(sw.rrmse <= 0.02, "%s M=%d SwiGLU rrmse=%.5f > 0.02", name, M, sw.rrmse);
+            std::printf("  %s M=%d | Exact-Int: cos=%.7f max_diff=%.3e nan=%d | SwiGLU: cos=%.6f rrmse=%.5f nan=%d [PASS]\n",
+                        name, M, ex.cos, ex.maxd, ex.nans, sw.cos, sw.rrmse, sw.nans);
         }
     }
 
-    // Cross-batch 0-ULP parity (MC=1 vs MC=2 vs MC=3) across ALL 7 non-empty token_mask subsets
-    // (0b001..0b111), including extreme outlier channels that drive large post-SiLU mid values.
+    // Cross-batch 0-ULP parity (MC=1..4) across ALL 15 non-empty 4-bit token_mask subsets
+    // (0b0001..0b1111), including extreme outlier channels that drive large post-SiLU mid values.
     {
-        alignas(64) float x_out[3 * kHiddenDim]{};
+        alignas(64) float x_out[4 * kHiddenDim]{};
         Q8ActHiddenBuf    x_out_q8{};
-        for (int m = 0; m < 3; ++m) {
+        for (int m = 0; m < 4; ++m) {
             for (int i = 0; i < static_cast<int>(kHiddenDim); ++i) {
                 float v = rng.gauss() * 0.6f;
                 if (i % 64 == m * 17) v *= 45.0f; // extreme outlier channel
@@ -293,9 +279,9 @@ void run_section1_unit_parity(WorkerPool& pool,
 
         for (int fmt = 0; fmt < 2; ++fmt) {
             const char* name = (fmt == 0) ? "NVFP4_4_5BPW" : "Q3_SYM_E4M3 ";
-            // Compute MC=1 reference independently for each token t in {0, 1, 2}
-            alignas(64) float ref_mc1[3][kHiddenDim]{};
-            for (int t = 0; t < 3; ++t) {
+            // Compute MC=1 reference independently for each token t in {0, 1, 2, 3}
+            alignas(64) float ref_mc1[4][kHiddenDim]{};
+            for (int t = 0; t < 4; ++t) {
                 const int8_t* xq1[4] = {x_out_q8.q[t], x_out_q8.q[t], x_out_q8.q[t], x_out_q8.q[t]};
                 const float*  xs1[4] = {x_out_q8.s[t], x_out_q8.s[t], x_out_q8.s[t], x_out_q8.s[t]};
                 if (fmt == 0) {
@@ -305,31 +291,38 @@ void run_section1_unit_parity(WorkerPool& pool,
                 }
             }
 
-            // Verify every non-empty subset mask in 0b001..0b111 matches ref_mc1 bit-for-bit (0-ULP)
-            for (uint32_t mask = 1u; mask <= 7u; ++mask) {
-                int toks[3]{};
+            // Verify every non-empty subset mask in 0b0001..0b1111 matches ref_mc1 bit-for-bit (0-ULP)
+            for (uint32_t mask = 1u; mask <= 15u; ++mask) {
+                int toks[4]{};
                 int mc = 0;
-                for (int t = 0; t < 3; ++t) {
+                for (int t = 0; t < 4; ++t) {
                     if ((mask >> t) & 1u) toks[mc++] = t;
                 }
                 const int8_t* xqm[4] = {
                     x_out_q8.q[toks[0]],
                     x_out_q8.q[toks[mc > 1 ? 1 : 0]],
                     x_out_q8.q[toks[mc > 2 ? 2 : 0]],
-                    x_out_q8.q[toks[0]],
+                    x_out_q8.q[toks[mc > 3 ? 3 : 0]],
                 };
                 const float* xsm[4] = {
                     x_out_q8.s[toks[0]],
                     x_out_q8.s[toks[mc > 1 ? 1 : 0]],
                     x_out_q8.s[toks[mc > 2 ? 2 : 0]],
-                    x_out_q8.s[toks[0]],
+                    x_out_q8.s[toks[mc > 3 ? 3 : 0]],
                 };
-                alignas(64) float y_sub[3 * kHiddenDim]{};
+                alignas(64) float y_sub[4 * kHiddenDim]{};
+                alignas(64) float y_sub_6c[4 * kHiddenDim]{};
                 if (fmt == 0) {
-                    avx2_nvfp4_expert_swiglu_i8(pool, nv, nullptr, xqm, xsm, mc, &scratch, y_sub);
+                    avx2_nvfp4_expert_swiglu_i8(pool, nv, nullptr, xqm, xsm, mc, &scratch, y_sub, false);
+                    avx2_nvfp4_expert_swiglu_i8(pool, nv, nullptr, xqm, xsm, mc, &scratch, y_sub_6c, true);
                 } else {
-                    avx2_cold3p5_expert_swiglu_i8(pool, q3, nullptr, xqm, xsm, mc, &scratch, y_sub);
+                    avx2_cold3p5_expert_swiglu_i8(pool, q3, nullptr, xqm, xsm, mc, &scratch, y_sub, false);
+                    avx2_cold3p5_expert_swiglu_i8(pool, q3, nullptr, xqm, xsm, mc, &scratch, y_sub_6c, true);
                 }
+                const int cmp_5v6 = std::memcmp(y_sub, y_sub_6c, static_cast<size_t>(mc) * kHiddenDim * sizeof(float));
+                Q4_EXPECT_MSG(cmp_5v6 == 0,
+                              "%s 6-core vs 5-core MC=%d mask=0x%x NOT 0-ULP memcmp==0!",
+                              name, mc, mask);
                 for (int k = 0; k < mc; ++k) {
                     const int cmp_rc = std::memcmp(y_sub + static_cast<size_t>(k) * kHiddenDim,
                                                    ref_mc1[toks[k]],
@@ -339,7 +332,7 @@ void run_section1_unit_parity(WorkerPool& pool,
                                   name, mc, mask, toks[k]);
                 }
             }
-            std::printf("  %s MC=1..3 Cross-Batch (all 7 token_masks, outlier x): 0-ULP memcmp==0 [PASS]\n", name);
+            std::printf("  %s MC=1..4 Cross-Batch + 5c vs 6c No-SMT (all 15 token_masks, outlier x): 0-ULP memcmp==0 [PASS]\n", name);
         }
     }
     Q4_EXPECT_MSG(WorkerPool::verify_daz_ftz_disabled(), "MXCSR DAZ/FTZ altered after Section 1!");
@@ -424,10 +417,55 @@ void run_section2_microbench(WorkerPool& pool,
                 Q4_EXPECT_MSG(spd >= 1.25, "%s M=2 speedup %.2fx < 1.25x gate!", name, spd);
                 gate_str = "PASS";
             } else if (M == 4) {
-                gate_str = "FB-FP32";
+                Q4_EXPECT_MSG(spd >= 1.15, "%s M=4 speedup %.2fx < 1.15x gate!", name, spd);
+                gate_str = "PASS";
             }
             std::printf("%s | %d | %10.2f us | %10.2f us |  %5.2fx | %6.2f GB/s | %6.2f GB/s | %s\n",
                         name, M, pm, im, spd, pgb, igb, gate_str);
+        }
+    }
+
+    // Slice 6/8 Part A: 5-Core vs 6-Core No-SMT (Core 0 participates) INT8 Cold-DDR4 comparison (M = 1..4)
+    std::printf("\n=== [SECTION 2B] 5-Core vs 6-Core No-SMT INT8 Cold-DDR4 Micro-Bench (N=%d) ===\n", n_cold);
+    std::printf("Format       | M | 5c INT8 (us)  | 6c INT8 (us)  | 6c/5c   | 5c GB/s   | 6c GB/s\n");
+    std::printf("-------------+---+---------------+---------------+---------+-----------+----------\n");
+    for (int fmt = 0; fmt < 2; ++fmt) {
+        const char* name  = (fmt == 0) ? "NVFP4_4_5BPW" : "Q3_SYM_E4M3 ";
+        const double sbyt = (fmt == 0) ? static_cast<double>(sizeof(Q4Nvfp4ExpertSlot))
+                                       : static_cast<double>(sizeof(Q4Cold3p5ExpertSlot));
+        FlushCtx& fl      = (fmt == 0) ? flush_q3 : flush_nv;
+        for (int M = 1; M <= 4; ++M) {
+            std::vector<double> us_5c, us_6c;
+            us_5c.reserve(kReps);
+            us_6c.reserve(kReps);
+            for (int r = 0; r < kWarmup + kReps; ++r) {
+                pool.run_parallel(&flush_l3_worker, &fl);
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < n_cold; ++i) {
+                    if (fmt == 0) avx2_nvfp4_expert_swiglu_i8(pool, nv_pool[i], x_f32, x_q8, M, &scratch, y_out, false);
+                    else          avx2_cold3p5_expert_swiglu_i8(pool, q3_pool[i], x_f32, x_q8, M, &scratch, y_out, false);
+                }
+                const double d5 = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / n_cold;
+
+                pool.run_parallel(&flush_l3_worker, &fl);
+                const auto t1 = std::chrono::steady_clock::now();
+                for (int i = 0; i < n_cold; ++i) {
+                    if (fmt == 0) avx2_nvfp4_expert_swiglu_i8(pool, nv_pool[i], x_f32, x_q8, M, &scratch, y_out, true);
+                    else          avx2_cold3p5_expert_swiglu_i8(pool, q3_pool[i], x_f32, x_q8, M, &scratch, y_out, true);
+                }
+                const double d6 = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() / n_cold;
+
+                if (r >= kWarmup) {
+                    us_5c.push_back(d5);
+                    us_6c.push_back(d6);
+                }
+            }
+            const double m5 = median_of(us_5c);
+            const double m6 = median_of(us_6c);
+            const double g5 = (sbyt / (m5 * 1e-6)) / 1e9;
+            const double g6 = (sbyt / (m6 * 1e-6)) / 1e9;
+            std::printf("%s | %d | %10.2f us | %10.2f us |  %5.2fx | %6.2f GB/s | %6.2f GB/s\n",
+                        name, M, m5, m6, m5 / m6, g5, g6);
         }
     }
 }

@@ -70,6 +70,7 @@ enum Q4DenseGemvFlags : uint32_t {
     DENSE_FLAG_ACCUMULATE_Y     = 1u << 2, // y = y + out
     DENSE_FLAG_ONE_ROW_PER_WG   = 1u << 3, // M1E Slice 4.5: 1 row/WG, 4-wave split-K (grid.x = n_dim)
     DENSE_FLAG_PLE_STRIDE_10240 = 1u << 4, // M1E Slice 4.5: output stride = 10240 floats (L1 PLE [M, 10240])
+    DENSE_FLAG_X_STRIDE_PAD64   = 1u << 5, // Slice 6 Part C: input X per-token stride = k_dim + 64 (breaks L0 set aliasing)
 };
 
 // PcRouterFp16Gemv::flags
@@ -115,6 +116,7 @@ enum Q4GdnDecodeFlags : uint32_t {
     GDN_DECODE_FLAG_NONE              = 0u,
     GDN_DECODE_FLAG_APPLY_GATED_NORM  = 1u << 0, // Apply Qwen4MoeTextRMSNormGated (plain weight, NO +1.0, * sigmoid(z_t))
     GDN_DECODE_FLAG_OUT_FP16          = 1u << 1,
+    GDN_DECODE_FLAG_OUT_STRIDE_PAD64  = 1u << 2, // Slice 6 Part C: o_out per-token stride = 4160 floats (+64 pad)
 };
 
 // PcEngramL1GateConvFuse::flags

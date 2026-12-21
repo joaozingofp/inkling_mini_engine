@@ -24,6 +24,7 @@ layout(constant_id = 1) const uint SPEC_GDN_KH = 16u;
 
 #define GDN_DECODE_FLAG_APPLY_GATED_NORM (1u << 0)
 #define GDN_DECODE_FLAG_OUT_FP16         (1u << 1)
+#define GDN_DECODE_FLAG_OUT_STRIDE_PAD64 (1u << 2)
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4RO {
     vec4 data[];
@@ -130,7 +131,10 @@ void main() {
         }
 
         if (lane == 0u) {
-            uint dst_v4 = vh_idx * 32u + row_blk;
+            uint o_stride_v4 = ((pc.flags & GDN_DECODE_FLAG_OUT_STRIDE_PAD64) != 0u)
+                                   ? (SPEC_GDN_VH * 32u + 16u)
+                                   : (SPEC_GDN_VH * 32u);
+            uint dst_v4 = (layer * pc.layer_stride_m + m) * o_stride_v4 + vh * 32u + row_blk;
             if (out_f16) {
                 F16Vec2WO o16 = F16Vec2WO(pc.o_out_addr);
                 o16.data[dst_v4 * 2u + 0u] = f16vec2(float16_t(o_vec.x), float16_t(o_vec.y));

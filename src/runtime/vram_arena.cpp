@@ -20,12 +20,52 @@ void VramArena::shutdown() noexcept {
     device_ = VK_NULL_HANDLE;
     base_bda_ = 0;
     arena_bytes_ = 0;
+    qsa_layer_count_ = kNumMainQsaLayers;
     qsa_idx_slabs_ = 0;
     qsa_kv_slabs_ = 0;
+    active_kv_slabs_ = 0;
+    base_hot_expert_slots_ = 0;
     hot_expert_slots_ = 0;
     promo_staging_slots_ = 0;
+    elastic_vram_ = false;
     top_frontier_off_ = 0;
     bottom_end_off_ = 0;
+}
+
+uint32_t VramArena::required_kv_slabs_for_seq_len(uint32_t target_seq_len,
+                                                  uint32_t max_kv_slabs,
+                                                  uint32_t safety_margin_slabs,
+                                                  uint32_t min_slabs,
+                                                  uint32_t num_qsa_layers) noexcept {
+    if (max_kv_slabs == 0u) return 0u;
+    const uint32_t layers = (num_qsa_layers == 0u) ? kNumMainQsaLayers : num_qsa_layers;
+    const uint32_t pages_per_layer = (target_seq_len == 0u)
+                                         ? 1u
+                                         : ((target_seq_len + kQsaKvPageTokens - 1u) / kQsaKvPageTokens);
+    const uint64_t total_pages = static_cast<uint64_t>(pages_per_layer) * layers;
+    const uint32_t needed = static_cast<uint32_t>(
+        (total_pages + kQsaKvPagesPerSlab - 1ULL) / kQsaKvPagesPerSlab);
+    const uint32_t with_margin = needed + safety_margin_slabs;
+    const uint32_t floor_slabs = (min_slabs < max_kv_slabs) ? min_slabs : max_kv_slabs;
+    const uint32_t clamped = (with_margin < floor_slabs) ? floor_slabs : with_margin;
+    return (clamped > max_kv_slabs) ? max_kv_slabs : clamped;
+}
+
+uint32_t VramArena::set_active_kv_slabs(uint32_t new_active_kv_slabs) noexcept {
+    if (qsa_kv_slabs_ == 0u || arena_bytes_ == 0ULL) return hot_expert_slots_;
+    const uint32_t clamped = (new_active_kv_slabs > qsa_kv_slabs_)
+                                 ? qsa_kv_slabs_
+                                 : new_active_kv_slabs;
+    active_kv_slabs_ = elastic_vram_ ? clamped : qsa_kv_slabs_;
+    const uint64_t active_top_bytes =
+        static_cast<uint64_t>(qsa_idx_slabs_ + active_kv_slabs_) * static_cast<uint64_t>(kQsaSlabBytes);
+    top_frontier_off_ = arena_bytes_ - active_top_bytes;
+    const uint32_t total_4p5_slots = static_cast<uint32_t>(top_frontier_off_ / kSlot4p5Bytes);
+    hot_expert_slots_ = (total_4p5_slots > promo_staging_slots_)
+                            ? (total_4p5_slots - promo_staging_slots_)
+                            : 0u;
+    bottom_end_off_ = static_cast<uint64_t>(total_4p5_slots) * static_cast<uint64_t>(kSlot4p5Bytes);
+    return hot_expert_slots_;
 }
 
 Q4Status VramArena::init(const VkContext& vk, const VramArenaConfig& cfg, std::string* err) {
@@ -64,14 +104,21 @@ Q4Status VramArena::init(const VkContext& vk, const VramArenaConfig& cfg, std::s
         return st;
     }
 
-    device_              = vk.device();
-    arena_bytes_         = cfg.arena_bytes;
-    qsa_idx_slabs_       = cfg.qsa_idx_slabs;
-    qsa_kv_slabs_        = cfg.qsa_kv_slabs;
-    promo_staging_slots_ = cfg.promo_staging_slots;
-    hot_expert_slots_    = total_4p5_slots - cfg.promo_staging_slots;
-    top_frontier_off_    = top_frontier;
-    bottom_end_off_      = static_cast<uint64_t>(total_4p5_slots) * static_cast<uint64_t>(kSlot4p5Bytes);
+    device_                = vk.device();
+    arena_bytes_           = cfg.arena_bytes;
+    qsa_layer_count_       = (cfg.qsa_layer_count == 0u) ? kNumMainQsaLayers : cfg.qsa_layer_count;
+    qsa_idx_slabs_         = cfg.qsa_idx_slabs;
+    qsa_kv_slabs_          = cfg.qsa_kv_slabs;
+    promo_staging_slots_   = cfg.promo_staging_slots;
+    elastic_vram_          = cfg.elastic_vram;
+    base_hot_expert_slots_ = total_4p5_slots - cfg.promo_staging_slots;
+
+    const uint32_t init_kv = cfg.elastic_vram
+                                 ? ((cfg.initial_kv_slabs > 0u && cfg.initial_kv_slabs < cfg.qsa_kv_slabs)
+                                        ? cfg.initial_kv_slabs
+                                        : cfg.qsa_kv_slabs)
+                                 : cfg.qsa_kv_slabs;
+    set_active_kv_slabs(init_kv);
 
     return Q4Status::OK;
 }
