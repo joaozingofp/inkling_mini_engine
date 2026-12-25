@@ -5,6 +5,8 @@
 
 ---
 
+**Current priority, December 24, 2026** — [Slice 12 numerical-quality handoff](docs/SLICE12_QUALITY_HANDOFF.md). Pause speed tuning. Direct M1 reproduced the failure. The revised isolated-hit capture still needs a live run. No layer or expert has been identified.
+
 ## Milestone Status Overview
 
 | Milestone | Scope | Status | Audit Verdict |
@@ -18,6 +20,7 @@
 | **Milestone 1F** | Option C-HQ3 Manifest, Dual-Format `11.09 GiB` `UringPool`, Wayland Ranked RAM, Zero-NVMe TinyLFU, `-L 1F` `>= 50 tok/s` Gate | **PASSED & SIGNED OFF** (`m1f-passed`) | `57.15 tok/s` HL 264k M=2 (`ALL5` KLD `0.12885`) |
 | **Milestone 1G** | AVX2 `vpmaddubsw` CPU MoE, Planar `Q8_0_BLK32` Full Dense8 GPU Stack + Fused `hc_wup_combine_q8`, 9-pt `4/6+MSE` + 7-pt Q3 MSE Slab Repack, Dynamic VRAM Sizing & `--candidate-model` Oracle | **PASSED & SIGNED OFF** (`m1g-passed`) | `ALL5` KLD **`0.06351` (HQ-3 PASS)**, `53.92+ tok/s` HL 264k M=2 |
 | **Phase 2A** | Chunked Prefill Stack: `Q8/NVFP4/Q3/FP16` WMMA (`M64/M32` + Fused Gather/Scatter), `C=32` WY Gated DeltaNet, `<= 2k` FA-2 & `> 2k` Causal Block-4 Sparse QSA, 40-Layer Orchestrator w/ Transient VRAM Borrow/Restore, L3-Sized Dedicated-SDMA Overlap & `4k/32k/264k` `.kvc v2` Gate | **IN VERIFICATION — CODE COMPLETE; PENDING HEADLESS TTY 264K GATE & TAG `p2a-passed`** | `KLD = 4.55e-4`, `16/16` M=1/M=2 match, `0-ULP` `.kvc v2`, `WL32k <= 13.1 ms` |
+| **Phase 2B** | Local OpenAI HTTP/1.1 + SSE Serving Stack: Harness-Mutable Settings, `IEngineBackend`, Pure C++20 `tiktoken` + Direct Token-ID Prompt Assembler + Output/Tool Parser, DeltaNet-Safe `.kvc v2` Prefix Cache FSM, `LiveEngineBackend`, `qwen4_serve`, & `docs/SERVE_QUICKSTART.md` | **SLICE 1–3 CODE COMPLETE; PENDING HEADLESS TTY `2B_LIVE` SIGN-OFF FOR TAG `p2b-passed`** | `2B_CPU` **5/5 PASS**, `1A` **3/3 PASS**, `0` warnings under `-Werror` |
 
 ---
 
@@ -199,10 +202,25 @@
 - **Slice 1 (Core Prefill Kernels & Cold-GDDR6 Gate):** Promoted `prefill_{q8,nvfp4,q3}_wmma.comp` (`M64/M32`, `STRIDE_U32=18`, `E_lds` aliased to `9.00/7.00 KiB` LDS, `8–12` waves/SIMD), `gdn_conv1d_prefill.comp`, `gdn_prefill_wy32.comp` (`C=32` FP32 WY, `0` NaN under extreme decay `alpha ∈ [1e-4, 0.99999]`), `hc_prefill_ops.comp`, `ple_prefill_gate_conv.comp` (`dilation=3`), `PrefillPipelines`, and `test_2a_prefill_core_kernels` (`-L 2A`).
 - **Slice 2 (QSA Long-Prefill Stack & Unaliased `264k` Gate):** Implemented `qsa_rope_kv_nvfp4_prefill.comp` (`0`-byte diff vs. decode KV/Idx pages + tail handoff), `qsa_indexer_prefill_{score_hist,top512}.comp`, `qsa_sparse_prefill_nvfp4.comp` (unconditional `0..3` partial tail), `qsa_gate_apply_prefill.comp`, verbatim `prefill_fa2_hd256.comp` (`<= 2,048`) wiring, and `test_2a_qsa_prefill_parity` (`-L 2A`, unaliased `153.3 MiB` `264k` cold-GDDR6 pool).
 - **Slice 3 (40-Layer Chunked Prefill Orchestrator & `.kvc v2` Parity):** Implemented `EngramReader::fetch_chunk`, `PrefillOrchestrator` (`B_chunk = 2,048`, transient VRAM tail-slot borrow + sequential `.q4k` `slab_4p5` restore with `0 B` extra host DDR4 & `0` dynamic `vkAllocateMemory`), `qwen4_decode --prefill-fast`, and `test_2a_40layer_prefill_parity` (`-L 2A`, `KLD = 4.55e-4`, `16/16` `M=1`/`M=2` match, `0-ULP` `.kvc v2` restore, `WL32k <= 13.1 ms` TDR).
-- **Slice 4A & 4B (Non-MoE Tax Fix, L3-Sized Dedicated-SDMA Overlap & `264k` Exit Gate):**
+- **Slice 4A & 4B (Non-MoE Tax Fix, Async QD=64 Engram, Bank-Conflict-Free GDN WY-32, Fused Post-HC, Deep `~189 MiB` Elastic-Safe SDMA Prefetch Ring & `264k` Exit Gate):**
   - Upgraded `prefill_fp16_gemm.comp` to Wave32 FP16 WMMA (`80` VGPR, `12` waves, `7.00 KiB` LDS, `v_wmma = 4`; Router `3.09 ms → 0.25 ms`), added `prefill_q8_wmma_m32` for `N <= 256` (`W_down` `-31%`), fused `GATHER_X` + `SCATTER_ADD` into `NVFP4`/`Q3` WMMA (`moe_gpu` `-43%`), and eliminated `X_IS_FP32` across `hc_mixed`, `hc_z256`, and `mixed_moe` (FP16 `8 MiB` IC-resident).
-  - Exposed dedicated SDMA transfer queue (`sdma_qf = 3` under `RADV_EXPERIMENTAL=transfer_queue`, graceful fallback when absent) + Vulkan 1.2 timeline semaphores, tuned ping-pong waves to Zen 3's 32 MiB L3 sweet spot (`<= 11.0 MiB`/half, `1–2T` `memcpy`), and added Headless full-layer non-MoE SDMA Wave 0 overlap.
-  - Added `tests/parity/test_2a_264k_prefill_gate.cpp` (`-L 2A_LONG`) for `4k / 32k / 264k` prefill + `.kvc v2` `0-ULP` restore + 16-step `M=2` steady-state verification.
+  - **Slice 4B Speed Pass:**
+    - **Async Next-Chunk Engram (`engram_io.cpp`, `prefill_orchestrator.cpp`):** Added thread-local QD=64 `io_uring` (`SINGLE_ISSUER | COOP_TASKRUN`, `0 B` mlock) in `EngramReader::fetch_chunk()` for background workers; overlapped Chunk `0` behind `L0` and Chunk `c+1` behind `L1..39` with double-buffered `engram_chunk_f32[2]`; verified bit-exact `memcmp == 0` parity across `seq_len = 2,307` and `4,096` (including `EOS = 248044` chunk-boundary resets) and logged `engram_wait_ms`.
+    - **GDN WY-32 & Fused Post-HC (`gdn_prefill_wy32.comp`, `hc_prefill_ops.comp`, `push_constants_2a.h`):** Padded `s_k` and `s_ut` to bank-conflict-free stride `33` (`21.00 KiB` LDS, `64` VGPR, `16` waves, `(0,0)` spills), hoisted `exp(cum_g[31] - cum_g[j])` (`32,768 → 32` `exp`s/chunk), and fused `post_hc` `ADD_MIXER | NORM_AND_INJ` (`inj_out_addr` + register-resident `xv_reg[8]`), reclaiming `gdn_prefill_wy32` `-28.7%` (`13.08 → 9.32 ms` at `B=2048` WL32k; `9.43 → 7.95 ms` isolated) and `L00 GDN` `-9.61 ms/L` (`51.25 → 41.64 ms`).
+    - **Deep `~189 MiB` Elastic-Safe Cold-Expert Prefetch Ring (`prefill_orchestrator.{h,cpp}`):** Expanded Headless (`B >= 1,024`) cold-expert staging to `14` wave-banks × `8` slots (`112` slots = `189.4 MiB`, dynamically capped below active KV watermark with strict `overlap == 0` guard and `L0–L1 PINNED` protection), 4-bank GTT (`<= 11 MiB`/wave, 2T cached `memcpy`) + 4-bank compute/SDMA CB pipelining streaming up to `12` waves behind GDN/QSA, and fast RAM-backed DMA restore for borrowed Elastic `ram_4p5` shadow slots.
+  - Exposed dedicated SDMA transfer queue (`sdma_qf = 3` under `RADV_EXPERIMENTAL=transfer_queue` / `~/.drirc` `radv_enable_transfer_queue="true"`, graceful fallback when absent) + Vulkan 1.2 timeline semaphores, and added `tests/parity/test_2a_264k_prefill_gate.cpp` (`-L 2A_LONG`) for `4k / 32k / 264k` prefill + `.kvc v2` `0-ULP` restore + 16-step `M=2` steady-state verification.
 
-### 2. `[PENDING HEADLESS TTY CONFIRM]`
-- **Final Headless TTY `RADV_EXPERIMENTAL=transfer_queue` `test_2a_40layer_prefill_parity --force-hl264 --strict-tdr`, `test_2a_264k_prefill_gate --full-264k`, & git tag `p2a-passed`:** `[PENDING HEADLESS TTY CONFIRM]`
+### 2. `[PENDING HEADLESS TTY SIGN-OFF]`
+- **Final Headless TTY (`radv_enable_transfer_queue=true`) `test_2a_40layer_prefill_parity --force-hl264 --strict-tdr`, `test_2a_264k_prefill_gate --full-264k`, post-prefill `qwen4_decode` sanity, & git tag `p2a-passed`:** `[PENDING HEADLESS TTY SIGN-OFF]`
+
+## Decode Slice 11B — desktop validation complete, TTY pending
+
+- Implemented independent RAM shadows, moving native prefill suffix, stall-weighted placement, adaptive effective-depth accounting and fixed-token replay. Server default is 1,024 native RAM slots.
+- Desktop 2B_CPU, guarded 1G, filtered 2A, 1A, 1B and Slice A passed. All paired M4 shaders were rejected. See [measurements and caveats](docs/DECODE_SLICE_11B.md).
+- After graphical logout run `bash docs/verify_slice11b.sh` from a physical TTY. Full-model determinism, restore reads, memory pressure, quality and speed remain open.
+
+## Decode Slice 12 — desktop results, staggered execution blocked
+
+- Implemented exit-growth and Q3 eviction guards, committed OpenCode trace capture, deterministic manifest ranking, exact compact stochastic sampling and M3/M4 indexer reuse. See [Slice 12](docs/DECODE_SLICE_12.md).
+- Desktop 2B_CPU, guarded 1G, filtered 2A, 1A, 1B and Slices A/B passed. M2 indexer reuse missed the latency gate. Top-64 latency varied above 35 µs. Independent M4 halves changed expert arithmetic, so execution stays synchronous.
+- December 24, 2026. The 512-budget TTY checks ran. Live quality failed on both repetition and isolated Rust code corruption. The 2000/1024 reference sequence remains pending.

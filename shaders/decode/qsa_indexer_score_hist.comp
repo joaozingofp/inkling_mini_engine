@@ -65,7 +65,10 @@ layout(push_constant) uniform PC {
     uint64_t runtime_state_addr;// +0x40: optional Q4HostTokenInput BDA (0 = use push constants)
 } pc;
 
-shared uint s_hist[2048]; // Exact 8,192 B LDS
+// M3/M4 use two 16-bit counters per word. At most two pages
+// (1024 keys) are assigned to a workgroup, even at maximum context.
+layout(constant_id = 3) const uint SPEC_M = 1u;
+shared uint s_hist[SPEC_M == 1u ? 2048 : 4096];
 
 uint float_to_ordered_u32(float x) {
     if (isnan(x)) return 0u;
@@ -159,7 +162,7 @@ float score_uvec4_8lanes(uvec4 kw, float k_scl_x32,
     }
 }
 
-void main() {
+void single_query() {
     uint tid      = gl_LocalInvocationID.x;
     uint wave_id  = tid >> 5;   // 0..7
     uint lane     = tid & 31u;  // 0..31
@@ -275,4 +278,122 @@ void main() {
             atomicAdd(hg_rw.data[h_base + bin], c);
         }
     }
+}
+
+void multi_query() {
+    uint tid      = gl_LocalInvocationID.x;
+    uint wave_id  = tid >> 5;   // 0..7
+    uint lane     = tid & 31u;  // 0..31
+    uint sub_id   = lane >> 3;  // 0..3 (4 blocks simultaneously per Wave32!)
+    uint sub_lane = lane & 7u;  // 0..7 (16 FP8 bytes = 1 uvec4 per lane!)
+
+
+    // Clear 16,384 B local coarse histogram
+    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+        s_hist[tid + i * 256u] = 0u;
+    }
+    barrier();
+
+    F16Vec2RO q_buf = F16Vec2RO(pc.q_idx_addr);
+    F32RO     w_buf = F32RO(pc.w_idx_addr);
+    U64RO     pg_tb = U64RO(pc.idx_page_bda_addr);
+    U32WO     sc_wo = U32WO(pc.scores_u32_addr);
+    U32RW     hg_rw = U32RW(pc.hist_global_addr);
+
+    uint dyn_pos_base     = pc.pos_base;
+    uint dyn_num_blocks   = pc.num_blocks;
+    uint dyn_score_stride = pc.score_stride;
+    if (pc.runtime_state_addr != 0ul) {
+        U32RO rs = U32RO(pc.runtime_state_addr);
+        dyn_pos_base     = rs.data[1];
+        uint dyn_m       = rs.data[2];
+        dyn_num_blocks   = (dyn_pos_base + dyn_m + 3u) >> 2;
+        dyn_score_stride = (dyn_num_blocks + 3u) & ~3u;
+    }
+
+    uint num_pages = (dyn_num_blocks + 511u) >> 9;
+
+    // Each WG processes whole 512-block pages (uniform page_bda in SGPRs -> 0 v_readfirstlane!)
+    // 8 Wave32s x 4 blocks/wave = 32 blocks per step -> 16 steps/page (unrolled 2x = 8 iters/page!)
+    for (uint pg = gl_WorkGroupID.x; pg < num_pages; pg += gl_NumWorkGroups.x) {
+        uint64_t page_bda = pg_tb.data[pg];
+        Uvec4RO k_buf4  = Uvec4RO(page_bda);
+        F16RO   scl_buf = F16RO(page_bda + 65536ul);
+
+        uint pg_blk_base = pg * 512u;
+        uint pg_rem = (dyn_num_blocks > pg_blk_base) ? min(512u, dyn_num_blocks - pg_blk_base) : 0u;
+
+        for (uint step = 0u; step < pg_rem; step += 64u) {
+            uint b0 = step + wave_id * 4u + sub_id;
+            uint b1 = step + 32u + wave_id * 4u + sub_id;
+            bool v0 = (b0 < pg_rem);
+            bool v1 = (b1 < pg_rem);
+
+            // Burst-load 2 x uvec4 (s_clause global_load_b128!)
+            uvec4 kw0 = v0 ? k_buf4.data[b0 * 8u + sub_lane] : uvec4(0u);
+            uvec4 kw1 = v1 ? k_buf4.data[b1 * 8u + sub_lane] : uvec4(0u);
+            float ks0 = v0 ? (float(scl_buf.data[b0]) * 32.0) : 0.0;
+            float ks1 = v1 ? (float(scl_buf.data[b1]) * 32.0) : 0.0;
+
+            uint gb0 = pg_blk_base + b0;
+            uint gb1 = pg_blk_base + b1;
+
+            [[unroll]] for (uint m = 0u; m < SPEC_M; ++m) {
+                // Load 16 FP16 Q dims per head (pre-scaled by 8.0 once -> eliminates 16x v_pk_mul_f16 per iter!)
+                f16vec2 q0[8], q1[8], q2[8], q3[8];
+                uint q_lane_off = sub_lane * 8u;
+                const f16vec2 Q_SCALE_8 = f16vec2(float16_t(8.0));
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    q0[j] = (0u < SPEC_H_IDX) ? (q_buf.data[(m * SPEC_H_IDX + 0u) * 64u + q_lane_off + j] * Q_SCALE_8) : f16vec2(float16_t(0.0));
+                    q1[j] = (1u < SPEC_H_IDX) ? (q_buf.data[(m * SPEC_H_IDX + 1u) * 64u + q_lane_off + j] * Q_SCALE_8) : f16vec2(float16_t(0.0));
+                    q2[j] = (2u < SPEC_H_IDX) ? (q_buf.data[(m * SPEC_H_IDX + 2u) * 64u + q_lane_off + j] * Q_SCALE_8) : f16vec2(float16_t(0.0));
+                    q3[j] = (3u < SPEC_H_IDX) ? (q_buf.data[(m * SPEC_H_IDX + 3u) * 64u + q_lane_off + j] * Q_SCALE_8) : f16vec2(float16_t(0.0));
+                }
+                const float DEFAULT_IDX_W = 0.0883883476; // 1.0 / sqrt(128.0)
+                float w0 = (0u < SPEC_H_IDX) ? ((pc.w_idx_addr != 0ul) ? w_buf.data[m * SPEC_H_IDX + 0u] : DEFAULT_IDX_W) : 0.0;
+                float w1 = (1u < SPEC_H_IDX) ? ((pc.w_idx_addr != 0ul) ? w_buf.data[m * SPEC_H_IDX + 1u] : DEFAULT_IDX_W) : 0.0;
+                float w2 = (2u < SPEC_H_IDX) ? ((pc.w_idx_addr != 0ul) ? w_buf.data[m * SPEC_H_IDX + 2u] : DEFAULT_IDX_W) : 0.0;
+                float w3 = (3u < SPEC_H_IDX) ? ((pc.w_idx_addr != 0ul) ? w_buf.data[m * SPEC_H_IDX + 3u] : DEFAULT_IDX_W) : 0.0;
+
+                uint q_pos = dyn_pos_base + m;
+                uint max_valid_blk = q_pos >> 2;
+                uint local_start_blk = (max_valid_blk >= pc.local_blocks) ? (max_valid_blk + 1u - pc.local_blocks) : 0u;
+
+                uint score_base = m * dyn_score_stride;
+
+                float s0 = score_uvec4_8lanes(kw0, ks0, q0, q1, q2, q3, w0, w1, w2, w3, sub_lane, gb0, q_pos);
+                float s1 = score_uvec4_8lanes(kw1, ks1, q0, q1, q2, q3, w0, w1, w2, w3, sub_lane, gb1, q_pos);
+
+                if (sub_lane == 0u) {
+                    if (v0) {
+                        uint su0 = (gb0 > max_valid_blk) ? 0u
+                                 : ((gb0 < pc.sink_blocks || gb0 >= local_start_blk) ? 0xFFFFFFFFu : float_to_ordered_u32(s0));
+                        sc_wo.data[score_base + gb0] = su0;
+                        uint bin0 = coarse_bin_11(su0);
+                        atomicAdd(s_hist[(m >> 1) * 2048u + bin0], 1u << (16u * (m & 1u)));
+                    }
+                    if (v1) {
+                        uint su1 = (gb1 > max_valid_blk) ? 0u
+                                 : ((gb1 < pc.sink_blocks || gb1 >= local_start_blk) ? 0xFFFFFFFFu : float_to_ordered_u32(s1));
+                        sc_wo.data[score_base + gb1] = su1;
+                        uint bin1 = coarse_bin_11(su1);
+                        atomicAdd(s_hist[(m >> 1) * 2048u + bin1], 1u << (16u * (m & 1u)));
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+    [[unroll]] for (uint m = 0u; m < SPEC_M; ++m) {
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            uint bin = tid + i*256u;
+            uint c = (s_hist[(m>>1)*2048u + bin] >> (16u*(m&1u))) & 65535u;
+            if (c != 0u) atomicAdd(hg_rw.data[m*2048u + bin],c);
+        }
+    }
+}
+
+void main() {
+    if (SPEC_M == 1u) single_query();
+    else multi_query();
 }

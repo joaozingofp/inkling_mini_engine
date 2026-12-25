@@ -331,8 +331,21 @@ Every individual slice improved over `m1e_passed`.
   - `prefill_nvfp4_wmma` (`112` VGPR, `9` waves, `9.00 KiB` LDS): **`13.86–13.94 TF` cold** (`[2048, 512] M=128`); `prefill_nvfp4_wmma_m32` (`80` VGPR, `12` waves, `7.00 KiB` LDS) + fused `GATHER_X` & `SCATTER_ADD`.
   - `prefill_q3_wmma` (`128` VGPR, `8` waves, `9.00 KiB` LDS): **`12.73 TF` cold** (`[2048, 512] M=128`); `prefill_q3_wmma_m32` (`80` VGPR, `12` waves, `7.00 KiB` LDS).
   - `prefill_fp16_gemm` (Wave32 FP16 WMMA, `80` VGPR, `12` waves, `7.00 KiB` LDS, `v_wmma = 4`): Router `[256, 2048]` `3.09 ms → 0.25 ms` (`12×` speedup).
-- **Chunkwise `C=32` FP32 WY Gated DeltaNet (`gdn_prefill_wy32`):** `64` VGPR, `16` waves, `21.00 KiB` LDS, `0/0` spills; `rel_rmse <= 5e-5`, `cos >= 0.999999`, `0` NaN under extreme mixed decay (`alpha ∈ [1e-4, 0.99999]`).
+- **Chunkwise `C=32` FP32 WY Gated DeltaNet (`gdn_prefill_wy32`):** `64` VGPR, `34` SGPR, `16` waves, `21.00 KiB` LDS (`K_STRIDE=33`, `UT_STRIDE=33`, `0`-way bank conflicts, hoisted `exp` decay), `0/0` spills; `rel_rmse <= 5e-5`, `cos >= 0.999999`, `0` NaN under extreme mixed decay (`alpha ∈ [1e-4, 0.99999]`); isolated `B=2048` `9.43 → 7.95 ms` (`-15.7%`, `B=512` `2.45 → 1.97 ms`, `-19.4%`).
+- **Fused HyperConnection (`hc_prefill_ops`):** `64` VGPR, `22` SGPR, `16` waves, `1.00 KiB` LDS, `0/0` spills; register-resident `xv_reg[8]` + separate `inj_out_addr` fuses `post_hc` `ADD_MIXER | NORM_AND_INJ` (`-40` dispatches/chunk, `-2.56 GiB` VRAM reads/chunk).
+- **Slice 4B Prefill Speed Pass (`PENDING HEADLESS TTY SIGN-OFF`):** Async QD=64 `io_uring` next-chunk Engram (`memcmp == 0` at `2,307` & `4,096` incl. `EOS=248044`), deep `189.4 MiB` (`14 × 8 = 112` slots) Elastic-safe cold-expert SDMA prefetch ring with 4-bank GTT/CB pipelining & RAM-backed Elastic restore (`overlap == 0`).
 - **Unaliased `153.3 MiB` `264k` Cold-GDDR6 QSA Prefill (`4,124/4,128` physical pages touched):**
   - `kv_len = 4k`: Indexer `0.72 ms`, Sparse `Q_sub = 128` `2.36 ms` / `Q_sub = 256` `3.80 ms` (`79.5 GB/s`), 10L `B = 2,048` subtotal = `363.9 ms`.
   - `kv_len = 32k`: Indexer `0.92 ms`, Sparse `Q_sub = 128` `1.92 ms` / `Q_sub = 256` `3.88 ms` (`77.8 GB/s`), 10L `B = 2,048` subtotal = `387.0 ms`.
   - `kv_len = 264k`: Indexer `5.86 ms`, Sparse `Q_sub = 128` `2.01 ms` / `Q_sub = 256` `3.91 ms` (`77.2 GB/s`), 10L `B = 2,048` subtotal = `784.6 ms` (`<= 28 ms` Wayland TDR PASS).
+
+## Decode Slice 11B — desktop measurements
+
+- [Detailed results](../../docs/DECODE_SLICE_11B.md). The 8,630-shadow slice planner gives 12,146 / 11,784 / 11,592 MiB at budgets 2,000 / 1,024 / 512. The 362 MiB planned reduction at 1,024 still needs live RSS and swap measurement.
+- Adaptive neural and mixed PLD joint errors 0.00054 / 0.00087 at 200k draws each, zero allocations. Slice A 1,211/1,211. Padded full-vocab LM M4 regressed from 3.115 to 3.592 ms with paired M2, so production retains the Slice 11A kernels.
+
+## Decode Slice 12 — desktop, 2026-12-23
+
+- [Measurements and acceptance decisions](../../docs/DECODE_SLICE_12.md). At 110k the ten-layer indexer took 439.16 → 322.38 µs for M3 and 585.83 → 407.01 µs for M4. At 264k it took 1061.39 → 763.70 and 1385.98 → 938.77 µs. Scores and Top-512 matched byte for byte.
+- Exact Top-64 on dispersed M4 data measured 33.60 and 46.88 µs in separate desktop runs. Compact CPU proposal processing measured 0.309 µs vs 537.09 µs full, excluding GPU work. Mixed compact joint error was 0.00055 over 200k draws with zero allocations.
+- Shared-expert 2+2 with independent precision decisions failed CPU parity for both weight formats. Only synchronized execution is enabled. The 72.88 tok/s warm result and zero sampled swap were Slice 11B results at effective budget 512. Live Slice 12 results remain pending.

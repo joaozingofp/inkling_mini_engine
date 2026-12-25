@@ -21,6 +21,7 @@ struct MeminfoSnapshot {
     uint64_t hugepages_total    = 0;
     uint64_t hugepages_free     = 0;
     uint64_t hugepagesize_kib   = 2048;
+    uint64_t mem_free_kib       = 0;
 };
 
 struct PreflightReport {
@@ -44,7 +45,7 @@ struct PreflightReport {
     }
 };
 
-// Samples /proc/meminfo for Cached, SwapFree, MemTotal, MemAvailable, HugePages_Free.
+// Samples /proc/meminfo for Cached, SwapFree, MemTotal, MemFree, MemAvailable, HugePages_Free.
 MeminfoSnapshot sample_meminfo() noexcept;
 
 // Checks FS_NOCOW_FL (chattr +C) on a file or directory path.

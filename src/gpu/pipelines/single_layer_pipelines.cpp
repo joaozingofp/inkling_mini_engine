@@ -86,6 +86,7 @@ void SingleLayerPipelines::destroy() noexcept {
     destroy_family(qsa_qkv_idx_nvfp4_);
     destroy_entry(device_, qsa_rope_kv_nvfp4_append_);
     destroy_entry(device_, qsa_indexer_score_hist_);
+    for (auto& entry : qsa_multi_) destroy_entry(device_, entry);
     destroy_entry(device_, qsa_indexer_top512_select_);
     destroy_entry(device_, qsa_sparse_attn_nvfp4_);
     destroy_entry(device_, qsa_splitk_lse_reduce_);
@@ -388,6 +389,15 @@ Q4Status SingleLayerPipelines::init(VkDevice device,
                              "qsa_indexer_score_hist", sizeof(PcQsaIndexerScoreHist),
                              t, &qsa_indexer_score_hist_, nullptr, isa_dump_dir);
         if (!is_ok(st)) { destroy(); return st; }
+        t.max_lds_bytes = 16384;
+        for (uint32_t m : {3u, 4u}) {
+            const VkSpecializationMapEntry map{3, 0, sizeof(m)};
+            const VkSpecializationInfo spec{1, &map, sizeof(m), &m};
+            st = build_bda_entry(compiler, spv("qsa_indexer_score_hist.spv"),
+                                 "qsa_indexer_score_hist_m" + std::to_string(m),
+                                 sizeof(PcQsaIndexerScoreHist), t, &qsa_multi_[m - 3], &spec, isa_dump_dir);
+            if (!is_ok(st)) { destroy(); return st; }
+        }
     }
     {
         auto t = make_base_thresholds(64u, 12288u, 16u);

@@ -98,7 +98,7 @@ Q4Status VramArena::init(const VkContext& vk, const VramArenaConfig& cfg, std::s
 
     const Q4Status st = vk.create_bda_buffer(
         cfg.arena_bytes, usage, vk.vram_mem_type(), false,
-        &buffer_, &memory_, &base_bda_, nullptr, err);
+        &buffer_, &memory_, &base_bda_, nullptr, err, /*share_transfer=*/true);
     if (!is_ok(st)) {
         shutdown();
         return st;

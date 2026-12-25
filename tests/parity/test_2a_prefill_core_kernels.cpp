@@ -16,6 +16,7 @@
 #include "qwen4/isa_audit_abi.h"
 #include "qwen4/push_constants_2a.h"
 #include "runtime/vk_context.h"
+#include "runtime/prefill_stream.h"
 
 using namespace qwen4;
 using namespace qwen4::runtime;
@@ -135,7 +136,7 @@ struct GpuBuf {
             VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         std::string err;
         const Q4Status st = vk.create_bda_buffer(
-            size_bytes, usage, vk.vram_mem_type(), false, &buf, &mem, &bda, nullptr, &err);
+            size_bytes, usage, vk.vram_mem_type(), false, &buf, &mem, &bda, nullptr, &err, true);
         if (!is_ok(st)) {
             std::fprintf(stderr, "init_vram(%.1f MiB) failed: %s\n",
                          static_cast<double>(size_bytes) / (1024.0 * 1024.0), err.c_str());
@@ -207,7 +208,7 @@ struct GpuRunner {
             &stg_mem,
             &dummy,
             &stg_map,
-            &err);
+            &err, true);
         return is_ok(st);
     }
 
@@ -484,6 +485,130 @@ void gdn_seq_cpu_ref(uint32_t T,
     }
 }
 
+// Reduced cold stream: three Q8 planes per ring, eight different experts
+// per layer. All 28 tokens hit every expert. Unit activations and exact
+// power-of-two scales give a CPU oracle for every hidden element.
+bool test_ring_wrap(VkContext& vk, PrefillPipelines& pipes, GpuRunner& runner) {
+    constexpr unsigned B=28, N=2048, K=512, banks=4, slots=3;
+    // Keep SDMA sources disjoint from runner.h2d/d2h staging at offset 0.
+    constexpr size_t offset=16u<<20;
+    constexpr size_t plane=N*K, stride=plane + plane/16;
+    const auto dev = vk.device();
+    GpuBuf ring, hidden, mix, activations, inject, logits;
+    if (!ring.init_vram(vk, slots*stride) || !hidden.init_vram(vk, B*4*N*4) ||
+        !mix.init_vram(vk, B*N*4) || !activations.init_vram(vk, B*K*4) ||
+        !inject.init_vram(vk, B*4*4) || !logits.init_vram(vk, N*4)) return false;
+    std::vector<float> ones(B*K, 1.f), state(B*4*N), head(N);
+    std::vector<float> reference(6*state.size()), final_ref(N);
+    if (!runner.h2d(inject, ones.data(), B*4*4) ||
+        !runner.h2d(activations, ones.data(), B*K*4)) return false;
+    PrefillStream uploads, compute;
+    VkSemaphoreTypeCreateInfo type{};
+    type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    sci.pNext = &type;
+    for (auto* stream : {&uploads, &compute})
+        if (vkCreateSemaphore(dev, &sci, nullptr, &stream->sem) != VK_SUCCESS) return false;
+    VkCommandBuffer tx[banks]{}, cb[banks]{};
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandBufferCount = banks;
+    ai.commandPool = vk.command_pool();
+    if (vkAllocateCommandBuffers(dev,&ai,cb) != VK_SUCCESS) return false;
+    if (vk.transfer_command_pool()) ai.commandPool = vk.transfer_command_pool();
+    if (vkAllocateCommandBuffers(dev,&ai,tx) != VK_SUCCESS) return false;
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    uint64_t done[banks]{};
+    auto dispatch = [](VkCommandBuffer cmd, const auto& pipe, const auto& pc, unsigned gx) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+        vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd,gx,1,1);
+        VkMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&barrier,0,nullptr,0,nullptr);
+    };
+    for (unsigned pass=0; pass<5; ++pass) {
+        std::fill(state.begin(),state.end(),0.f);
+        if (!runner.h2d(hidden,state.data(),state.size()*4)) return false;
+        float expected = 0;
+        for (unsigned layer=0; layer<6; ++layer) {
+            for (unsigned base=0; base<8; base+=slots) {
+                const auto count = std::min(slots,8-base);
+                for (unsigned j=0;j<count;++j) {
+                    const unsigned bank=(base+j)%banks;
+                    if (uploads.wait(dev,done[bank]) != VK_SUCCESS) return false;
+                    auto* data=static_cast<unsigned char*>(runner.stg_map)+offset+bank*stride;
+                    const unsigned weight=1+layer*8+base+j;
+                    expected += weight;
+                    std::memset(data,weight,plane);
+                    std::fill_n(reinterpret_cast<uint16_t*>(data+plane),plane/32,f32_to_f16(1.f/K));
+                    if (vkBeginCommandBuffer(tx[bank],&begin) != VK_SUCCESS) return false;
+                    VkBufferCopy copy{offset+bank*stride,j*stride,stride};
+                    vkCmdCopyBuffer(tx[bank],runner.stg_buf,ring.buf,1,&copy);
+                    if (vkEndCommandBuffer(tx[bank]) != VK_SUCCESS ||
+                        uploads.submit(vk.transfer_queue(),tx[bank]) != VK_SUCCESS) return false;
+                    done[bank]=uploads.submitted;
+                }
+                auto cmd=cb[compute.submitted%banks];
+                if (vkBeginCommandBuffer(cmd,&begin) != VK_SUCCESS) return false;
+                VkMemoryBarrier acquire{};
+                acquire.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                acquire.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                acquire.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     0,1,&acquire,0,nullptr,0,nullptr);
+                PcPrefillWmma pc{};
+                pc.x_addr=activations.bda;
+                pc.y_addr=mix.bda;
+                pc.m_dim=B; pc.n_dim=N; pc.k_dim=K; pc.output_scale=1.f;
+                for (unsigned j=0;j<count;++j) {
+                    pc.w_quant_addr=ring.bda+j*stride;
+                    pc.w_scl_addr=pc.w_quant_addr+plane;
+                    pc.flags=PREFILL_WMMA_FLAG_X_IS_FP32 | ((base+j) ? PREFILL_WMMA_FLAG_ACCUM_ADD : 0u);
+                    dispatch(cmd,pipes.prefill_q8_wmma(),pc,N/64);
+                }
+                if (base+count==8) {
+                    PcHcPrefillOps hc{};
+                    hc.x_addr=hidden.bda; hc.mixer_out_addr=mix.bda; hc.inj_addr=inject.bda;
+                    hc.seq_len=B; hc.flags=HC_PREFILL_FLAG_ADD_MIXER;
+                    dispatch(cmd,pipes.hc_prefill_ops(),hc,B);
+                    if (layer==5) {
+                        pc.x_addr=hidden.bda+(B-1)*4*N*sizeof(float);
+                        pc.y_addr=logits.bda; pc.m_dim=1; pc.flags=PREFILL_WMMA_FLAG_X_IS_FP32;
+                        dispatch(cmd,pipes.prefill_q8_wmma(),pc,N/64);
+                    }
+                }
+                if (vkEndCommandBuffer(cmd) != VK_SUCCESS ||
+                    compute.submit(vk.compute_queue(),cmd,uploads.sem,uploads.submitted) != VK_SUCCESS ||
+                    compute.wait(dev,compute.submitted) != VK_SUCCESS) return false;
+            }
+            if (!runner.d2h(hidden,state.data(),state.size()*4)) return false;
+            auto* ref=reference.data()+layer*state.size();
+            if (!pass) std::fill_n(ref,state.size(),expected);
+            if (std::memcmp(ref,state.data(),state.size()*4)) {
+                std::fprintf(stderr,"sdma=%d middle=%g last=%g\n",vk.has_dedicated_transfer_queue(),state[state.size()/2],state.back());
+                std::fprintf(stderr,"ring mismatch pass=%u layer=%u actual=%g expected=%g\n",pass,layer,state[0],expected);
+                return false;
+            }
+        }
+        if (!runner.d2h(logits,head.data(),N*4)) return false;
+        if (!pass) std::fill(final_ref.begin(),final_ref.end(),expected*48.f);
+        if (!std::isfinite(head.front()) || head.front()==0 || std::memcmp(head.data(),final_ref.data(),N*4)) return false;
+    }
+    vkFreeCommandBuffers(dev,ai.commandPool,banks,tx);
+    vkFreeCommandBuffers(dev,vk.command_pool(),banks,cb);
+    vkDestroySemaphore(dev,uploads.sem,nullptr);
+    vkDestroySemaphore(dev,compute.sem,nullptr);
+    std::printf("[ring-wrap] 5/5 full hidden + logits memcmp=0 dedicated_sdma=%d\n",vk.has_dedicated_transfer_queue());
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -562,6 +687,8 @@ int main() {
         std::fprintf(stderr, "GpuRunner init failed\n");
         return 1;
     }
+
+    if (!test_ring_wrap(vk, pipes, runner)) return 1;
 
     // Allocate reusable VRAM buffers (total <= 185 MiB << 320 MiB limit!)
     GpuBuf buf_x, buf_w, buf_qhi, buf_scl, buf_y;

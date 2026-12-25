@@ -197,7 +197,7 @@ void main() {
                         qwen4_rmsnorm_weight_plus_one(xv[k].z, inv_rms, nw.z),
                         qwen4_rmsnorm_weight_plus_one(xv[k].w, inv_rms, nw.w)
                     );
-                    hn_v4.data[base4 + d4] = hn;
+                    hn_v4.data[base4 + d4 + m * ((pc.flags & (1u << 30)) != 0u ? 16u : 0u)] = hn;
                     if (do_inj) {
                         dot_inj0 = fma_dot4(hn, unpack_f16x4(wi_u2.data[0u * 2048u + ch4]), dot_inj0);
                         dot_inj1 = fma_dot4(hn, unpack_f16x4(wi_u2.data[1u * 2048u + ch4]), dot_inj1);

@@ -1,3 +1,4 @@
+#include "runtime/elastic_policy.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -13,6 +14,10 @@
 #include "qwen4/ert_abi.h"
 #include "qwen4/rebar_abi.h"
 #include "runtime/ert_table.h"
+#include "runtime/decode_scheduler.h"
+#include <cstdlib>
+#include <memory>
+#include <fstream>
 #include "runtime/promo_prefetch.h"
 #include "runtime/vk_context.h"
 #include "runtime/vram_arena.h"
@@ -21,6 +26,20 @@ namespace {
 
 using namespace qwen4;
 using namespace qwen4::runtime;
+
+// Slice 12 headless geometry, with the 12.86 GiB pre-pool sample rounded down.
+constexpr auto headless_reserve = expert_pool_reserve_bytes(Q4RuntimeProfile::HEADLESS_264K);
+constexpr auto desktop_reserve = expert_pool_reserve_bytes(Q4RuntimeProfile::WAYLAND_32K);
+constexpr uint64_t sample_bytes = 13168ULL << 20;
+constexpr uint64_t required_bytes = headless_reserve + 2000ULL * kSlot4p5Bytes + 6630ULL * kSlot3p5Bytes;
+static_assert(headless_reserve == (768ULL << 20));
+static_assert(desktop_reserve == (2048ULL << 20));
+static_assert(expert_pool_reserve_bytes(Q4RuntimeProfile::HEADLESS_32K) == desktop_reserve);
+static_assert(expert_pool_slot_limit(sample_bytes, headless_reserve, 8630) >= 2000);
+static_assert(expert_pool_slot_limit(sample_bytes, desktop_reserve, 8630) == 512);
+static_assert(expert_pool_slot_limit(required_bytes, headless_reserve, 8630) == 2000);
+static_assert(expert_pool_slot_limit(required_bytes - 1, headless_reserve, 8630) == 1999);
+static_assert(expert_pool_slot_limit(1, headless_reserve, 8630) == 512);
 
 int g_checks = 0;
 int g_fails  = 0;
@@ -274,7 +293,7 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
     constexpr uint32_t K_SL = 49152u;
     const uint64_t w_q8_bytes  = static_cast<uint64_t>(V) * H;
     const uint64_t w_scl_bytes = static_cast<uint64_t>(V) * (H / 32u) * sizeof(uint16_t);
-    const uint64_t x_bytes     = 4ULL * H * sizeof(float);
+    const uint64_t x_bytes     = 4ULL * (H + 64u) * sizeof(float);
     const uint64_t out_bytes   = 4ULL * V * sizeof(float);
     const uint64_t sl_bytes    = static_cast<uint64_t>(K_SL) * sizeof(uint32_t);
 
@@ -289,15 +308,15 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
         alloc_buf(vk, x_bytes, vram_mt, false, &x_buf, &err) &&
         alloc_buf(vk, out_bytes, vram_mt, false, &out_full, &err) &&
         alloc_buf(vk, static_cast<uint64_t>(K_SL) * sizeof(float), vram_mt, false, &out_sl, &err) &&
-        alloc_buf(vk, 4ULL * kLmHeadStage1Wgs * sizeof(float), vram_mt, false, &pvals, &err) &&
+        alloc_buf(vk, 8ULL * kLmHeadStage1Wgs * sizeof(float), vram_mt, false, &pvals, &err) &&
         alloc_buf(vk, 4ULL * kLmHeadStage1Wgs * sizeof(uint32_t), vram_mt, false, &pids, &err) &&
         alloc_buf(vk, 4ULL * sizeof(Q4LmHeadOut), vram_mt, false, &lm_out_buf, &err) &&
         alloc_buf(vk, sl_bytes, vram_mt, false, &sl_buf, &err) &&
         alloc_buf(vk, sl_bytes, host_mt, true, &host_sl_ids, &err) &&
         alloc_buf(vk, x_bytes, host_mt, true, &host_x, &err) &&
-        alloc_buf(vk, static_cast<uint64_t>(V) * sizeof(float), host_mt, true, &host_out_full, &err) &&
+        alloc_buf(vk, out_bytes, host_mt, true, &host_out_full, &err) &&
         alloc_buf(vk, static_cast<uint64_t>(K_SL) * sizeof(float), host_mt, true, &host_out_sl, &err) &&
-        alloc_buf(vk, sizeof(Q4LmHeadOut), host_mt, true, &host_lm_out, &err);
+        alloc_buf(vk, 4 * sizeof(Q4LmHeadOut), host_mt, true, &host_lm_out, &err);
     check(alloc_ok, "allocated lm_head shortlist test VRAM/GTT buffers");
     if (!alloc_ok) return;
 
@@ -316,7 +335,7 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
 
         vkMapMemory(vk.device(), host_x.mem, 0, x_bytes, 0, &p);
         auto* xf = static_cast<float*>(p);
-        for (uint32_t i = 0u; i < 4u * H; ++i) {
+        for (uint32_t i = 0u; i < 4u * (H + 64u); ++i) {
             xf[i] = std::sin(static_cast<float>(i) * 0.031f) * 0.5f;
         }
         vkUnmapMemory(vk.device(), host_x.mem);
@@ -395,6 +414,8 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
         free_buf(vk.device(), host_scl);
     }
 
+    bool padded = false;
+    uint32_t x_slot = 0;
     auto dispatch_lm = [&](uint32_t spec_m, uint32_t v_cnt, uint64_t sl_bda, VramBuf& dst_logits,
                            bool run_argmax, double* out_us) {
         vkResetCommandBuffer(cmd, 0u);
@@ -405,7 +426,7 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0u);
 
         PcLmHeadQ8Gemv pc{};
-        pc.x_addr             = x_buf.bda;
+        pc.x_addr             = x_buf.bda + x_slot * (H + 64u) * sizeof(float);
         pc.w_q8_addr          = w_q8.bda;
         pc.w_scl_fp16_addr    = w_scl.bda;
         pc.logits_out_addr    = dst_logits.bda;
@@ -413,6 +434,7 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
         pc.vocab_size         = v_cnt;
         pc.hidden_dim         = H;
         pc.flags              = (sl_bda != 0ULL) ? LM_HEAD_FLAG_SHORTLIST : LM_HEAD_FLAG_NONE;
+        if (padded) pc.flags |= 1u << 30;
         pc.shortlist_ids_addr = sl_bda;
 
         const auto& lm_pipe = pipes.lm_head_q8_gemv_q4(spec_m);
@@ -434,7 +456,7 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
             am.active_m           = 1u;
             am.vocab_size         = v_cnt;
             am.num_stage1_wgs     = kLmHeadStage1Wgs;
-            am.stage              = 0u;
+            am.stage              = 2u;
             am.shortlist_ids_addr = sl_bda;
             const auto& am_pipe = pipes.lm_head_argmax_topk_q4();
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, am_pipe.pipeline);
@@ -443,7 +465,7 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
             vkCmdDispatch(cmd, kLmHeadStage1Wgs, 1u, 1u);
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-            am.stage = 1u;
+            am.stage = 3u;
             vkCmdPushConstants(cmd, am_pipe.layout,
                                VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(am), &am);
             vkCmdDispatch(cmd, 1u, 1u, 1u);
@@ -461,6 +483,87 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
         if (out_us != nullptr) *out_us = static_cast<double>(ts[1] - ts[0]) * ns_per_tick * 1e-3;
     };
 
+    for (const auto& a : pipes.audit_reports()) {
+        if (std::strstr(a.pipeline_name, "argmax"))
+            std::fprintf(stderr, "[top64] wave=%u vgpr=%u occupancy=%u spills=%u/%u scratch=%u cycles=%u LDS=%u\n",
+                a.subgroup_size, a.vgprs_used, a.waves_per_simd, a.spilled_vgprs, a.spilled_sgprs,
+                a.scratch_bytes, a.hw_reg_shader_cycles_count, a.lds_bytes);
+    }
+    // Stress collisions in one bucket, all ties, negative logits and dispersed maxima.
+    for (uint32_t m = 1; m <= 4; ++m) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            std::vector<float> input(m * V);
+            for (uint32_t i = 0; i < input.size(); ++i) {
+                const uint32_t x = (i * 2654435761u) ^ (i >> 3);
+                input[i] = mode == 0 ? (i % V < 200 ? 500.f : -500.f) :
+                           mode == 1 ? -42.f : mode == 2 ? -float(x % 10000000u) :
+                           i % V == 1 ? NAN : i % V < 250 ? float(251 - i % V) : -float(x);
+            }
+            void* ptr = nullptr;
+            vkMapMemory(vk.device(), host_out_full.mem, 0, out_bytes, 0, &ptr);
+            std::memcpy(ptr, input.data(), input.size() * 4);
+            vkUnmapMemory(vk.device(), host_out_full.mem);
+            std::vector<double> times;
+            for (int rep = 0; rep < (mode == 2 ? 11 : 1); ++rep) {
+                vkResetCommandBuffer(cmd, 0);
+                VkCommandBufferBeginInfo begin{};
+                begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                vkBeginCommandBuffer(cmd, &begin);
+                VkBufferCopy copy{0, 0, input.size() * 4};
+                vkCmdCopyBuffer(cmd, host_out_full.buf, out_full.buf, 1, &copy);
+                auto sync = [&] {
+                    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT};
+                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+                };
+                sync();
+                vkCmdResetQueryPool(cmd, qpool, 0, 2);
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 0);
+                const auto& pipe = pipes.lm_head_argmax_topk_q4();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+                PcLmHeadArgmaxTopk pc{};
+                pc.logits_addr = out_full.bda;
+                pc.partial_vals_addr = pvals.bda;
+                pc.partial_ids_addr = pids.bda;
+                pc.lm_out_addr = lm_out_buf.bda;
+                pc.active_m = m;
+                pc.vocab_size = V;
+                pc.num_stage1_wgs = kLmHeadStage1Wgs;
+                for (pc.stage = 2; pc.stage <= 3; ++pc.stage) {
+                    vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                    vkCmdDispatch(cmd, pc.stage == 2 ? kLmHeadStage1Wgs : 1, m, 1);
+                    sync();
+                }
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 1);
+                copy.size = m * sizeof(Q4LmHeadOut);
+                vkCmdCopyBuffer(cmd, lm_out_buf.buf, host_lm_out.buf, 1, &copy);
+                submit_wait();
+                uint64_t ts[2]{};
+                vkGetQueryPoolResults(vk.device(), qpool, 0, 2, sizeof(ts), ts, 8,
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                times.push_back((ts[1] - ts[0]) * double(vk.device_properties().limits.timestampPeriod) * 1e-3);
+            }
+            std::sort(times.begin(), times.end());
+            std::fprintf(stderr, "[top64] M=%u case=%u median_us=%.2f\n", m, mode, times[times.size()/2]);
+            vkMapMemory(vk.device(), host_lm_out.mem, 0, m * sizeof(Q4LmHeadOut), 0, &ptr);
+            for (uint32_t row = 0; row < m; ++row) {
+                auto& result = static_cast<Q4LmHeadOut*>(ptr)[row];
+                auto* values = input.data() + row * V;
+                std::vector<uint32_t> order(V);
+                for (uint32_t i = 0; i < V; ++i) order[i] = i;
+                std::partial_sort(order.begin(), order.begin()+64, order.end(), [&](auto a, auto b) {
+                    if (std::isnan(values[a])) return false;
+                    if (std::isnan(values[b])) return true;
+                    return values[a] == values[b] ? a < b : values[a] > values[b];
+                });
+                check(!std::memcmp(result.top64_ids, order.data(), 256), "exact Top-64 IDs");
+                for (unsigned i = 0; i < 64; ++i)
+                    check(!std::memcmp(&result.top64_logits[i], &values[order[i]], 4), "exact Top-64 logits");
+            }
+            vkUnmapMemory(vk.device(), host_lm_out.mem);
+        }
+    }
     // 1. Parity: run full-vocab (M=1) and shortlist (M=1, K=49152) + argmax_topk
     double us_tmp = 0.0;
     dispatch_lm(1u, V, 0ULL, out_full, false, &us_tmp);
@@ -519,6 +622,11 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
     }
     check(lm_out.argmax_id == ref_best_id && lm_out.top64_ids[0] == ref_best_id,
           "shortlist argmax_id maps back to exact true vocab_id");
+    auto sorted_ids = sl_ids;
+    std::partial_sort(sorted_ids.begin(), sorted_ids.begin()+64, sorted_ids.end(), [&](auto a, auto b) {
+        return full_v[a] == full_v[b] ? a < b : full_v[a] > full_v[b];
+    });
+    check(!std::memcmp(lm_out.top64_ids, sorted_ids.data(), 256), "exact shortlist Top-64 IDs");
     uint32_t top64_mapped_ok = 0u;
     for (uint32_t k = 0u; k < 64u; ++k) {
         const uint32_t rid = lm_out.top64_ids[k];
@@ -547,6 +655,9 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
     const double us_m1_full = bench(1u, V, 0ULL, out_full);
     const double us_m2_full = bench(2u, V, 0ULL, out_full);
     const double us_m3_full = bench(3u, V, 0ULL, out_full);
+    const double packed_us = bench(4u, V, 0ULL, out_full);
+    std::fprintf(stderr, "  LM M=4 packed %.1f us %.1f GB/s\n", packed_us, full_bytes / (packed_us * 1e3));
+    padded = true;
     const double us_m4_full = bench(4u, V, 0ULL, out_full);
     const double us_m1_sl   = bench(1u, K_SL, sl_buf.bda, out_sl);
 
@@ -561,25 +672,36 @@ void test_lm_head_shortlist_isa_parity_and_speed(const VkContext& vk) {
                  (us_m1_full - us_m1_sl) * 1e-3, us_m1_full / std::max(us_m1_sl, 1.0));
     check(us_m1_sl < us_m1_full * 0.35, "49,152 shortlist is >= 2.85x faster than full 248,320 lm_head");
 
-    // 3. Verify M=4 slot-0 logits are 0-ULP bit-exact vs M=1 full_v
-    {
+    auto read_logits = [&](uint32_t slot) {
         vkResetCommandBuffer(cmd, 0u);
         VkCommandBufferBeginInfo cbbi{};
         cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         vkBeginCommandBuffer(cmd, &cbbi);
-        VkBufferCopy c0{0u, 0u, static_cast<uint64_t>(V) * sizeof(float)};
-        vkCmdCopyBuffer(cmd, out_full.buf, host_out_full.buf, 1u, &c0);
+        const uint64_t bytes = uint64_t(V) * sizeof(float);
+        VkBufferCopy copy{slot * bytes, 0u, bytes};
+        vkCmdCopyBuffer(cmd, out_full.buf, host_out_full.buf, 1u, &copy);
         submit_wait();
-        std::vector<float> m4_v0(V);
+        std::vector<float> result(V);
         void* p = nullptr;
-        vkMapMemory(vk.device(), host_out_full.mem, 0, static_cast<uint64_t>(V) * sizeof(float), 0, &p);
-        std::memcpy(m4_v0.data(), p, static_cast<uint64_t>(V) * sizeof(float));
+        vkMapMemory(vk.device(), host_out_full.mem, 0, bytes, 0, &p);
+        std::memcpy(result.data(), p, bytes);
         vkUnmapMemory(vk.device(), host_out_full.mem);
-        uint32_t m4_mismatches = 0u;
-        for (uint32_t i = 0u; i < V; ++i) {
-            if (std::memcmp(&m4_v0[i], &full_v[i], sizeof(float)) != 0) ++m4_mismatches;
-        }
-        check(m4_mismatches == 0u, "lm_head_q8 SPEC_M=4 slot-0 logits are 0-ULP bit-exact vs SPEC_M=1");
+        return result;
+    };
+    std::vector<std::vector<float>> reference;
+    for (uint32_t t = 0; t < 4; ++t) reference.push_back(read_logits(t));
+    for (uint32_t t = 0; t < 4; ++t) {
+        x_slot = t;
+        dispatch_lm(1u, V, 0ULL, out_full, false, &us_tmp);
+        check(std::memcmp(read_logits(0).data(), reference[t].data(), V * sizeof(float)) == 0,
+              "padded M=4 LM logits match M=1 bitwise");
+    }
+    x_slot = 0;
+    for (uint32_t m : {2u, 3u}) {
+        dispatch_lm(m, V, 0ULL, out_full, false, &us_tmp);
+        for (uint32_t t = 0; t < m; ++t)
+            check(std::memcmp(read_logits(t).data(), reference[t].data(), V * sizeof(float)) == 0,
+                  "padded M=2/3 LM logits match M=4 bitwise");
     }
 
     vkDestroyQueryPool(vk.device(), qpool, nullptr);
@@ -1129,10 +1251,472 @@ void test_slice6_elastic_mtp_warmup_and_h2d_lfu(const VkContext& vk) {
     arena.shutdown();
 }
 
+void test_11layer_bda_coverage_and_32k_264k_boundaries(const VkContext& vk) {
+    std::fprintf(stderr, "\n[5] 11-Layer (0..10 incl. MTP) BDA Coverage @ 32,768 & 264,064 + Live M=2 32k Heavy-Tie GPU Check...\n");
+
+    VramArena arena;
+    VramArenaConfig acfg{};
+    acfg.arena_bytes         = 4438ULL * 1024ULL * 1024ULL;
+    acfg.qsa_layer_count     = kNumTotalQsaLayers;   // 11 (0..9 main + 10 MTP)
+    acfg.qsa_idx_slabs       = kQsaIdxSlabsAll264k;  // 46 slabs
+    acfg.qsa_kv_slabs        = kQsaKvSlabsAll264k;   // 811 slabs
+    acfg.promo_staging_slots = 0u;
+    acfg.elastic_vram        = true;
+    acfg.initial_kv_slabs    = VramArena::required_kv_slabs_for_seq_len(
+        0u, acfg.qsa_kv_slabs, 4u, 16u, acfg.qsa_layer_count);
+
+    std::string err;
+    const Q4Status ast = arena.init(vk, acfg, &err);
+    check(is_ok(ast), "11L VramArena(4438 MiB, elastic=true) init succeeded");
+    if (!is_ok(ast)) return;
+
+    auto* kv_tbl  = new Q4QsaKvPageBdaTable();
+    auto* idx_tbl = new Q4QsaIdxPageBdaTable();
+    std::memset(kv_tbl, 0, sizeof(*kv_tbl));
+    std::memset(idx_tbl, 0, sizeof(*idx_tbl));
+
+    const uint32_t num_qsa_layers      = arena.qsa_layer_count();
+    const uint32_t kv_pages_per_layer  = (arena.qsa_kv_slab_count() * kQsaKvPagesPerSlab) / num_qsa_layers;
+    const uint32_t idx_pages_per_layer = (arena.qsa_idx_slab_count() * kQsaIdxPagesPerSlab) / num_qsa_layers;
+    const uint32_t kv_cnt  = std::min(kv_pages_per_layer, kQsaKvMaxPagesPerLayer);
+    const uint32_t idx_cnt = std::min(idx_pages_per_layer, kQsaIdxMaxPagesPerLayer);
+    check(num_qsa_layers == 11u, "11L arena qsa_layer_count == 11");
+    check(kv_cnt == kQsaKvMaxPagesPerLayer, "11L kv_cnt covers all 4,128 pages (264,192 tok)");
+    check(idx_cnt == kQsaIdxMaxPagesPerLayer, "11L idx_cnt covers all 129 indexer pages (264,192 tok)");
+
+    uint32_t global_kv_page = 0u;
+    for (uint32_t p = 0u; p < kv_cnt; ++p) {
+        for (uint32_t ql = 0u; ql < num_qsa_layers; ++ql) {
+            const uint32_t slab = global_kv_page / kQsaKvPagesPerSlab;
+            const uint32_t in_s = global_kv_page % kQsaKvPagesPerSlab;
+            kv_tbl->bda[ql][p]  = arena.kv_slab_bda(slab) + static_cast<uint64_t>(in_s) * kQsaKvPageBytes;
+            ++global_kv_page;
+        }
+    }
+    uint32_t global_idx_page = 0u;
+    for (uint32_t p = 0u; p < idx_cnt; ++p) {
+        for (uint32_t ql = 0u; ql < num_qsa_layers; ++ql) {
+            const uint32_t slab = global_idx_page / kQsaIdxPagesPerSlab;
+            const uint32_t in_s = global_idx_page % kQsaIdxPagesPerSlab;
+            idx_tbl->bda[ql][p] = arena.idx_slab_bda(slab) + static_cast<uint64_t>(in_s) * kQsaIdxPageBytes;
+            ++global_idx_page;
+        }
+    }
+
+    auto verify_range_non_null_and_disjoint = [&](uint32_t seq_len_target, uint32_t pos_lo, uint32_t pos_hi) {
+        const uint32_t req = arena.required_kv_slabs(seq_len_target, 4u, 16u);
+        arena.set_active_kv_slabs(req);
+        const uint64_t frontier_bda = arena.base_bda() + arena.top_down_frontier_offset();
+        const uint64_t bottom_bda   = arena.base_bda() + arena.bottom_up_end_offset();
+        const uint64_t arena_end    = arena.base_bda() + arena.arena_bytes();
+        check(bottom_bda <= frontier_bda, "11L bottom_up_end <= top_down_frontier");
+
+        uint32_t null_kv = 0u, null_idx = 0u, overlap_kv = 0u, oob_bda = 0u;
+        for (uint32_t pos = pos_lo; pos <= pos_hi; ++pos) {
+            const uint32_t kv_p  = pos / kQsaKvPageTokens;
+            const uint32_t idx_p = pos / 2048u; // 512 blocks/page * 4 tokens/block
+            for (uint32_t ql = 0u; ql < num_qsa_layers; ++ql) {
+                const uint64_t kb = kv_tbl->bda[ql][kv_p];
+                const uint64_t ib = idx_tbl->bda[ql][idx_p];
+                if (kb == 0ULL) ++null_kv;
+                if (ib == 0ULL) ++null_idx;
+                if (kb < frontier_bda) ++overlap_kv;
+                if (kb + kQsaKvPageBytes > arena_end || ib + kQsaIdxPageBytes > arena_end) ++oob_bda;
+            }
+        }
+        check(null_kv == 0u, "11L zero null KV page BDAs in boundary range");
+        check(null_idx == 0u, "11L zero null Idx page BDAs in boundary range");
+        check(overlap_kv == 0u, "11L zero KV/elastic slot overlap in boundary range");
+        check(oob_bda == 0u, "11L zero OOB KV/Idx BDAs in boundary range");
+    };
+
+    // Check 32,768..32,799 (page 512 / idx_page 16), then full reset -> 264,192 -> repop(32,768), then 264,064..264,191
+    verify_range_non_null_and_disjoint(32768u, 32768u, 32799u);
+    arena.set_active_kv_slabs(arena.required_kv_slabs(0u, 4u, 16u));
+    arena.set_active_kv_slabs(arena.required_kv_slabs(kQsaMaxSeqLen, 4u, 16u));
+    verify_range_non_null_and_disjoint(32768u, 32768u, 32799u);
+    verify_range_non_null_and_disjoint(kQsaMaxSeqLen - 128u, kQsaMaxSeqLen - 128u, kQsaMaxSeqLen - 1u);
+
+    delete kv_tbl;
+    delete idx_tbl;
+
+    // Live RX 7600 GPU check: qsa_indexer_top512_select at M=2, num_blocks=8,195 (pos=32,776) Heavy-Tie Path!
+    SingleLayerPipelines p1c;
+    const Q4Status pst = p1c.init(vk.device(), QWEN4_SHADER_DIR, "");
+    check(is_ok(pst), "SingleLayerPipelines init for 32k M=2 top512 GPU test");
+    if (is_ok(pst)) {
+        const uint32_t M = 2u;
+        const uint32_t num_blocks = 8195u;
+        const uint32_t score_stride = (num_blocks + 3u) & ~3u; // 8196
+        VramBuf scores_b{}, hist_b{}, out_b{};
+        const uint32_t host_mt = vk.gtt_staging_mem_type();
+        check(alloc_buf(vk, M * score_stride * sizeof(uint32_t), host_mt, true, &scores_b, &err), "alloc 32k scores");
+        check(alloc_buf(vk, M * 2048ULL * sizeof(uint32_t), host_mt, true, &hist_b, &err), "alloc 32k hist");
+        check(alloc_buf(vk, M * 512ULL * sizeof(uint32_t), host_mt, true, &out_b, &err), "alloc 32k out");
+
+        uint32_t* sc_ptr = nullptr;
+        uint32_t* hi_ptr = nullptr;
+        uint32_t* ou_ptr = nullptr;
+        vkMapMemory(vk.device(), scores_b.mem, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&sc_ptr));
+        vkMapMemory(vk.device(), hist_b.mem,   0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&hi_ptr));
+        vkMapMemory(vk.device(), out_b.mem,    0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&ou_ptr));
+        std::memset(hi_ptr, 0, M * 2048u * sizeof(uint32_t));
+        std::memset(ou_ptr, 0xFF, M * 512u * sizeof(uint32_t));
+
+        auto coarse_bin_11 = [](uint32_t su) noexcept -> uint32_t {
+            if ((su & 0x80000000u) == 0u) return 0u;
+            uint32_t b = (su >> 20u) & 0x7FFu;
+            return (b == 0u) ? 1u : b;
+        };
+
+        // m=0: all-zero ReLU heavy tie (MTP L10); m=1: mixed positive + 6,000 ReLU-zero ties (Main QSA)
+        for (uint32_t m = 0u; m < M; ++m) {
+            for (uint32_t b = 0u; b < num_blocks; ++b) {
+                uint32_t su = 0x80000000u; // +0.0f
+                if (b < 16u || b >= num_blocks - 256u) {
+                    su = 0xFFFFFFFFu;
+                } else if (m == 1u && (b % 37u == 0u)) {
+                    float f = 0.05f + static_cast<float>(b % 100u) * 0.01f;
+                    uint32_t u = 0u;
+                    std::memcpy(&u, &f, 4u);
+                    su = u | 0x80000000u;
+                }
+                sc_ptr[m * score_stride + b] = su;
+                hi_ptr[m * 2048u + coarse_bin_11(su)] += 1u;
+            }
+        }
+
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.queueFamilyIndex = vk.compute_queue_family();
+        vkCreateCommandPool(vk.device(), &cpci, nullptr, &pool);
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1u;
+        vkAllocateCommandBuffers(vk.device(), &cbai, &cmd);
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        vkCreateFence(vk.device(), &fci, nullptr, &fence);
+
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &cbbi);
+        const auto& pipe = p1c.qsa_indexer_top512_select();
+        PcQsaIndexerTop512Select pc{};
+        pc.scores_u32_addr  = scores_b.bda;
+        pc.hist_global_addr = hist_b.bda;
+        pc.out_blk_ids_addr = out_b.bda;
+        pc.num_blocks       = num_blocks;
+        pc.score_stride     = score_stride;
+        pc.k_top            = 512u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+        vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, 1u, M, 1u);
+        vkEndCommandBuffer(cmd);
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1u;
+        si.pCommandBuffers = &cmd;
+        const bool sub_ok = (vkQueueSubmit(vk.compute_queue(), 1u, &si, fence) == VK_SUCCESS) &&
+                            (vkWaitForFences(vk.device(), 1u, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+        check(sub_ok, "Live RX 7600 M=2 32k Heavy-Tie qsa_indexer_top512_select submit/wait OK");
+
+        bool ids_valid = true;
+        for (uint32_t m = 0u; m < M; ++m) {
+            for (uint32_t i = 0u; i < 512u; ++i) {
+                const uint32_t bid = ou_ptr[m * 512u + i];
+                if (bid >= num_blocks || (i > 0u && bid <= ou_ptr[m * 512u + i - 1u])) {
+                    ids_valid = false;
+                }
+            }
+        }
+        check(ids_valid, "M=2 32k Heavy-Tie top512 emitted 512 strictly ascending valid block IDs (< 8,195)");
+
+        vkUnmapMemory(vk.device(), scores_b.mem);
+        vkUnmapMemory(vk.device(), hist_b.mem);
+        vkUnmapMemory(vk.device(), out_b.mem);
+        vkDestroyFence(vk.device(), fence, nullptr);
+        vkDestroyCommandPool(vk.device(), pool, nullptr);
+        free_buf(vk.device(), scores_b);
+        free_buf(vk.device(), hist_b);
+        free_buf(vk.device(), out_b);
+        p1c.destroy();
+    }
+
+    std::fprintf(stderr, "  [11L-bda-32k-264k] all 11 QSA layers non-null & overlap=0 @ 32,768..32,799 & 264,064..264,191 [PASS]\n");
+    arena.shutdown();
+}
+
 } // namespace
 
-int main() {
+namespace qwen4::runtime {
+struct ElasticResetTest {
+    static void trace(const VkContext& vk) {
+        auto owner = std::make_unique<DecodeScheduler>();
+        auto& s = *owner;
+        std::string err;
+        if (!is_ok(s.rebar_.init(vk, &err))) {
+            check(false, "trace fixture ReBAR init");
+            return;
+        }
+        char dir[] = "/tmp/q4trace-XXXXXX";
+        if (!mkdtemp(dir)) {
+            check(false, "trace fixture private output");
+            return;
+        }
+        const auto path = std::string(dir) + "/live.q4rtr";
+        s.committed_trace_path_ = path;
+        s.promo_.pressure[3].wait_us = 500;
+        for (unsigned l = 0; l < 40; ++l)
+            for (unsigned m = 0; m < 4; ++m)
+                for (unsigned i = 0; i < 8; ++i)
+                    s.rebar_.mailbox()->route_trace[l][m].expert_id[i] = m * 8 + i;
+        const uint32_t ids[] = {10, 20, 30, 40};
+        for (unsigned i = 0; i < 257; ++i) {
+            s.staged_route_active_m_ = 4;
+            s.commit_tokens(ids, 2);
+        }
+        s.flush_committed_trace();
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto file = i ? path + ".1.q4rtr" : path;
+            std::ifstream stream(file, std::ios::binary);
+            Q4rtrHeader header{};
+            stream.read(reinterpret_cast<char*>(&header), sizeof(header));
+            check(stream && header.num_tokens == (i ? 2u : 512u), "exact committed shard length");
+            for (unsigned t = 0; t < header.num_tokens; ++t) {
+                Q4rtrLayerRecord records[40]{};
+                stream.read(reinterpret_cast<char*>(records), sizeof(records));
+                check(stream && records[3].expert_id[0] == 8*(t%2), "rejected rows excluded from trace");
+            }
+            std::ifstream waits(file + ".wait_us");
+            double wait = 0;
+            for (unsigned l = 0; l <= 3; ++l) waits >> wait;
+            check(waits && wait == 500, "trace pressure sidecar");
+            if (!std::getenv("Q4_KEEP_TRACE_FIXTURE")) {
+                std::remove(file.c_str());
+                std::remove((file + ".wait_us").c_str());
+            }
+        }
+        if (std::getenv("Q4_KEEP_TRACE_FIXTURE")) std::fprintf(stderr, "[trace] dir=%s\n", dir);
+        else std::remove(dir);
+    }
+
+    static bool run(const char* model, const char* engram, const char* manifest, std::string& err) {
+        DecodeSchedulerInitParams p{};
+        p.q4k_path = model;
+        p.engram_path = engram;
+        p.config.profile = Q4RuntimeProfile::HEADLESS_264K;
+        p.config.max_context_tokens = kQsaMaxSeqLen;
+        p.config.mtp_depth = 1;
+        p.config.elastic_vram = true;
+        p.config.enable_headless_lfu_promo = p.enable_headless_lfu_promo = true;
+        if (manifest) p.ert_manifest_path = manifest;
+        p.config.ram_4p5_budget = p.ram_4p5_budget = manifest ? 1024 : 2000;
+        p.cpu_moe_int8_act = manifest != nullptr;
+        p.enable_prefill_warmup = false;
+        auto owner = std::make_unique<DecodeScheduler>();
+        auto& s = *owner;
+        if (!is_ok(s.init(p, &err)) || s.elastic_slots_.empty()) return false;
+        if (manifest && (!s.vk().has_dedicated_sdma_queue() || s.uring_pool_.num_slots_4p5() != 1024)) return false;
+        const auto high = s.elastic_slots_.back();
+        s.promo_.seed_expert_heat(high.layer_id, high.expert_id, 60000);
+        for (const auto& x : s.elastic_slots_)
+            if (x.vram_slot + 33 < s.arena_.hot_expert_slot_count())
+                s.promo_.seed_expert_heat(x.layer_id, x.expert_id, 200);
+        std::vector<uint32_t> hits(40 * kExpertsPerLayer, 0);
+        for (uint32_t l = 2; l < 38; ++l) {
+            for (uint32_t e = 0; e < kExpertsPerLayer; ++e) {
+                const auto& entry = s.ert_.entry(l, e);
+                if (ert_get_tier(entry) == Q4ExpertTier::LOC_RAM_SLOT &&
+                    s.ram_shadow_format(ert_get_ram_slot(entry)))
+                    s.promo_.seed_expert_heat(l, e, 100);
+            }
+        }
+        TurnBoundaryPromoStats stats{};
+        if (!is_ok(s.run_turn_boundary_slab4p5_promo(32, &stats, &err)) || !stats.nvme_promoted)
+            return false;
+        if (!is_ok(s.ensure_kv_capacity(135000, &err))) return false;
+        s.set_seq_len(135000);
+        const auto& relocated = s.ert_.entry(high.layer_id, high.expert_id);
+        if (ert_get_tier(relocated) != Q4ExpertTier::LOC_VRAM_SLOT ||
+            ert_get_vram_slot(relocated) >= s.arena_.hot_expert_slot_count()) return false;
+        if (!is_ok(s.reset_sequence(&err)) || !is_ok(s.ensure_kv_capacity(10291, &err))) return false;
+        std::vector<uint32_t> prompt(10291, 314);
+        if (!is_ok(s.prefill_tokens(prompt.data(), 10291, nullptr, &err))) return false;
+        if (manifest) {
+            // Check actual native bytes, including tensor scales, before and
+            // after two ordinary tool-output extensions at a fixed frontier.
+            auto image = std::make_unique<Q4Nvfp4ExpertSlot>();
+            auto verify = [&] {
+                unsigned checked = 0;
+                for (auto it = s.elastic_slots_.rbegin(); it != s.elastic_slots_.rend(); ++it) {
+                    if (!it->active) continue;
+                    const auto& row = s.ert_.entry(it->layer_id, it->expert_id);
+                    if (ert_get_vram_slot(row) != it->vram_slot || ert_get_ram_slot(row) != it->ram_slot ||
+                        ert_get_format_id(row) || it->ram_format_id ||
+                        !is_ok(s.read_from_vram(s.arena_.buffer(), s.arena_.expert_slot_offset(it->vram_slot),
+                                             image.get(), sizeof(*image), &err)) ||
+                        std::memcmp(image.get(), it->ram_ptr, sizeof(*image))) return false;
+                    if (++checked == kPrefillReserve) return true;
+                }
+                return false;
+            };
+            if (!verify()) return false;
+            for (unsigned n : {49u, 128u}) {
+                PrefillStats ps{};
+                if (!is_ok(s.prefill_tokens(prompt.data(), n, &ps, &err)) ||
+                    ps.restore_slab_reads || ps.restore_ram_slots != ps.borrowed_vram_slots || !verify()) return false;
+            }
+        }
+        for (uint32_t l = 2; l < 38; ++l)
+            for (uint32_t e = 0; e < kExpertsPerLayer; ++e)
+                if (ert_get_tier(s.ert_.entry(l, e)) == Q4ExpertTier::LOC_RAM_SLOT)
+                    hits[ert_flat_index(l, e)] = 10;
+        uint32_t warmed = 0;
+        if (!is_ok(s.apply_prefill_elastic_warmup(hits.data(), &err, 384, &warmed, true)) ||
+            warmed != 384 || s.ert_.verify_ert_hybrid_invariants(40, s.unpin_exit_bnd_cached_) != Q4Error::OK)
+            return false;
+        auto slot = std::make_unique<Q4Nvfp4ExpertSlot>();
+        const auto& a = s.arena_;
+        for (uint32_t i = 0; i < a.hot_expert_slot_count(); ++i) {
+            const auto off = a.expert_slot_offset(i);
+            if (off + sizeof(*slot) > a.kv_slab_offset(a.active_kv_slab_count() - 1) ||
+                !is_ok(s.read_from_vram(a.buffer(), off, slot.get(), sizeof(*slot), &err)) ||
+                slot->meta_tail.fmt_id != 0 ||
+                io::crc32c_hw(slot.get(), offsetof(Q4Nvfp4ExpertSlot, meta_tail)) != slot->meta_tail.crc32c)
+                return false;
+        }
+        DecodeStepOutput result{};
+        Q4LmHeadOut draft{};
+        return is_ok(s.step_decode(prompt.data(), 1, &result, true, &err)) &&
+               is_ok(s.run_mtp_draft_step(result.lm_out[0].argmax_id, s.seq_len(), &draft, &err)) &&
+               !s.device_lost() && s.telemetry().total_disk_misses == 0 &&
+               s.telemetry().hq2_promo_violations == 0;
+    }
+};
+}
+
+static void test_mid_decode_guard(uint32_t budget) {
+    ErtTable ert;
+    ert.set_allow_exit_boundary_ram4p5(true);
+    uint32_t q3 = budget, native = 511;
+    for (unsigned l = 0; l < 40; ++l) {
+        for (unsigned e = 0; e < 256; ++e) {
+            const bool entry = l < 2, exit = l >= 38;
+            const bool base = entry || (l == 38 && e == 0);
+            const bool elastic = (l == 38 && e == 1) || (l == 2 && e < 4);
+            const auto vslot = base ? (entry ? l*256+e : 512u) :
+                elastic ? (exit ? 517u : 513+e) : kErtInvalidVramSlot;
+            const auto rslot = base ? kErtInvalidRamSlot : exit ? (l-38)*256+e-1 :
+                (elastic || native == budget) ? q3++ : native++;
+            check(ert.set_entry(l, e, base || elastic ? Q4ExpertTier::LOC_VRAM_SLOT : Q4ExpertTier::LOC_RAM_SLOT,
+                    entry ? Q4ErtLockState::PINNED : Q4ErtLockState::UNLOCKED,
+                    !base && !elastic && rslot >= budget, entry || exit, vslot, rslot,
+                    base ? nullptr : &ert, kNumLayers) == Q4Error::OK, "mixed ERT entry");
+        }
+    }
+    check(ert.verify_ert_hybrid_invariants(40, true) == Q4Error::OK && native == budget, "mixed ERT HQ");
+    PromoPrefetchController policy;
+    PromoPrefetchConfig cfg{};
+    cfg.headless_lfu_enabled = true;
+    policy.init(cfg, 518);
+    policy.set_base_vram_hot_slots(513);
+    policy.seed_headless_vram_prior(ert);
+    policy.seed_expert_heat(38, 1, 200);
+    policy.seed_expert_heat(39, 2, 100);
+    policy.seed_expert_heat(2, 4, 4);
+    std::vector<HeadlessSwapPair> swaps;
+    policy.advance_headless_committed_tokens(128);
+    policy.select_headless_lfu_swaps(ert, &swaps, budget);
+    check(swaps.empty() && policy.blocked_exit_cap && policy.blocked_asym_shadow,
+          "exit cap and Q3 ratio block both candidates");
+    policy.seed_expert_heat(2, 4, 5);
+    policy.promoted(2, 0);
+    policy.select_headless_lfu_swaps(ert, &swaps, budget);
+    check(swaps.size() == 1 && swaps[0].ram_layer == 2 && swaps[0].vram_expert == 1,
+          "blocked hot exit cannot obscure interior candidate");
+    policy.advance_headless_committed_tokens(127);
+    policy.select_headless_lfu_swaps(ert, &swaps, budget);
+    check(swaps.size() == 1 && swaps[0].vram_expert == 1, "Q3 protection until token 128");
+    policy.advance_headless_committed_tokens(1);
+    policy.select_headless_lfu_swaps(ert, &swaps, budget);
+    check(swaps.size() == 1 && swaps[0].vram_expert == 0, "Q3 cooldown expires");
+}
+
+int main(int argc, char** argv) {
+    if (argc != 1) {
+        if ((argc != 4 && argc != 5) || std::strcmp(argv[1], "--tty-live-reset") ||
+            std::getenv("DISPLAY") || std::getenv("WAYLAND_DISPLAY")) return 2;
+        std::string error;
+        const bool ok = ElasticResetTest::run(argv[2], argv[3], argc == 5 ? argv[4] : nullptr, error);
+        std::fprintf(stderr, "135000 -> 10291 live reset %s %s\n", ok ? "PASS" : "FAIL", error.c_str());
+        return ok ? 0 : 1;
+    }
     std::fprintf(stderr, "=== test_elastic_vram_arena (Slice 4A + Slice 5 + Slice 6) ===\n");
+    test_mid_decode_guard(512);
+    test_mid_decode_guard(1024);
+    PromoPrefetchController policy;
+    policy.seed_expert_heat(2, 0, 10);
+    policy.seed_expert_heat(3, 0, 6);
+    for (int i = 0; i < 80; ++i) policy.observe_wait(3, 500);
+    check(policy.score(3, 0) > policy.score(2, 0), "exposed waiting protects lower heat");
+    check(policy.score(3, 1) == 0, "no zero-heat promotion");
+    policy.promoted(3, 0);
+    check(policy.protected_hot(3, 0), "new promotions receive a cooldown");
+    policy.weighted = false;
+    check(!policy.protected_hot(3, 0), "legacy policy bypasses cooldown");
+    check(policy.score(3, 0) == 6, "legacy score");
+    policy.weighted = true;
+    for (auto budget : {512u, 768u, 1024u, 1536u, 2000u}) {
+        PromoPrefetchController guard;
+        PromoPrefetchConfig config{};
+        config.wayland_mode = false;
+        config.headless_lfu_enabled = true;
+        guard.init(config, 940);
+        check(!guard.allow_mid_swap(10, 4, true, 32, false, 0, 940), "128-token Q3 cooldown");
+        guard.advance_headless_committed_tokens(128);
+        check(!guard.allow_mid_swap(8, 4, true, 32, false, 0, 940) &&
+              guard.allow_mid_swap(9, 4, true, 32, false, 0, 940) &&
+              guard.allow_mid_swap(6, 4, false, 32, false, 0, 940), "shadow hysteresis");
+        check(!guard.allow_mid_swap(100, 1, false, 0, true, 67, 337) &&
+              guard.allow_mid_swap(100, 1, false, 0, true, 66, 337) &&
+              guard.blocked_exit_cap == 1 && guard.blocked_asym_shadow == 2, "moving exit cap");
+        uint64_t bytes = 0;
+        for (auto plan : io::UringPool::plan_dual_format_slices(budget, 8630-budget))
+            bytes += plan.alloc_bytes;
+        std::fprintf(stderr, "[pool] budget=%u allocated_mib=%lu\n", budget, bytes >> 20);
+        check((bytes >> 20) == (budget == 512 ? 11592u : budget == 768 ? 11688u :
+              budget == 1024 ? 11784u : budget == 1536 ? 11974u : 12146u), "aligned pool allocation");
+        struct Slot { unsigned vram_slot, id, ram_format_id; bool active; };
+        std::array<Slot, 940> slots{};
+        for (unsigned i = 0; i < slots.size(); ++i)
+            slots[i] = {i, i, unsigned(i < 940 - std::min(budget-443, kPrefillReserve)), true};
+        auto score = [&](const Slot& x) { return policy.score(x.id == 939 ? 3 : 2, 0); };
+        auto exchange = [](Slot& a, Slot& b) {
+            std::swap(a.id, b.id);
+            std::swap(a.ram_format_id, b.ram_format_id);
+            return Q4Error::OK;
+        };
+        for (auto cap : {940u, 882u, 940u, 536u, 337u, 940u, 337u}) {
+            check(retain_survivors(slots, cap, score, exchange) == Q4Error::OK, "KV survivor ranking");
+            for (auto& x : slots) x.active = x.vram_slot < cap;
+            check(pack_native_tail(slots, cap, exchange) == Q4Error::OK, "moving native suffix");
+            std::array<bool, 940> seen{};
+            for (auto x : slots) {
+                check(!seen[x.id] && (x.id != 939 || x.active), "unique owner and high value retained");
+                seen[x.id] = true;
+                if (x.active && x.vram_slot + std::min(budget-443, kPrefillReserve) >= cap)
+                    check(!x.ram_format_id, "native suffix available without slab restore");
+            }
+        }
+    }
     VkContext vk;
     std::string err;
     if (!is_ok(vk.init({}, &err))) {
@@ -1140,10 +1724,12 @@ int main() {
         return 1;
     }
 
+    ElasticResetTest::trace(vk);
     test_elastic_arena_and_ert(vk);
     test_lm_head_shortlist_isa_parity_and_speed(vk);
     test_freq_priority_elastic_lfu_and_eviction(vk);
     test_slice6_elastic_mtp_warmup_and_h2d_lfu(vk);
+    test_11layer_bda_coverage_and_32k_264k_boundaries(vk);
 
     vk.shutdown();
     if (g_fails == 0) {

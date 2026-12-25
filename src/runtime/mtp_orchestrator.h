@@ -104,6 +104,8 @@ public:
                       uint32_t top_k,
                       float top_p,
                       float presence_penalty) noexcept;
+    bool auto_depth = false;
+    DepthPolicy policy{};
     void set_mtp_depth(uint32_t depth) noexcept { mtp_depth_ = std::min(depth, 3u); }
     void set_mtp_p_min(float p_min) noexcept { mtp_p_min_ = std::clamp(p_min, 0.0f, 1.0f); }
     float mtp_p_min() const noexcept { return mtp_p_min_; }

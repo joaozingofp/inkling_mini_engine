@@ -102,14 +102,14 @@ void main() {
             uvec4 gl = wg_q8.data[w_row_u4 + b * 2u + 0u];
             uvec4 gh = wg_q8.data[w_row_u4 + b * 2u + 1u];
             float gs = float(wg_scl.data[scl_row_base + b]);
-            g0 = fma(q8_dot32_x(gl, gh, pc.x_addr, 0u * QWEN4_HIDDEN_DIM + koff, x_is_f32), gs, g0);
-            g1 = fma(q8_dot32_x(gl, gh, pc.x_addr, 1u * QWEN4_HIDDEN_DIM + koff, x_is_f32), gs, g1);
+            g0 = fma(q8_dot32_x(gl, gh, pc.x_addr, 0u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), gs, g0);
+            g1 = fma(q8_dot32_x(gl, gh, pc.x_addr, 1u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), gs, g1);
 
             uvec4 ul = wu_q8.data[w_row_u4 + b * 2u + 0u];
             uvec4 uh = wu_q8.data[w_row_u4 + b * 2u + 1u];
             float us = float(wu_scl.data[scl_row_base + b]);
-            u0 = fma(q8_dot32_x(ul, uh, pc.x_addr, 0u * QWEN4_HIDDEN_DIM + koff, x_is_f32), us, u0);
-            u1 = fma(q8_dot32_x(ul, uh, pc.x_addr, 1u * QWEN4_HIDDEN_DIM + koff, x_is_f32), us, u1);
+            u0 = fma(q8_dot32_x(ul, uh, pc.x_addr, 0u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), us, u0);
+            u1 = fma(q8_dot32_x(ul, uh, pc.x_addr, 1u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), us, u1);
         }
         g0 = subgroupAdd(g0); u0 = subgroupAdd(u0);
         g1 = subgroupAdd(g1); u1 = subgroupAdd(u1);
@@ -126,16 +126,16 @@ void main() {
             uvec4 gl = wg_q8.data[w_row_u4 + b * 2u + 0u];
             uvec4 gh = wg_q8.data[w_row_u4 + b * 2u + 1u];
             float gs = float(wg_scl.data[scl_row_base + b]);
-            g0 = fma(q8_dot32_x(gl, gh, pc.x_addr, 0u * QWEN4_HIDDEN_DIM + koff, x_is_f32), gs, g0);
-            g1 = fma(q8_dot32_x(gl, gh, pc.x_addr, 1u * QWEN4_HIDDEN_DIM + koff, x_is_f32), gs, g1);
-            g2 = fma(q8_dot32_x(gl, gh, pc.x_addr, 2u * QWEN4_HIDDEN_DIM + koff, x_is_f32), gs, g2);
+            g0 = fma(q8_dot32_x(gl, gh, pc.x_addr, 0u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), gs, g0);
+            g1 = fma(q8_dot32_x(gl, gh, pc.x_addr, 1u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), gs, g1);
+            g2 = fma(q8_dot32_x(gl, gh, pc.x_addr, 2u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), gs, g2);
 
             uvec4 ul = wu_q8.data[w_row_u4 + b * 2u + 0u];
             uvec4 uh = wu_q8.data[w_row_u4 + b * 2u + 1u];
             float us = float(wu_scl.data[scl_row_base + b]);
-            u0 = fma(q8_dot32_x(ul, uh, pc.x_addr, 0u * QWEN4_HIDDEN_DIM + koff, x_is_f32), us, u0);
-            u1 = fma(q8_dot32_x(ul, uh, pc.x_addr, 1u * QWEN4_HIDDEN_DIM + koff, x_is_f32), us, u1);
-            u2 = fma(q8_dot32_x(ul, uh, pc.x_addr, 2u * QWEN4_HIDDEN_DIM + koff, x_is_f32), us, u2);
+            u0 = fma(q8_dot32_x(ul, uh, pc.x_addr, 0u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), us, u0);
+            u1 = fma(q8_dot32_x(ul, uh, pc.x_addr, 1u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), us, u1);
+            u2 = fma(q8_dot32_x(ul, uh, pc.x_addr, 2u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), us, u2);
         }
         g0 = subgroupAdd(g0); u0 = subgroupAdd(u0);
         g1 = subgroupAdd(g1); u1 = subgroupAdd(u1);
@@ -155,18 +155,18 @@ void main() {
             uvec4 gl = wg_q8.data[w_row_u4 + b * 2u + 0u];
             uvec4 gh = wg_q8.data[w_row_u4 + b * 2u + 1u];
             float gs = float(wg_scl.data[scl_row_base + b]);
-            g0 = fma(q8_dot32_x(gl, gh, pc.x_addr, 0u * QWEN4_HIDDEN_DIM + koff, x_is_f32), gs, g0);
-            if (m_lim > 1u) g1 = fma(q8_dot32_x(gl, gh, pc.x_addr, 1u * QWEN4_HIDDEN_DIM + koff, x_is_f32), gs, g1);
-            if (m_lim > 2u) g2 = fma(q8_dot32_x(gl, gh, pc.x_addr, 2u * QWEN4_HIDDEN_DIM + koff, x_is_f32), gs, g2);
-            if (m_lim > 3u) g3 = fma(q8_dot32_x(gl, gh, pc.x_addr, 3u * QWEN4_HIDDEN_DIM + koff, x_is_f32), gs, g3);
+            g0 = fma(q8_dot32_x(gl, gh, pc.x_addr, 0u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), gs, g0);
+            if (m_lim > 1u) g1 = fma(q8_dot32_x(gl, gh, pc.x_addr, 1u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), gs, g1);
+            if (m_lim > 2u) g2 = fma(q8_dot32_x(gl, gh, pc.x_addr, 2u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), gs, g2);
+            if (m_lim > 3u) g3 = fma(q8_dot32_x(gl, gh, pc.x_addr, 3u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), gs, g3);
 
             uvec4 ul = wu_q8.data[w_row_u4 + b * 2u + 0u];
             uvec4 uh = wu_q8.data[w_row_u4 + b * 2u + 1u];
             float us = float(wu_scl.data[scl_row_base + b]);
-            u0 = fma(q8_dot32_x(ul, uh, pc.x_addr, 0u * QWEN4_HIDDEN_DIM + koff, x_is_f32), us, u0);
-            if (m_lim > 1u) u1 = fma(q8_dot32_x(ul, uh, pc.x_addr, 1u * QWEN4_HIDDEN_DIM + koff, x_is_f32), us, u1);
-            if (m_lim > 2u) u2 = fma(q8_dot32_x(ul, uh, pc.x_addr, 2u * QWEN4_HIDDEN_DIM + koff, x_is_f32), us, u2);
-            if (m_lim > 3u) u3 = fma(q8_dot32_x(ul, uh, pc.x_addr, 3u * QWEN4_HIDDEN_DIM + koff, x_is_f32), us, u3);
+            u0 = fma(q8_dot32_x(ul, uh, pc.x_addr, 0u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), us, u0);
+            if (m_lim > 1u) u1 = fma(q8_dot32_x(ul, uh, pc.x_addr, 1u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), us, u1);
+            if (m_lim > 2u) u2 = fma(q8_dot32_x(ul, uh, pc.x_addr, 2u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), us, u2);
+            if (m_lim > 3u) u3 = fma(q8_dot32_x(ul, uh, pc.x_addr, 3u * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_f32), us, u3);
         }
         g0 = subgroupAdd(g0); u0 = subgroupAdd(u0);
         if (m_lim > 1u) { g1 = subgroupAdd(g1); u1 = subgroupAdd(u1); }

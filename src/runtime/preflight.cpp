@@ -58,6 +58,7 @@ MeminfoSnapshot sample_meminfo() noexcept {
         if (end == p) continue;
 
         if (key == "MemTotal")        s.mem_total_kib     = val;
+        else if (key == "MemFree")      s.mem_free_kib = val;
         else if (key == "MemAvailable") s.mem_available_kib = val;
         else if (key == "Cached")     s.cached_kib        = val;
         else if (key == "SwapFree")   s.swap_free_kib     = val;

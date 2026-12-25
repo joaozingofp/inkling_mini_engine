@@ -70,12 +70,12 @@ float reduce8_sigmoid(float acc) {
 void store_mixed_vec4(uint m, uint wg_x, uint h_v4, vec4 v, bool out_f16, bool mirror) {
     uint out_v4 = m * h_v4 + wg_x;
     if (out_f16) {
-        Uvec2WO(pc.mixed_out_addr).data[out_v4] = uvec2(
+        Uvec2WO(pc.mixed_out_addr).data[out_v4 + m * (((pc.flags & (1u << 30)) != 0u ? 64u : 0u) >> 2)] = uvec2(
             packHalf2x16(vec2(v.x, v.y)),
             packHalf2x16(vec2(v.z, v.w))
         );
     } else {
-        Vec4WO(pc.mixed_out_addr).data[out_v4] = v;
+        Vec4WO(pc.mixed_out_addr).data[out_v4 + m * (((pc.flags & (1u << 30)) != 0u ? 64u : 0u) >> 2)] = v;
     }
     if (mirror) {
         Vec4WO(pc.rebar_mirror_addr).data[out_v4] = v;
@@ -85,9 +85,9 @@ void store_mixed_vec4(uint m, uint wg_x, uint h_v4, vec4 v, bool out_f16, bool m
 void store_mixed_scalar(uint m, uint d, float mixed, bool out_f16, bool mirror) {
     uint out_idx = m * pc.hidden_dim + d;
     if (out_f16) {
-        F16WO(pc.mixed_out_addr).data[out_idx] = float16_t(mixed);
+        F16WO(pc.mixed_out_addr).data[out_idx + m * ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)] = float16_t(mixed);
     } else {
-        F32WO(pc.mixed_out_addr).data[out_idx] = mixed;
+        F32WO(pc.mixed_out_addr).data[out_idx + m * ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)] = mixed;
     }
     if (mirror) {
         F32WO(pc.rebar_mirror_addr).data[out_idx] = mixed;
@@ -121,7 +121,8 @@ void main() {
     uint64_t z_row_bytes = uint64_t(pc.k_dim) * 4ul;
     uint64_t z0_blk      = pc.z256_addr + uint64_t(k_blk) * 128ul;
     uint     hn_s_off    = s * pc.hidden_dim + d;
-    uint     hn_m_stride = 4u * pc.hidden_dim;
+    // Bit 29 pads only h_norm, bit 30 pads both input and output.
+    uint     hn_m_stride = 4u * pc.hidden_dim + ((pc.flags & (3u << 29)) != 0u ? 64u : 0u);
 
     if (SPEC_M == 1u) {
         float wup0 = reduce8_sigmoid(q8_dot32_f32_blk(w_lo, w_hi, Q8Vec4RO(z0_blk)) * w_sc);

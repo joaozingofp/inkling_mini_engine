@@ -184,13 +184,26 @@ void main() {
         }
     } else if (SPEC_M == 2u) {
         float m0 = 0.0, m1 = 0.0;
-        for (uint b = k_start; b < num_blocks; b += k_step) {
-            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
-            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
-            float sc   = float(w_scl.data[scl_row_base + b]);
-            uint  koff = b * 32u;
-            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * x_stride + koff, x_is_f32), sc, m0);
-            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * x_stride + koff, x_is_f32), sc, m1);
+        if (x_is_f32 && !one_row_wg) {
+            for (uint b = k_start; b < num_blocks; b += k_step) {
+                uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+                uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+                float sc   = float(w_scl.data[scl_row_base + b]);
+                uint64_t xp = pc.x_addr + uint64_t(b) * 128ul;
+                uint64_t pitch = uint64_t(x_stride) * 4ul;
+                vec2 d = q8_dot32_f32_m2_blk(w_lo, w_hi, Q8Vec4RO(xp + 0ul * pitch), Q8Vec4RO(xp + 1ul * pitch));
+                m0 = fma(d[0], sc, m0);
+                m1 = fma(d[1], sc, m1);
+            }
+        } else {
+            for (uint b = k_start; b < num_blocks; b += k_step) {
+                uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+                uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+                float sc   = float(w_scl.data[scl_row_base + b]);
+                uint  koff = b * 32u;
+                m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * x_stride + koff, x_is_f32), sc, m0);
+                m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * x_stride + koff, x_is_f32), sc, m1);
+            }
         }
         if (one_row_wg) {
             m0 = subgroupAdd(m0);
@@ -214,14 +227,28 @@ void main() {
         }
     } else if (SPEC_M == 3u) {
         float m0 = 0.0, m1 = 0.0, m2 = 0.0;
-        for (uint b = k_start; b < num_blocks; b += k_step) {
-            uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
-            uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
-            float sc   = float(w_scl.data[scl_row_base + b]);
-            uint  koff = b * 32u;
-            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * x_stride + koff, x_is_f32), sc, m0);
-            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * x_stride + koff, x_is_f32), sc, m1);
-            m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * x_stride + koff, x_is_f32), sc, m2);
+        if (x_is_f32 && !one_row_wg) {
+            for (uint b = k_start; b < num_blocks; b += k_step) {
+                uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+                uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+                float sc   = float(w_scl.data[scl_row_base + b]);
+                uint64_t xp = pc.x_addr + uint64_t(b) * 128ul;
+                uint64_t pitch = uint64_t(x_stride) * 4ul;
+                vec3 d = q8_dot32_f32_m3_blk(w_lo, w_hi, Q8Vec4RO(xp + 0ul * pitch), Q8Vec4RO(xp + 1ul * pitch), Q8Vec4RO(xp + 2ul * pitch));
+                m0 = fma(d[0], sc, m0);
+                m1 = fma(d[1], sc, m1);
+                m2 = fma(d[2], sc, m2);
+            }
+        } else {
+            for (uint b = k_start; b < num_blocks; b += k_step) {
+                uvec4 w_lo = w_q8.data[w_row_u4 + b * 2u + 0u];
+                uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
+                float sc   = float(w_scl.data[scl_row_base + b]);
+                uint  koff = b * 32u;
+                m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * x_stride + koff, x_is_f32), sc, m0);
+                m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * x_stride + koff, x_is_f32), sc, m1);
+                m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * x_stride + koff, x_is_f32), sc, m2);
+            }
         }
         if (one_row_wg) {
             m0 = subgroupAdd(m0);

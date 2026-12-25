@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "qwen4/sampler.h"
 
 #include <algorithm>
@@ -5,6 +6,21 @@
 #include <limits>
 
 namespace qwen4 {
+
+void DepthPolicy::report() const noexcept {
+    if (!rounds) return;
+    for (unsigned source = 0; source < 2; ++source) {
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto& a = arms[source][i];
+            if (!a.rounds) continue;
+            std::fprintf(stderr, "[depth] arm=M%u_%s rounds=%u gated=%u accepted_drafts=%u "
+                "ema_tokens=%.2f draft_ms=%.3f verify_ms=%.3f rollback_ms=%.3f "
+                "total_round_ms=%.3f ms_per_token=%.3f m3_probes=%u\n",
+                i+2, source ? "PLD" : "MTP", a.rounds, a.gated, a.accepted, a.tokens,
+                a.draft_ms, a.verify_ms, a.rollback_ms, a.ms, a.cost(), explorations);
+        }
+    }
+}
 
 namespace {
 
@@ -88,6 +104,10 @@ GenHistoryView resolve_generated(const SamplingParams& params,
 void rebuild_generated_counts(const SamplingParams& params,
                               SamplerScratch& scratch,
                               GenHistoryView* out_view) noexcept {
+    if (can_use_gpu_topk64(params)) {
+        *out_view = {};
+        return;
+    }
     for (uint32_t tid : scratch.touched_tokens) {
         if (tid < scratch.gen_counts.size()) scratch.gen_counts[tid] = 0u;
     }
@@ -162,6 +182,25 @@ inline float adjusted_logit(uint32_t token_id,
     l -= pp;
     l -= fp * static_cast<float>(occ);
     return l;
+}
+
+// Full rows arrive in ascending token ID order, so ties cannot displace
+// the last retained ID. Only a repetition penalty below one can boost a
+// raw score. Indexed shortlists have arbitrary order and use their own scan.
+uint32_t select_full_topk(const float* logits, uint32_t size, uint32_t cap,
+                          const SamplingParams& params, const SamplerScratch& scratch,
+                          const GenHistoryView& view, uint32_t* ids, float* ls) noexcept {
+    const bool bounded = params.repetition_penalty >= 1.0f;
+    float cutoff = -std::numeric_limits<float>::infinity();
+    uint32_t n = 0;
+    for (uint32_t id = 0; id < size; ++id) {
+        if (!(logits[id] > cutoff)) continue;
+        const float l = adjusted_logit(id, logits[id], params, scratch, view);
+        if (!(l > cutoff)) continue;
+        insert_topk(ids, ls, n, cap, id, l);
+        if (bounded && n == cap) cutoff = ls[cap - 1];
+    }
+    return n;
 }
 
 // Computes the processed candidate weights into scratch.weights[0..usable)
@@ -265,6 +304,12 @@ uint32_t sample_sorted_candidates(const uint32_t* ids,
         return ids[0];
     }
 
+    if (scratch.observe_direct) {
+        scratch.targets[scratch.target_rows++ % scratch.targets.size()] = {
+            params.seq_pos, ids[0], final_count, logits[0],
+            n > 1 ? logits[0] - logits[1] : 0.0f,
+            static_cast<float>(scratch.weights[0] / sum_final)};
+    }
     const double u = static_cast<double>(philox_uniform_f32(params.seed,
                                                            params.seq_pos,
                                                            params.stream_id));
@@ -347,11 +392,7 @@ uint32_t sample_full_logits(const float* logits,
         const uint32_t cap = std::min<uint32_t>(wanted_k, kSamplerFastTopK);
         uint32_t* ids = scratch.top_ids.data();
         float* ls = scratch.top_logits.data();
-        for (uint32_t id = 0u; id < vocab_size; ++id) {
-            const float l = adjusted_logit(id, logits[id], params, scratch, view);
-            if (!(l > -std::numeric_limits<float>::infinity())) continue;
-            insert_topk(ids, ls, n, cap, id, l);
-        }
+        n = select_full_topk(logits, vocab_size, cap, params, scratch, view, ids, ls);
         return sample_sorted_candidates(ids, ls, n, params, scratch, out_prob);
     }
 
@@ -363,11 +404,7 @@ uint32_t sample_full_logits(const float* logits,
         uint32_t n = 0u;
         uint32_t* ids = scratch.top_ids.data();
         float* ls = scratch.top_logits.data();
-        for (uint32_t id = 0u; id < vocab_size; ++id) {
-            const float l = adjusted_logit(id, logits[id], params, scratch, view);
-            if (!(l > -std::numeric_limits<float>::infinity())) continue;
-            insert_topk(ids, ls, n, cap, id, l);
-        }
+        n = select_full_topk(logits, vocab_size, cap, params, scratch, view, ids, ls);
         return sample_sorted_candidates(ids, ls, n, params, scratch, out_prob);
     }
 
@@ -412,10 +449,13 @@ void SamplerScratch::prepare(uint32_t vocab_size) {
     generated_tokens.reserve(std::min<size_t>(n, 4096u));
     spec_draft_logits.assign(n, -std::numeric_limits<float>::infinity());
     spec_verify_logits.assign(n, 0.0f);
+    for (auto& proposal : proposals) proposal = {};
     spec_q.assign(n, 0.0f);
     spec_q1.assign(n, 0.0f);
     spec_q2.assign(n, 0.0f);
     spec_p.assign(n, 0.0f);
+    previous_count = 0;
+    dense_target = false;
     spec_residual.assign(n, 0.0f);
 }
 
@@ -457,6 +497,8 @@ uint32_t sample_from_logits(const float* logits,
         if (out_prob != nullptr) *out_prob = 0.0f;
         return 0u;
     }
+    if (const auto* ids = params.compact_ids(logits))
+        return sample_from_topk(ids, logits, 64, params, scratch, out_prob);
     // Ensure the small candidate workspace exists even if caller constructed
     // a deliberately tiny scratch; all real work for K<=64 is allocation-free.
     return sample_full_logits(logits, vocab_size, params, scratch, out_prob);
@@ -544,6 +586,11 @@ void fill_dense_from_sorted(const uint32_t* ids,
             out_probs[id] = static_cast<float>(scratch.weights[i] * inv);
         }
     }
+    if (scratch.observe_targets && out_probs == scratch.spec_p.data() && ids[0] < vocab_size) {
+        scratch.targets[scratch.target_rows++ % scratch.targets.size()] = {
+            params.seq_pos, ids[0], final_count, logits[0],
+            n > 1 ? logits[0] - logits[1] : 0.0f, out_probs[ids[0]]};
+    }
 }
 
 } // namespace
@@ -553,8 +600,16 @@ void build_processed_distribution(const float* logits,
                                   const SamplingParams& params,
                                   SamplerScratch& scratch,
                                   float* out_probs) noexcept {
+    scratch.target_candidates = 0;
     if (out_probs == nullptr || vocab_size == 0u) return;
-    std::fill(out_probs, out_probs + vocab_size, 0.0f);
+    const auto* compact = params.compact_ids(logits);
+    if (!compact || scratch.dense_target) {
+        std::fill(out_probs, out_probs + vocab_size, 0.0f);
+    } else {
+        for (unsigned i = 0; i < scratch.previous_count; ++i)
+            out_probs[scratch.previous_target[i]] = 0;
+    }
+    scratch.dense_target = true;
     if (logits == nullptr) {
         out_probs[0] = 1.0f;
         return;
@@ -597,12 +652,24 @@ void build_processed_distribution(const float* logits,
         const uint32_t cap = std::min<uint32_t>(wanted_k, kSamplerFastTopK);
         uint32_t* ids = scratch.top_ids.data();
         float* ls = scratch.top_logits.data();
-        for (uint32_t id = 0u; id < vocab_size; ++id) {
-            const float l = adjusted_logit(id, logits[id], params, scratch, view);
-            if (!(l > -std::numeric_limits<float>::infinity())) continue;
-            insert_topk(ids, ls, n, cap, id, l);
+        if (!compact) {
+            n = select_full_topk(logits, vocab_size, cap, params, scratch, view, ids, ls);
+        } else {
+            for (uint32_t i = 0; i < 64u; ++i) {
+                const uint32_t id = compact[i];
+                if (id >= vocab_size) continue;
+                const float l = adjusted_logit(id, logits[i], params, scratch, view);
+                if (!(l > -std::numeric_limits<float>::infinity())) continue;
+                insert_topk(ids, ls, n, cap, id, l);
+            }
         }
         fill_dense_from_sorted(ids, ls, n, params, scratch, out_probs, vocab_size);
+        if (out_probs == scratch.spec_p.data() && n && out_probs[ids[0]] > 0) {
+            scratch.target_candidates = n;
+            scratch.previous_count = n;
+            std::copy_n(ids, n, scratch.previous_target.data());
+            scratch.dense_target = false;
+        }
         return;
     }
 
@@ -612,11 +679,7 @@ void build_processed_distribution(const float* logits,
         uint32_t n = 0u;
         uint32_t* ids = scratch.top_ids.data();
         float* ls = scratch.top_logits.data();
-        for (uint32_t id = 0u; id < vocab_size; ++id) {
-            const float l = adjusted_logit(id, logits[id], params, scratch, view);
-            if (!(l > -std::numeric_limits<float>::infinity())) continue;
-            insert_topk(ids, ls, n, cap, id, l);
-        }
+        n = select_full_topk(logits, vocab_size, cap, params, scratch, view, ids, ls);
         fill_dense_from_sorted(ids, ls, n, params, scratch, out_probs, vocab_size);
         return;
     }
@@ -656,9 +719,7 @@ uint32_t speculative_verify_1draft(const float* verify_logits,
         // under-sized caller and keeps the operation correct.
         scratch.prepare(vocab_size);
     }
-    std::copy(verify_logits, verify_logits + vocab_size,
-              scratch.spec_verify_logits.data());
-    build_processed_distribution(scratch.spec_verify_logits.data(),
+    build_processed_distribution(verify_logits,
                                  vocab_size, params, scratch,
                                  scratch.spec_p.data());
 
@@ -703,7 +764,13 @@ uint32_t speculative_verify_1draft(const float* verify_logits,
 
     double sum_r = 0.0;
     float* residue = scratch.spec_residual.data();
-    for (uint32_t id = 0u; id < vocab_size; ++id) {
+    // Outside target support max(p-q,0) vanishes. Retain ascending vocabulary
+    // order for bit-identical normalization and inverse-CDF sampling.
+    const unsigned n = scratch.target_candidates;
+    if (n) std::sort(scratch.top_ids.begin(), scratch.top_ids.begin()+n);
+    const unsigned limit = n ? n : vocab_size;
+    for (uint32_t i = 0; i < limit; ++i) {
+        const unsigned id = n ? scratch.top_ids[i] : i;
         float pv = scratch.spec_p[id];
         float qv = (draft_probs != nullptr) ? draft_probs[id] : 0.0f;
         if (!std::isfinite(pv) || pv < 0.0f) pv = 0.0f;
@@ -719,7 +786,8 @@ uint32_t speculative_verify_1draft(const float* verify_logits,
         double cdf = 0.0;
         uint32_t last = 0u;
         bool have_last = false;
-        for (uint32_t id = 0u; id < vocab_size; ++id) {
+        for (uint32_t i = 0; i < limit; ++i) {
+            const unsigned id = n ? scratch.top_ids[i] : i;
             const double pr = static_cast<double>(residue[id]) / sum_r;
             if (pr > 0.0) {
                 last = id;
@@ -798,9 +866,7 @@ uint32_t speculative_verify_1draft_dirac(const float* verify_logits,
         scratch.spec_p.size() < vocab_size) {
         scratch.prepare(vocab_size);
     }
-    std::copy(verify_logits, verify_logits + vocab_size,
-              scratch.spec_verify_logits.data());
-    build_processed_distribution(scratch.spec_verify_logits.data(),
+    build_processed_distribution(verify_logits,
                                  vocab_size, params, scratch,
                                  scratch.spec_p.data());
 
@@ -838,8 +904,11 @@ uint32_t speculative_verify_1draft_dirac(const float* verify_logits,
     }
 
     // Rejected: zero p(draft_token), renormalize over x != draft_token, and sample.
+    const auto n = scratch.target_candidates;
+    if (n) std::sort(scratch.top_ids.begin(), scratch.top_ids.begin() + n);
     double sum_rem = 0.0;
-    for (uint32_t id = 0u; id < vocab_size; ++id) {
+    for (uint32_t i = 0; i < (n ? n : vocab_size); ++i) {
+        const uint32_t id = n ? scratch.top_ids[i] : i;
         if (id == draft_token) continue;
         const float pv = scratch.spec_p[id];
         if (std::isfinite(pv) && pv > 0.0f) sum_rem += static_cast<double>(pv);
@@ -858,7 +927,8 @@ uint32_t speculative_verify_1draft_dirac(const float* verify_logits,
     double cdf = 0.0;
     uint32_t last = 0u;
     bool have_last = false;
-    for (uint32_t id = 0u; id < vocab_size; ++id) {
+    for (uint32_t i = 0; i < (n ? n : vocab_size); ++i) {
+        const uint32_t id = n ? scratch.top_ids[i] : i;
         if (id == draft_token) continue;
         const float pv = scratch.spec_p[id];
         if (!std::isfinite(pv) || pv <= 0.0f) continue;
@@ -879,6 +949,75 @@ uint32_t speculative_verify_1draft_dirac(const float* verify_logits,
                         : 0.0f;
     }
     return chosen;
+}
+
+uint32_t sample_and_build_processed_distribution(const float* shortlist_logits,
+                                const uint32_t* shortlist_ids,
+                                uint32_t shortlist_k,
+                                uint32_t vocab_size,
+                                const SamplingParams& params,
+                                SamplerScratch& scratch,
+                                float* out_q_full,
+                                float* max_prob, float prefix, float threshold,
+                                SparseProposal& sparse) noexcept {
+    if (!shortlist_logits || !shortlist_k || !vocab_size || !max_prob || !out_q_full ||
+        (!shortlist_ids && shortlist_k != vocab_size) || shortlist_k > vocab_size ||
+        scratch.cand_ids.size() < vocab_size) return UINT32_MAX;
+    // Keep the verification lookup indexed by vocab ID, touching only previous
+    // support on sparse turns. The three proposal slots have independent backing.
+    if (sparse.indexed) {
+        for (uint32_t i = 0; i < sparse.count; ++i) out_q_full[sparse.ids[i]] = 0;
+    } else {
+        std::fill_n(out_q_full, vocab_size, 0.0f);
+    }
+    sparse.count = 0;
+    sparse.indexed = params.top_k > 0 && params.top_k <= 64;
+    GenHistoryView view{};
+    rebuild_generated_counts(params, scratch, &view);
+
+    const uint32_t k = params.top_k ? std::min(params.top_k, shortlist_k) : shortlist_k;
+    auto* ids = scratch.cand_ids.data();
+    auto* ls = scratch.cand_logits.data();
+    uint32_t n = 0;
+    if (!shortlist_ids && k <= 64) {
+        n = select_full_topk(shortlist_logits, vocab_size, k, params, scratch, view, ids, ls);
+    } else {
+        for (uint32_t i = 0; i < shortlist_k; ++i) {
+            const uint32_t id = shortlist_ids ? shortlist_ids[i] : i;
+            if (id >= vocab_size) continue;
+            const float v = adjusted_logit(id, shortlist_logits[i], params, scratch, view);
+            if (!(v > -std::numeric_limits<float>::infinity())) continue;
+            if (k <= 64) insert_topk(ids, ls, n, k, id, v);
+            else { ids[n] = id; ls[n++] = v; }
+        }
+    }
+    if (k > 64) heapsort_parallel(ids, ls, n);
+    double sum = 0;
+    uint32_t count = n && params.temperature > 0 && std::isfinite(params.temperature)
+        ? compute_processed_weights(ls, std::min(n, k), params, scratch, &sum) : 0;
+    if (!count) {
+        if (!n) ids[0] = 0;
+        count = 1;
+        scratch.weights[0] = sum = 1;
+    }
+    *max_prob = static_cast<float>(scratch.weights[0] / sum);
+    if (prefix * *max_prob < threshold) return UINT32_MAX;
+    const double u = philox_uniform_f32(params.seed, params.seq_pos, params.stream_id);
+    const double inv = 1.0 / sum;
+    double cdf = 0;
+    uint32_t chosen = UINT32_MAX;
+    for (uint32_t i = 0; i < count; ++i) {
+        const float prob = static_cast<float>(scratch.weights[i] * inv);
+        out_q_full[ids[i]] = prob;
+        if (sparse.indexed) {
+            sparse.ids[i] = ids[i];
+            sparse.probs[i] = prob;
+            ++sparse.count;
+        }
+        cdf += scratch.weights[i] / sum;
+        if (chosen == UINT32_MAX && u < cdf) chosen = ids[i];
+    }
+    return chosen == UINT32_MAX ? ids[count - 1] : chosen;
 }
 
 uint32_t sample_draft_shortlist(const float* shortlist_logits,
@@ -1069,6 +1208,32 @@ SpeculativeVerify2Result speculative_verify_2draft(const float* verify_logits_0,
     return res;
 }
 
+SpeculativeVerify3Result speculative_verify_3draft_dirac(
+    const float* p0, const float* p1, const float* p2, const float* p3,
+    uint32_t vocab, uint32_t d0, uint32_t d1, uint32_t d2,
+    const SamplingParams& params, SamplerScratch& scratch) noexcept {
+    SpeculativeVerify3Result result{};
+    SamplingParams step = params;
+    const float* logits[] = {p0, p1, p2, p3};
+    const uint32_t drafts[] = {d0, d1, d2};
+    for (uint32_t i = 0; i < 4; ++i) {
+        bool accepted = false;
+        const auto token = i == 3 ? sample_from_logits(logits[i], vocab, step, scratch)
+            : speculative_verify_1draft_dirac(logits[i], vocab, drafts[i], step, scratch, &accepted);
+        result.tokens[i] = token;
+        result.accepted_count = i + 1;
+        if (sampler_token_opens_think(token, step)) step.in_think = true;
+        if (sampler_token_closes_think(token, step)) step.in_think = false;
+        result.in_think_after = step.in_think;
+        if (!accepted) break;
+        ++result.accepted_drafts;
+        ++step.seq_pos;
+        if (step.extra_generated_count < 3)
+            step.extra_generated_ids[step.extra_generated_count++] = token;
+    }
+    return result;
+}
+
 SpeculativeVerify3Result speculative_verify_3draft(const float* verify_logits_0,
                                                    const float* verify_logits_1,
                                                    const float* verify_logits_2,
@@ -1193,6 +1358,79 @@ SpeculativeVerify3Result speculative_verify_3draft(const float* verify_logits_0,
     res.tokens[2]       = d2;
     res.tokens[3]       = t3;
     res.in_think_after  = advance_think(in_think_3, t3);
+    return res;
+}
+
+SpeculativeVerify2Result speculative_verify_2draft_dirac(const float* verify_logits_0,
+                                                         const float* verify_logits_1,
+                                                         const float* verify_logits_2,
+                                                         uint32_t vocab_size,
+                                                         uint32_t d0,
+                                                         uint32_t d1,
+                                                         const SamplingParams& params,
+                                                         SamplerScratch& scratch) noexcept {
+    SpeculativeVerify2Result res{};
+    bool cur_think = params.in_think;
+
+    auto update_think = [&](uint32_t tok) noexcept {
+        if (sampler_token_opens_think(tok, params))  cur_think = true;
+        if (sampler_token_closes_think(tok, params)) cur_think = false;
+    };
+
+    // Step 0: verify d0 against p0 (Dirac draft)
+    SamplingParams p0 = params;
+    p0.in_think = cur_think;
+    bool acc0 = false;
+    const uint32_t t0 = speculative_verify_1draft_dirac(
+        verify_logits_0, vocab_size, d0, p0, scratch, &acc0, nullptr);
+    update_think(t0);
+    if (!acc0) {
+        res.accepted_count  = 1u;
+        res.accepted_drafts = 0u;
+        res.tokens[0]       = t0;
+        res.in_think_after  = cur_think;
+        return res;
+    }
+
+    // Step 1: d0 accepted; include d0 in penalty counts and verify d1 against p1
+    SamplingParams p1 = params;
+    p1.seq_pos  = params.seq_pos + 1u;
+    p1.in_think = cur_think;
+    if (p1.extra_generated_count < 3u) {
+        p1.extra_generated_ids[p1.extra_generated_count++] = d0;
+    }
+    bool acc1 = false;
+    const uint32_t t1 = speculative_verify_1draft_dirac(
+        verify_logits_1, vocab_size, d1, p1, scratch, &acc1, nullptr);
+    update_think(t1);
+    if (!acc1) {
+        res.accepted_count  = 2u;
+        res.accepted_drafts = 1u;
+        res.tokens[0]       = d0;
+        res.tokens[1]       = t1;
+        res.in_think_after  = cur_think;
+        return res;
+    }
+
+    // Step 2: both d0 and d1 accepted; include {d0, d1} in penalties and sample bonus t2 from p2
+    SamplingParams p2 = params;
+    p2.seq_pos  = params.seq_pos + 2u;
+    p2.in_think = cur_think;
+    if (p2.extra_generated_count < 3u) {
+        p2.extra_generated_ids[p2.extra_generated_count++] = d0;
+    }
+    if (p2.extra_generated_count < 3u) {
+        p2.extra_generated_ids[p2.extra_generated_count++] = d1;
+    }
+    const uint32_t t2 = sample_from_logits(verify_logits_2, vocab_size, p2, scratch, nullptr);
+    update_think(t2);
+
+    res.accepted_count  = 3u;
+    res.accepted_drafts = 2u;
+    res.tokens[0]       = d0;
+    res.tokens[1]       = d1;
+    res.tokens[2]       = t2;
+    res.in_think_after  = cur_think;
     return res;
 }
 

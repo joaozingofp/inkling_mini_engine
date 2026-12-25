@@ -474,7 +474,7 @@ Q4Status VkContext::create_bda_buffer(uint64_t size_bytes,
                                       VkDeviceMemory* out_mem,
                                       VkDeviceAddress* out_bda,
                                       void** out_mapped,
-                                      std::string* err) const {
+                                      std::string* err, bool share_transfer) const {
     if (!is_initialized() || size_bytes == 0ULL || !out_buf || !out_mem || !out_bda) {
         return Q4Status::INVALID_ARGUMENT;
     }
@@ -491,7 +491,14 @@ Q4Status VkContext::create_bda_buffer(uint64_t size_bytes,
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = static_cast<VkDeviceSize>(size_bytes);
     bci.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    const uint32_t families[] = {compute_qfam_, transfer_qfam_};
+    if (share_transfer && has_async_transfer_ && compute_qfam_ != transfer_qfam_) {
+        bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bci.queueFamilyIndexCount = 2;
+        bci.pQueueFamilyIndices = families;
+    } else {
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
 
     VkBuffer buf = VK_NULL_HANDLE;
     if (vkCreateBuffer(device_, &bci, nullptr, &buf) != VK_SUCCESS) {

@@ -54,7 +54,7 @@ Q4Status StagingRing::init(const VkContext& vk, std::string* err) {
 
     const Q4Status st = vk.create_bda_buffer(
         kGttStagingTotalBytes, usage, mt, true,
-        &buffer_, &memory_, &bda_, &mapped_, err);
+        &buffer_, &memory_, &bda_, &mapped_, err, /*share_transfer=*/true);
     if (!is_ok(st)) {
         shutdown();
         return st;

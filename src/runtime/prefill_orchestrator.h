@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/prefill_stream.h"
 
 #include <vulkan/vulkan.h>
 
@@ -38,7 +39,11 @@ namespace qwen4::runtime {
 
 struct PrefillStats {
     uint32_t    tokens_prefilled    = 0u;
+    uint32_t    restore_slab_reads = 0;
+    uint32_t    restore_ram_slots = 0;
     uint32_t    borrowed_vram_slots = 0u;
+    uint32_t    prefetch_ring_slots = 0u;
+    double      prefetch_ring_mib   = 0.0;
     uint32_t    macro_chunk_size    = 0u;
     uint32_t    total_submits       = 0u;
     bool        used_async_sdma     = false;
@@ -51,6 +56,7 @@ struct PrefillStats {
     double      moe_compute_ms      = 0.0;
     double      moe_h2d_ms          = 0.0;
     double      engram_ms           = 0.0;
+    double      engram_wait_ms      = 0.0;
     double      restore_ms          = 0.0;
     double      max_submit_ms       = 0.0;
     Q4LmHeadOut last_lm_out{};
@@ -82,6 +88,7 @@ struct PrefillExecContext {
     uint32_t                    engram_ctx[2]     = {kEosTokenId, kEosTokenId};
     bool                        ple_enabled       = true;
     // Slice 6 Part B: optional [kNumLayers * kExpertsPerLayer] counter accumulated during router pass
+    bool diag_first = false;
     uint32_t*                   out_prompt_expert_hits = nullptr;
 };
 
@@ -120,16 +127,17 @@ private:
                              std::string* err);
     Q4Status wait_bank(const VkContext& vk, uint32_t bank, double* out_wait_ms, std::string* err);
 
+    static constexpr uint32_t kNumCmdBanks = 4u;
+
     VkDevice         device_       = VK_NULL_HANDLE;
     bool             initialized_  = false;
     PrefillPipelines pipes_{};
 
-    VkCommandBuffer  cb_[2]        = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkCommandBuffer  xfer_cb_[2]   = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkFence          fence_[2]     = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkSemaphore      tl_sem_       = VK_NULL_HANDLE;
-    uint64_t         tl_val_       = 0ULL;
-    bool             in_flight_[2] = {false, false};
+    VkCommandBuffer  cb_[kNumCmdBanks]        = {};
+    VkCommandBuffer  xfer_cb_[kNumCmdBanks]   = {};
+    VkFence          fence_[kNumCmdBanks]     = {};
+    PrefillStream uploads_{}, compute_{};
+    bool             in_flight_[kNumCmdBanks] = {};
     bool             use_async_xfer_ = false;
 
     VkDescriptorPool fa2_dpool_    = VK_NULL_HANDLE;

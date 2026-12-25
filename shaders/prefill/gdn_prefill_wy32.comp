@@ -53,11 +53,14 @@ layout(push_constant) uniform PC {
     uint     pad0;
 } pc;
 
-shared vec4  s_k[32u * 32u];  // 16,384 B: [32 tokens, 128 dk] as [32, 32] vec4
-shared float s_ut[32u * 32u]; //  4,096 B: T=(I+L)^-1 -> intra_attn[32,32] -> RMSNorm sq[32,32]
-shared float s_cum_g[32];     //    128 B
-shared float s_beta[32];      //    128 B
-// Total LDS = 20,736 B (20.25 KiB <= 24 KiB)
+#define K_STRIDE  33u // Bank-conflict-free stride (33 vec4 = 132 floats; gcd(132,32)=4, 0-way on vec4!)
+#define UT_STRIDE 33u // Bank-conflict-free stride (33 floats; gcd(33,32)=1, 0-way!)
+
+shared vec4  s_k[32u * K_STRIDE];   // 16,896 B: [32 tokens, 128 dk] padded stride 33
+shared float s_ut[32u * UT_STRIDE]; //  4,224 B: T=(I+L)^-1 -> intra_attn[32,32] -> RMSNorm sq[32,32]
+shared float s_cum_g[32];           //    128 B
+shared float s_beta[32];            //    128 B (reused for exp(cum_g[31]-cum_g[j]) in Step 7)
+// Total LDS = 21,376 B (20.875 KiB <= 24 KiB)
 
 void main() {
     uint vh      = gl_WorkGroupID.y;       // 0..31
@@ -102,24 +105,27 @@ void main() {
         }
         {
             uint gt = t0 + wave_id;
-            s_k[tid] = (gt < pc.seq_len) ? k_buf.data[(gt * 16u + kh) * 32u + lane] : vec4(0.0);
+            s_k[wave_id * K_STRIDE + lane] = (gt < pc.seq_len) ? k_buf.data[(gt * 16u + kh) * 32u + lane] : vec4(0.0);
         }
         barrier();
 
-        // 2. Build strictly-lower negative UT matrix -L[i, j] (1 entry per thread!)
+        // 2. Build strictly-lower negative UT matrix -L[i, j] (1 entry per thread, 0-way LDS bank conflicts!)
         {
             uint i = wave_id;
             uint j = lane;
             if (i > j) {
                 float acc = 0.0;
-                uint bi = i * 32u;
-                uint bj = j * 32u;
-                [[dont_unroll]] for (uint d = 0u; d < 32u; ++d) {
-                    acc += dot(s_k[bi + d], s_k[bj + d]);
+                uint bi = i * K_STRIDE;
+                uint bj = j * K_STRIDE;
+                [[dont_unroll]] for (uint d = 0u; d < 32u; d += 4u) {
+                    acc += dot(s_k[bi + d + 0u], s_k[bj + d + 0u]);
+                    acc += dot(s_k[bi + d + 1u], s_k[bj + d + 1u]);
+                    acc += dot(s_k[bi + d + 2u], s_k[bj + d + 2u]);
+                    acc += dot(s_k[bi + d + 3u], s_k[bj + d + 3u]);
                 }
-                s_ut[tid] = -(acc * s_beta[i] * exp(min(s_cum_g[i] - s_cum_g[j], 0.0)));
+                s_ut[i * UT_STRIDE + j] = -(acc * s_beta[i] * exp(min(s_cum_g[i] - s_cum_g[j], 0.0)));
             } else {
-                s_ut[tid] = (i == j) ? 1.0 : 0.0;
+                s_ut[i * UT_STRIDE + j] = (i == j) ? 1.0 : 0.0;
             }
         }
         barrier();
@@ -127,14 +133,14 @@ void main() {
         // Exact FP32 forward-substitution inversion T = (I + L)^-1 in-place in s_ut (Wave 0, 31 steps)
         if (wave_id == 0u) {
             [[dont_unroll]] for (uint r = 1u; r < 32u; ++r) {
-                float val = s_ut[r * 32u + lane];
+                float val = s_ut[r * UT_STRIDE + lane];
                 if (lane < r) {
                     for (uint p = lane + 1u; p < r; ++p) {
-                        val = fma(s_ut[r * 32u + p], s_ut[p * 32u + lane], val);
+                        val = fma(s_ut[r * UT_STRIDE + p], s_ut[p * UT_STRIDE + lane], val);
                     }
                 }
                 subgroupBarrier();
-                if (lane < r) s_ut[r * 32u + lane] = val;
+                if (lane < r) s_ut[r * UT_STRIDE + lane] = val;
                 subgroupMemoryBarrierShared();
             }
         }
@@ -143,7 +149,7 @@ void main() {
         // 3. Compute rhs[j, 0..3] = beta[j] * (v[j, 0..3] - exp(cum_g[j]) * (k[j] . S[0..3])), stored in lane==j
         float vn0 = 0.0, vn1 = 0.0, vn2 = 0.0, vn3 = 0.0;
         [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
-            vec4 kj = s_k[j * 32u + lane];
+            vec4 kj = s_k[j * K_STRIDE + lane];
             float ks0 = subgroupAdd(dot(s0, kj));
             float ks1 = subgroupAdd(dot(s1, kj));
             float ks2 = subgroupAdd(dot(s2, kj));
@@ -167,8 +173,9 @@ void main() {
         // 4. Solve v_new[lane, 0..3] = sum_{j <= lane} T[lane, j] * rhs[j, 0..3]
         {
             float t0v = 0.0, t1v = 0.0, t2v = 0.0, t3v = 0.0;
+            uint row_u = lane * UT_STRIDE;
             [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
-                float tij = (j <= lane) ? s_ut[lane * 32u + j] : 0.0;
+                float tij = (j <= lane) ? s_ut[row_u + j] : 0.0;
                 t0v = fma(tij, subgroupShuffle(vn0, j), t0v);
                 t1v = fma(tij, subgroupShuffle(vn1, j), t1v);
                 t2v = fma(tij, subgroupShuffle(vn2, j), t2v);
@@ -179,6 +186,10 @@ void main() {
         barrier();
 
         // 5. Build intra_attn[i, j] = (q[i] . k[j]) * exp(cum_g[i] - cum_g[j]) for i >= j (reusing s_ut)
+        //    Also precompute Step 7 decay factor s_beta[lane] = exp(min(cum_g[31] - cum_g[lane], 0.0)) once in Wave 0!
+        if (wave_id == 0u) {
+            s_beta[lane] = exp(min(s_cum_g[31] - s_cum_g[lane], 0.0));
+        }
         {
             uint i = wave_id;
             uint j = lane;
@@ -186,37 +197,43 @@ void main() {
             if (i >= j && gti < pc.seq_len) {
                 float acc = 0.0;
                 uint q_row = (gti * 16u + kh) * 32u;
-                uint k_row = j * 32u;
-                [[dont_unroll]] for (uint d = 0u; d < 32u; ++d) {
-                    acc += dot(q_buf.data[q_row + d], s_k[k_row + d]);
+                uint k_row = j * K_STRIDE;
+                [[dont_unroll]] for (uint d = 0u; d < 32u; d += 4u) {
+                    acc += dot(q_buf.data[q_row + d + 0u], s_k[k_row + d + 0u]);
+                    acc += dot(q_buf.data[q_row + d + 1u], s_k[k_row + d + 1u]);
+                    acc += dot(q_buf.data[q_row + d + 2u], s_k[k_row + d + 2u]);
+                    acc += dot(q_buf.data[q_row + d + 3u], s_k[k_row + d + 3u]);
                 }
-                s_ut[tid] = acc * exp(min(s_cum_g[i] - s_cum_g[j], 0.0));
+                s_ut[i * UT_STRIDE + j] = acc * exp(min(s_cum_g[i] - s_cum_g[j], 0.0));
             } else {
-                s_ut[tid] = 0.0;
+                s_ut[i * UT_STRIDE + j] = 0.0;
             }
         }
         barrier();
 
         // 6. Compute O[lane, 0..3] = exp(cum_g[lane]) * (q[lane] . S_old) + intra_attn @ v_new
         float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
-        [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
-            uint gt = t0 + j;
-            vec4 qj = (gt < pc.seq_len) ? q_buf.data[(gt * 16u + kh) * 32u + lane] : vec4(0.0);
-            float qs0 = subgroupAdd(dot(s0, qj));
-            float qs1 = subgroupAdd(dot(s1, qj));
-            float qs2 = subgroupAdd(dot(s2, qj));
-            float qs3 = subgroupAdd(dot(s3, qj));
-            float aij = (j <= lane) ? s_ut[lane * 32u + j] : 0.0;
-            o0 = fma(aij, subgroupShuffle(vn0, j), o0);
-            o1 = fma(aij, subgroupShuffle(vn1, j), o1);
-            o2 = fma(aij, subgroupShuffle(vn2, j), o2);
-            o3 = fma(aij, subgroupShuffle(vn3, j), o3);
-            if (lane == j) {
-                float eg = exp(s_cum_g[j]);
-                o0 = fma(eg, qs0, o0);
-                o1 = fma(eg, qs1, o1);
-                o2 = fma(eg, qs2, o2);
-                o3 = fma(eg, qs3, o3);
+        {
+            uint row_u = lane * UT_STRIDE;
+            [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
+                uint gt = t0 + j;
+                vec4 qj = (gt < pc.seq_len) ? q_buf.data[(gt * 16u + kh) * 32u + lane] : vec4(0.0);
+                float qs0 = subgroupAdd(dot(s0, qj));
+                float qs1 = subgroupAdd(dot(s1, qj));
+                float qs2 = subgroupAdd(dot(s2, qj));
+                float qs3 = subgroupAdd(dot(s3, qj));
+                float aij = (j <= lane) ? s_ut[row_u + j] : 0.0;
+                o0 = fma(aij, subgroupShuffle(vn0, j), o0);
+                o1 = fma(aij, subgroupShuffle(vn1, j), o1);
+                o2 = fma(aij, subgroupShuffle(vn2, j), o2);
+                o3 = fma(aij, subgroupShuffle(vn3, j), o3);
+                if (lane == j) {
+                    float eg = exp(s_cum_g[j]);
+                    o0 = fma(eg, qs0, o0);
+                    o1 = fma(eg, qs1, o1);
+                    o2 = fma(eg, qs2, o2);
+                    o3 = fma(eg, qs3, o3);
+                }
             }
         }
 
@@ -225,7 +242,7 @@ void main() {
             float c_dec = exp(s_cum_g[31]);
             s0 *= c_dec; s1 *= c_dec; s2 *= c_dec; s3 *= c_dec;
             [[dont_unroll]] for (uint j = 0u; j < 32u; ++j) {
-                vec4 kj = s_k[j * 32u + lane] * exp(min(s_cum_g[31] - s_cum_g[j], 0.0));
+                vec4 kj = s_k[j * K_STRIDE + lane] * s_beta[j];
                 s0 = fma(vec4(subgroupShuffle(vn0, j)), kj, s0);
                 s1 = fma(vec4(subgroupShuffle(vn1, j)), kj, s1);
                 s2 = fma(vec4(subgroupShuffle(vn2, j)), kj, s2);
@@ -234,14 +251,15 @@ void main() {
         }
 
         // 8. Optional Qwen4MoeTextRMSNormGated(o, z) (plain weight, NO +1.0, * sigmoid(z)) & store O
-        //    Reuse s_ut[32 * 32] for per-token 32-wave sum-of-squares!
+        //    Reuse s_ut[32 * UT_STRIDE] for per-token 32-wave sum-of-squares!
         uint gt_out = t0 + lane;
         if (do_norm) {
             barrier();
-            s_ut[lane * 32u + wave_id] = o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
+            s_ut[lane * UT_STRIDE + wave_id] = o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
             barrier();
             float tot_sq = 0.0;
-            [[dont_unroll]] for (uint w = 0u; w < 32u; ++w) tot_sq += s_ut[lane * 32u + w];
+            uint row_u = lane * UT_STRIDE;
+            [[dont_unroll]] for (uint w = 0u; w < 32u; ++w) tot_sq += s_ut[row_u + w];
             float inv_rms = qwen4_rmsnorm_inv_rms(tot_sq, 1.0 / 128.0, pc.norm_eps);
             if (gt_out < pc.seq_len) {
                 F32RO nw_buf = F32RO(pc.norm_w_addr);

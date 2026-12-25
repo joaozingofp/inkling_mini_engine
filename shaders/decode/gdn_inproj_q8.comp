@@ -71,7 +71,7 @@ void run_separate_ba_fp16(uint ba_row, uint lane, bool x_is_fp32) {
         [[dont_unroll]] for (uint m = 0u; m < m_lim; ++m) {
             vec4 xv0, xv1;
             if (x_is_fp32) {
-                uint x_off4 = (m * pc.k_dim + k_lane) >> 2;
+                uint x_off4 = (m * (pc.k_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + k_lane) >> 2;
                 xv0 = x_f32.data[x_off4 + 0u];
                 xv1 = x_f32.data[x_off4 + 1u];
             } else {
@@ -188,7 +188,7 @@ void main() {
     } else if (SPEC_M == 2u) {
         float m0 = 0.0, m1 = 0.0;
         if (x_is_fp32) {
-            uint64_t row_bytes = uint64_t(pc.k_dim) * 4ul;
+            uint64_t row_bytes = uint64_t(pc.k_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) * 4ul;
             if (num_blocks == 64u) {
                 uint64_t w0_p = w_row_addr + uint64_t(lane) * 32ul;
                 uint64_t s0_p = scl_row_addr + uint64_t(lane) * 2ul;
@@ -249,7 +249,7 @@ void main() {
     } else if (SPEC_M == 3u) {
         float m0 = 0.0, m1 = 0.0, m2 = 0.0;
         if (x_is_fp32) {
-            uint64_t row_bytes = uint64_t(pc.k_dim) * 4ul;
+            uint64_t row_bytes = uint64_t(pc.k_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) * 4ul;
             if (num_blocks == 64u) {
                 uint64_t w0_p = w_row_addr + uint64_t(lane) * 32ul;
                 uint64_t s0_p = scl_row_addr + uint64_t(lane) * 2ul;
@@ -324,10 +324,10 @@ void main() {
             uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
             float sc   = float(w_scl.data[scl_row_base + b]);
             uint  koff = b * 32u;
-            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_fp32), sc, m0);
-            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_fp32), sc, m1);
-            m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_fp32), sc, m2);
-            m3 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 3u * pc.k_dim + koff, x_is_fp32), sc, m3);
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * (pc.k_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_fp32), sc, m0);
+            m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * (pc.k_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_fp32), sc, m1);
+            m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * (pc.k_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_fp32), sc, m2);
+            m3 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 3u * (pc.k_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_fp32), sc, m3);
         }
         m0 = subgroupAdd(m0) * act_scale;
         m1 = subgroupAdd(m1) * act_scale;
@@ -350,10 +350,10 @@ void main() {
             uvec4 w_hi = w_q8.data[w_row_u4 + b * 2u + 1u];
             float sc   = float(w_scl.data[scl_row_base + b]);
             uint  koff = b * 32u;
-            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * pc.k_dim + koff, x_is_fp32), sc, m0);
-            if (pc.active_m > 1u) m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * pc.k_dim + koff, x_is_fp32), sc, m1);
-            if (pc.active_m > 2u) m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * pc.k_dim + koff, x_is_fp32), sc, m2);
-            if (pc.active_m > 3u) m3 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 3u * pc.k_dim + koff, x_is_fp32), sc, m3);
+            m0 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 0u * (pc.k_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_fp32), sc, m0);
+            if (pc.active_m > 1u) m1 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 1u * (pc.k_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_fp32), sc, m1);
+            if (pc.active_m > 2u) m2 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 2u * (pc.k_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_fp32), sc, m2);
+            if (pc.active_m > 3u) m3 = fma(q8_dot32_x(w_lo, w_hi, pc.x_addr, 3u * (pc.k_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + koff, x_is_fp32), sc, m3);
         }
         m0 = subgroupAdd(m0) * act_scale;
         if (pc.active_m > 1u) m1 = subgroupAdd(m1) * act_scale;

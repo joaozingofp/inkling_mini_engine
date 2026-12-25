@@ -54,7 +54,7 @@ void load_x8(uint m, uint k_v4, bool x_is_f32,
              out f16vec2 x0, out f16vec2 x1, out f16vec2 x2, out f16vec2 x3) {
     if (x_is_f32) {
         Vec4RO x32 = Vec4RO(pc.x_addr);
-        uint o = ((m * pc.hidden_dim) >> 2) + k_v4 * 2u;
+        uint o = ((m * (pc.hidden_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u))) >> 2) + k_v4 * 2u;
         vec4 v0 = x32.data[o + 0u];
         vec4 v1 = x32.data[o + 1u];
         x0 = f16vec2(float16_t(v0.x), float16_t(v0.y));

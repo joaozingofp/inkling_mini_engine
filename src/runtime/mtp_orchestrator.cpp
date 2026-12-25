@@ -329,6 +329,8 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
     bool used_pld = false;
     double draft_ms = 0.0;
 
+    const unsigned available = eff_depth;
+    unsigned matched = 0;
     if (pld_enabled_) {
         const auto& hist = scheduler_->token_history();
         pld_.sync(hist.data(), hist.size());
@@ -336,6 +338,7 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
         const PromptLookupResult pld_res = pld_.lookup(hist.data(), hist.size(), current_token_id, pld_max);
         if (pld_res.count > 0u) {
             used_pld = true;
+            matched = pld_res.matched_n >= 4 ? pld_res.count : 1;
             eff_depth = pld_res.count;
             out_result->initial_m = 1u + eff_depth;
             for (uint32_t d = 0u; d < eff_depth; ++d) {
@@ -345,6 +348,11 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
         }
     }
 
+    if (auto_depth) {
+        policy.refresh(*scheduler_);
+        eff_depth = policy.choose(available, matched);
+        used_pld = policy.lookup;
+    }
     if (!used_pld) {
         const auto d_t0 = std::chrono::steady_clock::now();
         uint32_t draft_in_tok = current_token_id;
@@ -355,7 +363,10 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
             Q4LmHeadOut draft_lm{};
             const Q4Status dst = scheduler_->run_mtp_draft_step(
                 draft_in_tok, pos_base + d, &draft_lm, err, d, anchor_slot_);
-            if (!is_ok(dst)) return dst;
+            if (!is_ok(dst)) {
+                if (err) *err = "[mtp_draft d=" + std::to_string(d) + " pos=" + std::to_string(pos_base + d) + "] " + *err;
+                return dst;
+            }
             ++drafts_run;
 
             float p_draft = 1.0f;
@@ -428,7 +439,10 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
     const auto v_t0 = std::chrono::steady_clock::now();
     DecodeStepOutput verify_out{};
     const Q4Status vst = scheduler_->step_decode(verify_tokens, eff_m, &verify_out, false, err);
-    if (!is_ok(vst)) return vst;
+    if (!is_ok(vst)) {
+        if (err) *err = "[verify_m M=" + std::to_string(eff_m) + " pos=" + std::to_string(pos_base) + "] " + *err;
+        return vst;
+    }
     const auto v_t1 = std::chrono::steady_clock::now();
     const double verify_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
 
@@ -505,7 +519,10 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
     } else {
         const auto rb_t0 = std::chrono::steady_clock::now();
         const Q4Status rst = scheduler_->run_gdn_rollback(accepted_count, pos_base, err);
-        if (!is_ok(rst)) return rst;
+        if (!is_ok(rst)) {
+            if (err) *err = "[rollback a=" + std::to_string(accepted_count) + " pos=" + std::to_string(pos_base) + "] " + *err;
+            return rst;
+        }
         const auto rb_t1 = std::chrono::steady_clock::now();
         rollback_ms = std::chrono::duration<double, std::milli>(rb_t1 - rb_t0).count();
         rolled_back = true;
@@ -515,6 +532,9 @@ Q4Status MtpOrchestrator::step(uint32_t current_token_id,
 
     // Commit exact accepted input tokens to sequence history & Engram context
     scheduler_->commit_tokens(verify_tokens, accepted_count);
+    if (auto_depth) policy.observe(eff_depth, accepted_count,
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count(),
+        used_pld, accepted_drafts, draft_ms, verify_ms, rollback_ms);
     anchor_slot_ = (accepted_count > 0u) ? (accepted_count - 1u) : 0u;
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -652,12 +672,15 @@ Q4Status MtpOrchestrator::step_advanced_greedy(uint32_t current_token_id,
     bool used_pld = false;
     double draft_ms = 0.0;
 
+    const unsigned available = eff_depth;
+    unsigned matched = 0;
     if (pld_enabled_) {
         const auto& hist = scheduler_->token_history();
         pld_.sync(hist.data(), hist.size());
         const PromptLookupResult pld_res = pld_.lookup(hist.data(), hist.size(), current_token_id, eff_depth);
         if (pld_res.count > 0u) {
             used_pld = true;
+            matched = pld_res.matched_n >= 4 ? pld_res.count : 1;
             eff_depth = pld_res.count;
             for (uint32_t d = 0u; d < eff_depth; ++d) {
                 verify_tokens[d + 1u] = pld_res.tokens[d];
@@ -665,6 +688,11 @@ Q4Status MtpOrchestrator::step_advanced_greedy(uint32_t current_token_id,
         }
     }
 
+    if (auto_depth) {
+        policy.refresh(*scheduler_);
+        eff_depth = policy.choose(available, matched);
+        used_pld = policy.lookup;
+    }
     if (!used_pld) {
         const auto d_t0 = std::chrono::steady_clock::now();
         uint32_t draft_in_tok = current_token_id;
@@ -675,7 +703,10 @@ Q4Status MtpOrchestrator::step_advanced_greedy(uint32_t current_token_id,
             Q4LmHeadOut draft_lm{};
             const Q4Status dst = scheduler_->run_mtp_draft_step(
                 draft_in_tok, pos_base + d, &draft_lm, err, d, anchor_slot_);
-            if (!is_ok(dst)) return dst;
+            if (!is_ok(dst)) {
+                if (err) *err = "[mtp_draft d=" + std::to_string(d) + " pos=" + std::to_string(pos_base + d) + "] " + *err;
+                return dst;
+            }
             ++drafts_run;
             const uint32_t draft_tok = draft_lm.argmax_id;
             verify_tokens[d + 1u] = draft_tok;
@@ -725,7 +756,10 @@ Q4Status MtpOrchestrator::step_advanced_greedy(uint32_t current_token_id,
     const auto v_t0 = std::chrono::steady_clock::now();
     DecodeStepOutput verify_out{};
     const Q4Status vst = scheduler_->step_decode(verify_tokens, eff_m, &verify_out, false, err);
-    if (!is_ok(vst)) return vst;
+    if (!is_ok(vst)) {
+        if (err) *err = "[verify_m M=" + std::to_string(eff_m) + " pos=" + std::to_string(pos_base) + "] " + *err;
+        return vst;
+    }
     const auto v_t1 = std::chrono::steady_clock::now();
     const double verify_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
 
@@ -802,7 +836,10 @@ Q4Status MtpOrchestrator::step_advanced_greedy(uint32_t current_token_id,
     } else {
         const auto rb_t0 = std::chrono::steady_clock::now();
         const Q4Status rst = scheduler_->run_gdn_rollback(accepted_count, pos_base, err);
-        if (!is_ok(rst)) return rst;
+        if (!is_ok(rst)) {
+            if (err) *err = "[rollback a=" + std::to_string(accepted_count) + " pos=" + std::to_string(pos_base) + "] " + *err;
+            return rst;
+        }
         const auto rb_t1 = std::chrono::steady_clock::now();
         rollback_ms = std::chrono::duration<double, std::milli>(rb_t1 - rb_t0).count();
         rolled_back = true;
@@ -810,6 +847,9 @@ Q4Status MtpOrchestrator::step_advanced_greedy(uint32_t current_token_id,
     }
     scheduler_->record_mtp_round_timing(draft_ms, verify_ms, rollback_ms, accepted_count, eff_m);
     scheduler_->commit_tokens(verify_tokens, accepted_count);
+    if (auto_depth) policy.observe(eff_depth, accepted_count,
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count(),
+        used_pld, accepted_drafts, draft_ms, verify_ms, rollback_ms);
     anchor_slot_ = (accepted_count > 0u) ? (accepted_count - 1u) : 0u;
 
     if (in_think != nullptr) *in_think = cur_in_think;
@@ -872,7 +912,7 @@ Q4Status MtpOrchestrator::generate(const std::vector<uint32_t>& prompt_tokens,
         DecodeStepOutput last_prompt_out{};
         for (size_t i = 0u; i < prompt_tokens.size(); ++i) {
             const uint32_t tok = prompt_tokens[i];
-            st = scheduler_->step_decode(&tok, 1u, &last_prompt_out, true, err);
+            st = scheduler_->step_decode(&tok, 1u, &last_prompt_out, true, err, false, true);
             if (!is_ok(st)) return st;
         }
         last_lm_out = last_prompt_out.lm_out[0];

@@ -81,7 +81,9 @@ public:
         return qsa_qkv_idx_nvfp4_[spec_m <= 3u ? spec_m : 0u];
     }
     const Q4PipelineEntry& qsa_rope_kv_nvfp4_append() const noexcept { return qsa_rope_kv_nvfp4_append_; }
-    const Q4PipelineEntry& qsa_indexer_score_hist() const noexcept { return qsa_indexer_score_hist_; }
+    const Q4PipelineEntry& qsa_indexer_score_hist(unsigned m = 1) const noexcept {
+        return m == 3 || m == 4 ? qsa_multi_[m - 3] : qsa_indexer_score_hist_;
+    }
     const Q4PipelineEntry& qsa_indexer_top512_select() const noexcept { return qsa_indexer_top512_select_; }
     const Q4PipelineEntry& qsa_sparse_attn_nvfp4() const noexcept { return qsa_sparse_attn_nvfp4_; }
     const Q4PipelineEntry& qsa_splitk_lse_reduce() const noexcept { return qsa_splitk_lse_reduce_; }
@@ -167,6 +169,7 @@ private:
     std::array<Q4PipelineEntry, 4u> qsa_qkv_idx_nvfp4_{};
     Q4PipelineEntry qsa_rope_kv_nvfp4_append_{};
     Q4PipelineEntry qsa_indexer_score_hist_{};
+    Q4PipelineEntry qsa_multi_[2]{};
     Q4PipelineEntry qsa_indexer_top512_select_{};
     Q4PipelineEntry qsa_sparse_attn_nvfp4_{};
     Q4PipelineEntry qsa_splitk_lse_reduce_{};

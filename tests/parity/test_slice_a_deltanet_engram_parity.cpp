@@ -1079,6 +1079,11 @@ void run_slice_a_parity_case(const VkContext& vk,
     p.gdn_conv_in_bda       = conv_in_gpu.bda;
     p.gdn_conv_out_bda      = conv_out_gpu.bda;
     p.enable_engram_l1      = enable_engram;
+    GpuBuf cached;
+    if (enable_engram) {
+        Q4_EXPECT(cached.init_vram(vk, 4u*kHiddenDim*sizeof(float)));
+        p.ple_x_cached_bda = cached.bda;
+    }
     p.engram_conv_in_bda    = eng_in_gpu.bda;
     p.engram_conv_out_bda   = eng_out_gpu.bda;
     p.engram_token_ids      = enable_engram ? tok_ids.data() : nullptr;
@@ -1108,6 +1113,10 @@ void run_slice_a_parity_case(const VkContext& vk,
     // 5a. Entry-L1 Engram 0-bit row match + dilated conv state
     if (enable_engram) {
         const size_t rows_bytes = static_cast<size_t>(active_m) * 16u * 128u * sizeof(float);
+        std::vector<float> staged(active_m*kHiddenDim);
+        Q4_EXPECT(is_ok(exec.read_vram_to_host(cached.buf, 0, staged.data(), rows_bytes)));
+        Q4_EXPECT_MSG(std::memcmp(staged.data(), ref_eng_rows, rows_bytes) == 0,
+                      "Cached x_ple mismatch M=%u", active_m);
         Q4_EXPECT_MSG(std::memcmp(rebar.mailbox()->engram_l1_rows, ref_eng_rows, rows_bytes) == 0,
                       "Entry-L1 engram_l1_rows NOT 0-bit exact (M=%u)!", active_m);
 

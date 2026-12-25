@@ -1,11 +1,13 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 #include "qwen4/hybrid_quant_guard.h"
+#include "qwen4/rebar_abi.h"
 
 namespace qwen4 {
 
@@ -56,9 +58,147 @@ struct SamplingParams {
     // penalty counts without mutating or allocating the caller's history buffer.
     uint32_t        extra_generated_ids[3] = {0u, 0u, 0u};
     uint32_t        extra_generated_count  = 0u;
+
+    // Borrowed for a single verification, including its bonus draw.
+    const Q4LmHeadOut* compact_rows = nullptr;
+    uint32_t compact_count = 0;
+    const uint32_t* compact_ids(const float* row) const noexcept {
+        for (unsigned i = 0; i < compact_count; ++i)
+            if (compact_rows[i].top64_logits == row) return compact_rows[i].top64_ids;
+        return nullptr;
+    }
+};
+
+inline bool can_use_gpu_topk64(const SamplingParams& p) noexcept {
+    return p.temperature > 0 && std::isfinite(p.temperature) && p.top_k > 0 && p.top_k <= 64u - unsigned(p.guard_eot_in_think) &&
+           p.presence_penalty == 0 && p.frequency_penalty == 0 && p.repetition_penalty == 1;
+}
+
+// Freeze one source and cap before drafting. Attribute all work, including
+// failed extensions, to the depth that actually reached verification.
+struct DepthPolicy {
+    struct Stats {
+        double ms{}, tokens{}, confidence{}, draft_ms{}, verify_ms{}, rollback_ms{};
+        unsigned rounds{}, last{}, accepted{}, gated{};
+        double cost() const noexcept { return tokens > 0 ? ms / tokens : 1e9; }
+    };
+    Stats arms[2][3]{}; // MTP / deterministic lookup, indexed by effective drafts - 1.
+    unsigned rounds{}, best{2}, consecutive_m2{}, explorations{}, capacity{}, requested{};
+    double hit{-1};
+    uint64_t previous_hits{}, previous_misses{};
+    bool eligible{};
+    unsigned last_attempt[3]{};
+    bool lookup{};
+    void report() const noexcept;
+    void soften() noexcept {
+        for (auto& source : arms)
+            for (auto& a : source) a.confidence *= .25;
+        best = 2;
+    }
+    void context(unsigned slots, double rate) noexcept {
+        if ((capacity && (capacity + 64 <= slots || slots + 64 <= capacity)) ||
+            (hit >= 0 && rate >= hit + .05)) {
+            soften();
+            capacity = slots;
+            hit = rate;
+        }
+        if (!capacity) capacity = slots;
+        if (hit < 0 || rate < hit) hit = rate;
+    }
+    template<class Scheduler>
+    void refresh(const Scheduler& scheduler) noexcept {
+        const auto c = scheduler.turn_counters();
+        if (c.hits < previous_hits || c.misses < previous_misses) {
+            previous_hits = previous_misses = 0;
+            hit = -1;
+        }
+        const auto hits = c.hits - previous_hits;
+        const auto samples = hits + c.misses - previous_misses;
+        if (samples >= 4096) {
+            context(scheduler.telemetry().elastic_vram_slots, double(hits)/samples);
+            previous_hits = c.hits;
+            previous_misses = c.misses;
+        }
+    }
+    unsigned choose(unsigned available = 3, unsigned match = 0) noexcept {
+        ++rounds;
+        lookup = false;
+        auto& neural = arms[0];
+        const unsigned max_depth = available < 3 ? available : 3;
+        eligible = max_depth >= 2;
+        if (!max_depth) return requested = 0;
+        const bool profitable = neural[1].rounds >= 4 &&
+            neural[1].cost() <= neural[0].cost() * 1.03;
+        for (unsigned d = 1; d <= 3; ++d) {
+            const auto& a = neural[d-1];
+            if (a.confidence >= 3 && a.cost() < .97 * neural[best-1].cost()) best = d;
+        }
+        unsigned cap = best > max_depth ? max_depth : best;
+        if (max_depth >= 2 && consecutive_m2 >= 24) {
+            ++explorations;
+            consecutive_m2 = 0;
+            return requested = 2;
+        }
+        // A gated attempt refreshes the exploration clock, never the
+        // deeper cost estimate. Keep failed probes from running every round.
+        if (max_depth >= 2 && rounds - last_attempt[1] >= 32) return requested = 2;
+        if (rounds - last_attempt[0] >= 48) return requested = 1;
+        if (rounds > 1 && match && match <= max_depth) {
+            const auto& a = arms[1][match-1];
+            const bool probe = rounds - a.last >= (match == 1 ? 48u : 24u);
+            if ((match > 1 && a.rounds < 4) || probe ||
+                (a.rounds && a.cost() < neural[cap-1].cost() && a.cost() < neural[1].cost())) {
+                lookup = true;
+                return requested = match;
+            }
+        }
+        if (max_depth >= 3 && profitable && rounds - last_attempt[2] >= (neural[2].rounds < 4 ? 8u : 48u))
+            cap = 3;
+        return requested = cap;
+    }
+    void observe(unsigned depth, unsigned tokens, double ms, bool pld = false,
+                 unsigned accepted = 0, double draft = 0, double verify = 0, double rollback = 0) noexcept {
+        if (!depth || depth > 3 || !tokens) return;
+        if (!pld && requested) last_attempt[requested-1] = rounds;
+        auto& a = arms[pld][depth-1];
+        const double beta = a.confidence < 9 ? 1/(1+a.confidence) : .10;
+        a.ms += beta*(ms-a.ms);
+        a.tokens += beta*(tokens-a.tokens);
+        a.draft_ms += beta*(draft-a.draft_ms);
+        a.verify_ms += beta*(verify-a.verify_ms);
+        a.rollback_ms += beta*(rollback-a.rollback_ms);
+        a.accepted += accepted;
+        a.gated += !pld && requested > depth;
+        a.last = rounds;
+        ++a.rounds;
+        if (a.confidence < 10) ++a.confidence;
+        if (eligible) consecutive_m2 = depth == 1 ? consecutive_m2+1 : 0;
+    }
+};
+
+struct SparseProposal {
+    uint32_t ids[64]{};
+    float probs[64]{};
+    uint32_t count = 0;
+    bool indexed = false;
 };
 
 struct SamplerScratch {
+    // Verification-only history of target rows used for draft acceptance.
+    // Never includes proposal rows. No extra readback or token history.
+    struct TargetObservation {
+        uint32_t pos, best, support;
+        float logit, gap, probability;
+    };
+    std::array<TargetObservation, 96> targets{};
+    unsigned target_rows = 0;
+    bool observe_targets = false;
+    bool observe_direct = false;
+    SparseProposal proposals[3]{};
+    uint32_t target_candidates = 0;
+    std::array<uint32_t, 64> previous_target{};
+    unsigned previous_count = 0;
+    bool dense_target = false;
     // Fast L1 insertion top-K workspace (K <= 64).
     std::array<uint32_t, kSamplerFastTopK> top_ids{};
     std::array<float,    kSamplerFastTopK> top_logits{};
@@ -180,6 +320,17 @@ uint32_t speculative_verify_1draft_dirac(const float* verify_logits,
 // returns the sampled real vocab_id. Paired with full-vocab speculative_verify_1draft(),
 // this preserves exact 0-KLD target distribution over all `vocab_size` tokens.
 // Zero heap allocations once `scratch` is prepared for `vocab_size`.
+// Null IDs mean full vocabulary. UINT32_MAX means gate failed before Philox.
+uint32_t sample_and_build_processed_distribution(const float* shortlist_logits,
+                                const uint32_t* shortlist_ids,
+                                uint32_t shortlist_k,
+                                uint32_t vocab_size,
+                                const SamplingParams& params,
+                                SamplerScratch& scratch,
+                                float* out_q_full,
+                                float* max_prob, float prefix, float threshold,
+                                SparseProposal& sparse) noexcept;
+
 uint32_t sample_draft_shortlist(const float* shortlist_logits,
                                 const uint32_t* shortlist_ids,
                                 uint32_t shortlist_k,
@@ -219,6 +370,17 @@ SpeculativeVerify2Result speculative_verify_2draft(const float* verify_logits_0,
                                                    const SamplingParams& params,
                                                    SamplerScratch& scratch) noexcept;
 
+// Exact two-draft speculative verification for Dirac-delta deterministic drafts [d0, d1]
+// (2-token Prompt-Lookup Decoding, M=3, 0 ms GPU draft, 0 heap allocations, 0-KLD).
+SpeculativeVerify2Result speculative_verify_2draft_dirac(const float* verify_logits_0,
+                                                         const float* verify_logits_1,
+                                                         const float* verify_logits_2,
+                                                         uint32_t vocab_size,
+                                                         uint32_t d0,
+                                                         uint32_t d1,
+                                                         const SamplingParams& params,
+                                                         SamplerScratch& scratch) noexcept;
+
 struct SpeculativeVerify3Result {
     uint32_t accepted_count  = 0u; // 1 ([t0]), 2 ([d0, t1]), 3 ([d0, d1, t2]), or 4 ([d0, d1, d2, t3])
     uint32_t accepted_drafts = 0u; // 0, 1, 2, or 3
@@ -227,6 +389,11 @@ struct SpeculativeVerify3Result {
 };
 
 // Exact three-draft speculative verification (M=4 MTP path, 0 heap allocations).
+SpeculativeVerify3Result speculative_verify_3draft_dirac(
+    const float* p0, const float* p1, const float* p2, const float* p3,
+    uint32_t vocab, uint32_t d0, uint32_t d1, uint32_t d2,
+    const SamplingParams& params, SamplerScratch& scratch) noexcept;
+
 SpeculativeVerify3Result speculative_verify_3draft(const float* verify_logits_0,
                                                    const float* verify_logits_1,
                                                    const float* verify_logits_2,

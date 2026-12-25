@@ -95,6 +95,7 @@ public:
     void init(const PromoPrefetchConfig& cfg, uint32_t total_vram_hot_slots) noexcept;
     void set_base_vram_hot_slots(uint32_t base_vram_hot_slots) noexcept {
         base_vram_hot_slots_ = base_vram_hot_slots;
+        has_elastic_ = total_vram_hot_slots_ > base_vram_hot_slots_;
     }
     void set_total_vram_hot_slots(uint32_t total_vram_hot_slots) noexcept {
         total_vram_hot_slots_ = total_vram_hot_slots;
@@ -138,12 +139,50 @@ public:
     // cand_heat >= victim_heat + 2). When elastic shadow slots are active, restricts fast victims
     // to elastic shadow slots (ZERO D2H copies!).
     void select_headless_lfu_swaps(const ErtTable& ert,
-                                   std::vector<HeadlessSwapPair>* out_swaps) const noexcept;
+                                   std::vector<HeadlessSwapPair>* out_swaps,
+                                   uint32_t native_slots = UINT32_MAX) noexcept;
+
+    uint64_t blocked_exit_cap = 0, blocked_asym_shadow = 0, mid_decode_slab_evictions = 0;
+    bool allow_mid_swap(double candidate, double victim, bool slab, uint64_t until,
+                        bool grows_exit, uint32_t exits, uint32_t capacity) noexcept {
+        if (grows_exit && exits >= capacity / 5u) {
+            ++blocked_exit_cap;
+            return false;
+        }
+        // protected_until stores promotion time + 32, including for turn-boundary fills.
+        if (slab && (candidate < 2.25 * victim ||
+                     headless_committed_tokens_ < until + 96u || headless_committed_tokens_ < 128u)) {
+            ++blocked_asym_shadow;
+            return false;
+        }
+        return candidate >= victim * 1.5 && candidate >= victim + 2;
+    }
 
     // Applies periodic TinyLFU halving/aging once committed tokens cross headless_lfu_age_period.
     void maybe_age_headless_heat() noexcept;
 
     void record_hq2_violation() noexcept { ++stats_.hq2_violations_blocked; }
+    struct Pressure {
+        double wait_us{};
+        uint64_t promotions{}, evictions{}, relocations{};
+        double multiplier() const noexcept { return 1.0 + 2.0 * wait_us / (wait_us + 250.0); }
+    };
+    std::array<Pressure, 40> pressure{};
+    bool weighted = true;
+    void promoted(uint32_t layer, uint32_t expert) noexcept {
+        ++pressure[layer].promotions;
+        protected_until_[ert_flat_index(layer, expert)] = headless_committed_tokens_ + 32;
+    }
+    bool protected_hot(uint32_t layer, uint32_t expert) const noexcept {
+        return weighted && headless_committed_tokens_ < protected_until_[ert_flat_index(layer, expert)];
+    }
+    double score(uint32_t l, uint32_t e) const noexcept {
+        return expert_heat(l, e) * (weighted ? pressure[l].multiplier() : 1.0);
+    }
+    void observe_wait(uint32_t l, double us) noexcept {
+        pressure[l].wait_us += 0.08 * (us - pressure[l].wait_us);
+    }
+
     uint16_t expert_heat(uint32_t layer_id, uint32_t expert_id) const noexcept {
         if (layer_id >= cfg_.num_layers || expert_id >= kExpertsPerLayer) return 0u;
         return heat_[ert_flat_index(layer_id, expert_id)];
@@ -214,6 +253,7 @@ private:
 
     PromoPrefetchConfig cfg_{};
     PromoPrefetchStats  stats_{};
+    bool has_elastic_ = false;
     uint32_t            base_vram_hot_slots_       = 0u;
     uint32_t            total_vram_hot_slots_      = 0u;
     uint32_t            epoch_                     = 0u;
@@ -221,6 +261,7 @@ private:
     uint64_t            headless_next_swap_token_  = kHeadlessLfuDefaultCadence;
     uint64_t            headless_next_age_token_   = kHeadlessLfuDefaultAgePeriod;
 
+    std::array<uint64_t, kErtEntryCount> protected_until_{};
     std::array<uint16_t, kErtEntryCount> heat_{};
     std::vector<PromoCandidate>          pending_promos_;
 

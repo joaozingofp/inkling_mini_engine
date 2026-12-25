@@ -123,8 +123,19 @@ void store_subtile_epilogue(uint e_base, uint lane, uint m_base, uint n_base,
 }
 
 void main() {
-    uint tile_n  = gl_WorkGroupID.x;
-    uint tile_m  = gl_WorkGroupID.y;
+    // 2D L2-friendly workgroup swizzle (GROUP_N = 8 -> 1 MiB Q8 weights stay L2-resident across all M-tiles!)
+    uint num_n    = gl_NumWorkGroups.x;
+    uint num_m    = gl_NumWorkGroups.y;
+    uint linear   = gl_WorkGroupID.y * num_n + gl_WorkGroupID.x;
+    uint grp_n    = 8u;
+    uint grp_sz   = num_m * grp_n;
+    uint grp_id   = linear / grp_sz;
+    uint in_grp   = linear - grp_id * grp_sz;
+    uint n_base_g = grp_id * grp_n;
+    uint eff_gn   = min(grp_n, num_n - n_base_g);
+    uint tile_n   = n_base_g + (in_grp % eff_gn);
+    uint tile_m   = in_grp / eff_gn;
+
     uint tid     = gl_LocalInvocationID.x;
     uint wave_id = tid >> 5u;
     uint lane    = tid & 31u;

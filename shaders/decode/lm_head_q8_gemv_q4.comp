@@ -123,7 +123,7 @@ void main() {
             float s0    = float(w_scl.data[scl_row_base + b0]);
             if (!x_f16) {
                 Vec4RO x32 = Vec4RO(pc.x_addr);
-                uint x_stride_v4 = pc.hidden_dim >> 2;
+                uint x_stride_v4 = (pc.hidden_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) >> 2;
                 [[unroll]] for (uint m = 0u; m < 4u; ++m) {
                     uint x_row_v4 = m * x_stride_v4;
                     float d0 = dot16_i8_x_f32(w0_lo, x32, x_row_v4 + b0 * 8u + 0u)
@@ -145,7 +145,7 @@ void main() {
             float s1    = float(w_scl.data[scl_row_base + b1]);
             if (!x_f16) {
                 Vec4RO x32 = Vec4RO(pc.x_addr);
-                uint x_stride_v4 = pc.hidden_dim >> 2;
+                uint x_stride_v4 = (pc.hidden_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) >> 2;
                 [[unroll]] for (uint m = 0u; m < 4u; ++m) {
                     uint x_row_v4 = m * x_stride_v4;
                     float d1 = dot16_i8_x_f32(w1_lo, x32, x_row_v4 + b1 * 8u + 0u)
@@ -173,7 +173,7 @@ void main() {
 
             if (!x_f16) {
                 Vec4RO x32 = Vec4RO(pc.x_addr);
-                uint x_stride_v4 = pc.hidden_dim >> 2;
+                uint x_stride_v4 = (pc.hidden_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) >> 2;
                 float s_lo[M_CNT], s_hi[M_CNT];
                 {
                     vec4 w = unpack4_i8(w0_lo.x);
@@ -228,7 +228,7 @@ void main() {
 
             if (!x_f16) {
                 Vec4RO x32 = Vec4RO(pc.x_addr);
-                uint x_stride_v4 = pc.hidden_dim >> 2;
+                uint x_stride_v4 = (pc.hidden_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) >> 2;
                 float s_lo[M_CNT], s_hi[M_CNT];
                 {
                     vec4 w = unpack4_i8(w1_lo.x);
@@ -282,7 +282,7 @@ void main() {
                 float sc   = float(w_scl.data[scl_row_base + b]);
                 if (!x_f16) {
                     Vec4RO x32 = Vec4RO(pc.x_addr);
-                    uint x_stride_v4 = pc.hidden_dim >> 2;
+                    uint x_stride_v4 = (pc.hidden_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) >> 2;
                     [[unroll]] for (uint m = 0u; m < M_CNT; ++m) {
                         uint x_row_v4 = m * x_stride_v4;
                         float d = dot16_i8_x_f32(w_lo, x32, x_row_v4 + b * 8u + 0u)
@@ -333,7 +333,7 @@ void main() {
 
         if (!x_f16) {
             Vec4RO x32 = Vec4RO(pc.x_addr);
-            uint x_row_v4 = m * (pc.hidden_dim >> 2);
+            uint x_row_v4 = m * ((pc.hidden_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) >> 2);
             float d0 = dot16_i8_x_f32(w0_lo, x32, x_row_v4 + b0 * 8u + 0u)
                      + dot16_i8_x_f32(w0_hi, x32, x_row_v4 + b0 * 8u + 4u);
             float d1 = dot16_i8_x_f32(w1_lo, x32, x_row_v4 + b1 * 8u + 0u)
@@ -356,7 +356,7 @@ void main() {
             float d;
             if (!x_f16) {
                 Vec4RO x32 = Vec4RO(pc.x_addr);
-                uint x_row_v4 = m * (pc.hidden_dim >> 2);
+                uint x_row_v4 = m * ((pc.hidden_dim + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) >> 2);
                 d = dot16_i8_x_f32(w_lo, x32, x_row_v4 + b * 8u + 0u)
                   + dot16_i8_x_f32(w_hi, x32, x_row_v4 + b * 8u + 4u);
             } else {

@@ -1068,6 +1068,8 @@ Q4Status LayerExecutor::execute_slice_a(const SliceARunParams& params,
         {
             const auto& p = pipelines_->engram_l1_poll_wait();
             PcEngramL1PollWait pc{};
+            pc.cached_x = params.ple_x_cached_bda;
+            pc.active_m = params.active_m;
             pc.rebar_bda              = rebar_->bda();
             pc.watchdog_timeout_ticks = wd_ticks;
             pc.target_engram_seq      = engram_target_seq;
@@ -1086,7 +1088,8 @@ Q4Status LayerExecutor::execute_slice_a(const SliceARunParams& params,
         {
             const auto& p = pipelines_->dense_nvfp4_gemv();
             PcDenseNvfp4Gemv pc{};
-            pc.x_addr       = rebar_->bda() + offsetof(Q4RebarMailbox, engram_l1_rows);
+            pc.x_addr       = params.ple_x_cached_bda ? params.ple_x_cached_bda :
+                              rebar_->bda() + offsetof(Q4RebarMailbox, engram_l1_rows);
             pc.w_nib_addr   = params.weights.engram_l1.w_kv_eng_nib_bda;
             pc.w_scl_addr   = params.weights.engram_l1.w_kv_eng_scl_bda;
             pc.y_addr       = scratch_.engram_kv_out.bda;

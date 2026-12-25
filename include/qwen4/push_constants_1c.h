@@ -462,8 +462,11 @@ struct alignas(8) PcEngramL1PollWait {
     uint32_t poll_backoff_ticks;     // +0x14: Wave-0 Lane-0 backoff ticks
     uint32_t layer_id;               // +0x18: 1
     uint32_t flags;                  // +0x1C: Q4EngramPollFlags
+    uint64_t cached_x;
+    uint32_t active_m;
+    uint32_t reserved;
 };
-static_assert(sizeof(PcEngramL1PollWait) == 32u);
+static_assert(sizeof(PcEngramL1PollWait) == 48u);
 static_assert(sizeof(PcEngramL1PollWait) <= kMaxPushConstantBytes);
 static_assert(alignof(PcEngramL1PollWait) == 8u);
 static_assert(offsetof(PcEngramL1PollWait, target_engram_seq) == 0x10u);

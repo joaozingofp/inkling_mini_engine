@@ -10,6 +10,7 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 find_package(Vulkan REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
+pkg_check_modules(PCRE2_8 REQUIRED IMPORTED_TARGET libpcre2-8)
 
 # ============================================================================
 # Milestone 1A: Unified ABI Interface Library (include/qwen4/)
@@ -455,6 +456,94 @@ if(_qwen4_cli_src AND TARGET qwen4_runtime)
     target_compile_definitions(qwen4_decode PRIVATE
         QWEN4_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     )
+endif()
+
+# ============================================================================
+# Phase 2B — Slice 1 & 2: CPU-Only Server Core Library & 2B_CPU Tests (-L 2B_CPU)
+# ============================================================================
+add_library(qwen4_server_core STATIC
+    src/server/sampler.cpp
+    src/server/server_settings.cpp
+    src/server/qwen4_tokenizer.cpp
+    src/server/qwen4_prompt.cpp
+    src/server/qwen4_output_parser.cpp
+    src/server/session_cache.cpp
+    src/server/http_server.cpp
+)
+target_include_directories(qwen4_server_core PUBLIC "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(qwen4_server_core PUBLIC qwen4_abi Threads::Threads PkgConfig::PCRE2_8)
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_SOURCE_DIR}/tests/server/test_server_settings.cpp")
+    add_executable(test_server_settings "${CMAKE_SOURCE_DIR}/tests/server/test_server_settings.cpp")
+    target_link_libraries(test_server_settings PRIVATE qwen4_server_core)
+    add_test(NAME test_server_settings COMMAND test_server_settings)
+    set_tests_properties(test_server_settings PROPERTIES LABELS "2B_CPU")
+endif()
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_SOURCE_DIR}/tests/server/test_qwen4_encoder_parser.cpp")
+    add_executable(test_qwen4_encoder_parser "${CMAKE_SOURCE_DIR}/tests/server/test_qwen4_encoder_parser.cpp")
+    target_link_libraries(test_qwen4_encoder_parser PRIVATE qwen4_server_core)
+    target_compile_definitions(test_qwen4_encoder_parser PRIVATE
+        QWEN4_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    )
+    add_test(NAME test_qwen4_encoder_parser COMMAND test_qwen4_encoder_parser)
+    set_tests_properties(test_qwen4_encoder_parser PROPERTIES
+        LABELS "2B_CPU"
+        SKIP_RETURN_CODE 77
+    )
+endif()
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_SOURCE_DIR}/tests/server/test_prefix_cache_fsm.cpp")
+    add_executable(test_prefix_cache_fsm "${CMAKE_SOURCE_DIR}/tests/server/test_prefix_cache_fsm.cpp")
+    target_link_libraries(test_prefix_cache_fsm PRIVATE qwen4_server_core)
+    add_test(NAME test_prefix_cache_fsm COMMAND test_prefix_cache_fsm)
+    set_tests_properties(test_prefix_cache_fsm PROPERTIES LABELS "2B_CPU")
+endif()
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_SOURCE_DIR}/tests/server/test_http_sse_contract.cpp")
+    add_executable(test_http_sse_contract "${CMAKE_SOURCE_DIR}/tests/server/test_http_sse_contract.cpp")
+    target_link_libraries(test_http_sse_contract PRIVATE qwen4_server_core)
+    add_test(NAME test_http_sse_contract COMMAND test_http_sse_contract)
+    set_tests_properties(test_http_sse_contract PROPERTIES
+        LABELS "2B_CPU"
+        SKIP_RETURN_CODE 77
+    )
+endif()
+
+# ============================================================================
+# Phase 2B — Slice 3: qwen4_serve Binary & Live RX 7600 Smoke Test (-L 2B_LIVE)
+# ============================================================================
+if(EXISTS "${CMAKE_SOURCE_DIR}/src/cli/qwen4_serve_main.cpp" AND TARGET qwen4_runtime)
+    add_executable(qwen4_serve
+        src/cli/qwen4_serve_main.cpp
+        src/server/live_engine_backend.cpp
+    )
+    target_link_libraries(qwen4_serve PRIVATE qwen4_runtime qwen4_server_core)
+    if(TARGET qwen4_shaders_1b)
+        add_dependencies(qwen4_serve qwen4_shaders_1b)
+    endif()
+    if(TARGET qwen4_shaders_1c)
+        add_dependencies(qwen4_serve qwen4_shaders_1c)
+    endif()
+    if(TARGET qwen4_shaders_1d)
+        add_dependencies(qwen4_serve qwen4_shaders_1d)
+    endif()
+    if(TARGET qwen4_shaders_2a)
+        add_dependencies(qwen4_serve qwen4_shaders_2a)
+    endif()
+    if(BUILD_TESTING AND EXISTS "${CMAKE_SOURCE_DIR}/tests/server/test_serve_live_smoke.py")
+        add_test(
+            NAME test_2b_serve_live_smoke
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/server/test_serve_live_smoke.py"
+                    --serve-bin "$<TARGET_FILE:qwen4_serve>"
+        )
+        set_tests_properties(test_2b_serve_live_smoke PROPERTIES
+            LABELS "2B_LIVE"
+            SKIP_RETURN_CODE 77
+            ENVIRONMENT "RADV_EXPERIMENTAL=transfer_queue"
+            TIMEOUT 420
+        )
+    endif()
 endif()
 
 # ============================================================================

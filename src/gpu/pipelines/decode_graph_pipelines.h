@@ -338,6 +338,7 @@ struct Q4DecodeRuntimeBdas {
     uint64_t qsa_attn_out_bda = 0ULL;                // [4, 4096] FP32
 
     // Entry-L1 PLE scratch
+    uint64_t ple_x_cached_bda = 0ULL;
     uint64_t ple_key_bda = 0ULL;                     // [4, 8192] FP32
     uint64_t ple_val_bda = 0ULL;                     // [4, 2048] FP32
 
@@ -382,7 +383,10 @@ enum class Q4KernelBucket : uint32_t {
     MOE_DOWN_PROJ,             // moe_nvfp4_down_proj_q4 (40x)
     SHARED_Q8_GATE_UP,         // shared_expert_q8_gate_up_swiglu_q4 (40x, Dense8 Q8)
     SHARED_Q8_DOWN_PROJ,       // shared_expert_q8_down_proj_q4 (40x, Dense8 Q8)
-    ENGRAM_L1_PLE,             // engram_l1_poll_wait + key/val + gate_conv_fuse
+    ENGRAM_L1_POLL,
+    ENGRAM_L1_KEY_GEMV,
+    ENGRAM_L1_VAL_GEMV,
+    ENGRAM_L1_GATE_CONV,
     FINAL_HC_COLLAPSE,         // final_hc_collapse_q4 (1x, raw incl. spin)
     LM_HEAD_Q8,                // lm_head_q8_gemv_q4 (1x, 515 MiB)
     LM_HEAD_ARGMAX,            // lm_head_argmax_topk_q4 (2x)
@@ -399,6 +403,7 @@ struct Q4DispatchProfileHook {
 
 // Recording parameters for pre-recorded CB templates
 struct Q4CbRecordParams {
+    bool exact_top64 = false;
     Q4CbTemplateId template_id           = CB_TMPL_HEADLESS_M1;
     uint32_t       active_m              = 1u;          // 1..4
     uint32_t       pos_base              = 0u;

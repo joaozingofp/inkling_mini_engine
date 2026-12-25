@@ -19,7 +19,7 @@ layout(buffer_reference, std430, buffer_reference_align = 64) readonly buffer Ho
     Q4HostTokenInput hin;
 };
 
-// Exact byte-for-byte mirror of qwen4::PcEngramL1PollWait (32 B, push_constants_1c.h)
+// Exact byte-for-byte mirror of qwen4::PcEngramL1PollWait (48 B, push_constants_1c.h)
 layout(push_constant) uniform PC {
     uint64_t rebar_bda;              // +0x00: 2 MiB M_REBAR BDA
     uint64_t watchdog_timeout_ticks; // +0x08: 100 MHz clockRealtimeEXT() watchdog ticks
@@ -27,7 +27,14 @@ layout(push_constant) uniform PC {
     uint     poll_backoff_ticks;     // +0x14: Wave-0 Lane-0 backoff ticks
     uint     layer_id;               // +0x18: 1
     uint     flags;                  // +0x1C: Q4EngramPollFlags
+    uint64_t cached_x;
+    uint active_m;
+    uint reserved;
 } pc;
+
+layout(buffer_reference, std430, buffer_reference_align=16) buffer Activation {
+    uvec4 data[];
+};
 
 void main() {
     if (gl_LocalInvocationIndex == 0u) {
@@ -45,5 +52,12 @@ void main() {
             polls,
             elapsed_ticks
         );
+    }
+    barrier();
+    if (pc.cached_x != 0ul) {
+        Activation src = Activation(pc.rebar_bda + 0x10400ul);
+        Activation dst = Activation(pc.cached_x);
+        for (uint i = gl_LocalInvocationIndex; i < min(pc.active_m, 4u) * 512u; i += 32u)
+            dst.data[i] = src.data[i];
     }
 }

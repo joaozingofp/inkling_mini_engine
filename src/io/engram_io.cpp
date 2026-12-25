@@ -711,43 +711,116 @@ Q4Status EngramReader::fetch_chunk(UringPool& pool,
             head_of_page[p] = i;
         }
 
+        constexpr uint32_t kMaxBatch = 64u;
+        const bool can_use_pool_uring = pool.is_initialized() && pool.engram_buf_ptr() != nullptr;
+
+        // Phase 2A Slice 4B: When called from an async background thread without main-thread UringPool,
+        // create a lightweight thread-local QD=64 io_uring (SINGLE_ISSUER | COOP_TASKRUN, 0 B mlock)
+        // so background Chunk c+1 Engram prefetch runs at full NVMe QD=64 (~100 ms vs ~1,500 ms pread)!
+        io_uring local_ring{};
+        bool local_ring_ok = false;
+        void* local_batch_buf = nullptr;
+        if (!can_use_pool_uring && total_pages >= 4u) {
+            if (posix_memalign(&local_batch_buf, kPageAlignBytes, static_cast<size_t>(kMaxBatch) * kPageAlignBytes) == 0 &&
+                local_batch_buf != nullptr) {
+                io_uring_params p{};
+                p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+                if (io_uring_queue_init_params(kMaxBatch, &local_ring, &p) == 0) {
+                    local_ring_ok = true;
+                } else {
+                    io_uring_params p0{};
+                    if (io_uring_queue_init_params(kMaxBatch, &local_ring, &p0) == 0) {
+                        local_ring_ok = true;
+                    }
+                }
+            }
+        }
+
         void* fallback_page = nullptr;
-        auto free_fallback = [&]() {
+        auto cleanup_io = [&]() {
+            if (local_ring_ok) {
+                io_uring_queue_exit(&local_ring);
+                local_ring_ok = false;
+            }
+            if (local_batch_buf) {
+                std::free(local_batch_buf);
+                local_batch_buf = nullptr;
+            }
             if (fallback_page) {
                 std::free(fallback_page);
                 fallback_page = nullptr;
             }
         };
 
-        constexpr uint32_t kMaxBatch = 64u;
+        auto unpack_batch_pages = [&](const uint8_t* base, uint32_t p0, uint32_t bn) {
+            for (uint32_t j = 0u; j < bn; ++j) {
+                const uint32_t p = p0 + j;
+                const uint8_t* page_ptr = base + static_cast<size_t>(j) * kPageAlignBytes;
+                for (uint32_t mi = head_of_page[p]; mi != UINT32_MAX; mi = next_of_miss[mi]) {
+                    const ChunkMissRef& mr = misses[mi];
+                    const uint8_t* row_ptr = page_ptr + static_cast<size_t>(mr.in_page_row_idx) * kEngramQ8RowStride;
+                    cache_.insert(mr.row_idx, row_ptr);
+                    unpack_q8_0_blk32_row(row_ptr, out_rows_f32 + (static_cast<size_t>(mr.token_idx) * 16u + mr.head_idx) * 128u);
+                }
+            }
+        };
+
         for (uint32_t p0 = 0u; p0 < total_pages; p0 += kMaxBatch) {
             const uint32_t bn = std::min(kMaxBatch, total_pages - p0);
-            bool used_uring = false;
-            if (pool.is_initialized() && pool.engram_buf_ptr() != nullptr) {
+            bool used_pool_uring = false;
+            if (can_use_pool_uring) {
                 const Q4Status rd = pool.read_fixed_engram_pages(fd_, unique_page_offsets.data() + p0, bn, err);
                 if (is_ok(rd)) {
-                    used_uring = true;
+                    used_pool_uring = true;
                 } else if (rd != Q4Status::IO_URING_INIT_FAILED) {
-                    free_fallback();
+                    cleanup_io();
                     return rd;
                 }
             }
 
-            if (used_uring) {
-                const auto* base = static_cast<const uint8_t*>(pool.engram_buf_ptr());
+            if (used_pool_uring) {
+                unpack_batch_pages(static_cast<const uint8_t*>(pool.engram_buf_ptr()), p0, bn);
+            } else if (local_ring_ok) {
+                auto* dst_base = static_cast<uint8_t*>(local_batch_buf);
                 for (uint32_t j = 0u; j < bn; ++j) {
-                    const uint32_t p = p0 + j;
-                    const uint8_t* page_ptr = base + static_cast<size_t>(j) * kPageAlignBytes;
-                    for (uint32_t mi = head_of_page[p]; mi != UINT32_MAX; mi = next_of_miss[mi]) {
-                        const ChunkMissRef& mr = misses[mi];
-                        const uint8_t* row_ptr = page_ptr + static_cast<size_t>(mr.in_page_row_idx) * kEngramQ8RowStride;
-                        cache_.insert(mr.row_idx, row_ptr);
-                        unpack_q8_0_blk32_row(row_ptr, out_rows_f32 + (static_cast<size_t>(mr.token_idx) * 16u + mr.head_idx) * 128u);
+                    io_uring_sqe* sqe = io_uring_get_sqe(&local_ring);
+                    if (!sqe) {
+                        cleanup_io();
+                        if (err) *err = "EngramReader::fetch_chunk: local io_uring_get_sqe returned null";
+                        return Q4Status::IO_READ_FAILED;
                     }
+                    io_uring_prep_read(sqe, fd_, dst_base + static_cast<size_t>(j) * kPageAlignBytes,
+                                       kPageAlignBytes, unique_page_offsets[p0 + j]);
                 }
+                const int sub_rc = io_uring_submit_and_wait(&local_ring, bn);
+                if (sub_rc < 0) {
+                    cleanup_io();
+                    if (err) *err = "EngramReader::fetch_chunk: local io_uring_submit_and_wait failed";
+                    return Q4Status::IO_READ_FAILED;
+                }
+                uint32_t completed = 0u;
+                while (completed < bn) {
+                    io_uring_cqe* cqe = nullptr;
+                    const int wrc = io_uring_wait_cqe(&local_ring, &cqe);
+                    if (wrc < 0 || !cqe) {
+                        cleanup_io();
+                        if (err) *err = "EngramReader::fetch_chunk: local io_uring_wait_cqe failed";
+                        return Q4Status::IO_READ_FAILED;
+                    }
+                    const int res = cqe->res;
+                    io_uring_cqe_seen(&local_ring, cqe);
+                    if (res != static_cast<int>(kPageAlignBytes)) {
+                        cleanup_io();
+                        if (err) *err = "EngramReader::fetch_chunk: local io_uring short/error read";
+                        return Q4Status::IO_READ_FAILED;
+                    }
+                    ++completed;
+                }
+                unpack_batch_pages(dst_base, p0, bn);
             } else {
                 if (!fallback_page) {
                     if (posix_memalign(&fallback_page, kPageAlignBytes, kPageAlignBytes) != 0 || !fallback_page) {
+                        cleanup_io();
                         if (err) *err = "EngramReader::fetch_chunk: OOM allocating 4 KiB fallback page";
                         return Q4Status::OUT_OF_MEMORY;
                     }
@@ -757,7 +830,7 @@ Q4Status EngramReader::fetch_chunk(UringPool& pool,
                     const ssize_t n = ::pread(fd_, fallback_page, kPageAlignBytes,
                                               static_cast<off_t>(unique_page_offsets[p]));
                     if (n != static_cast<ssize_t>(kPageAlignBytes)) {
-                        free_fallback();
+                        cleanup_io();
                         if (err) *err = "EngramReader::fetch_chunk: pread fallback failed";
                         return Q4Status::IO_READ_FAILED;
                     }
@@ -771,7 +844,7 @@ Q4Status EngramReader::fetch_chunk(UringPool& pool,
                 }
             }
         }
-        free_fallback();
+        cleanup_io();
     }
 
     if (out_stats) {

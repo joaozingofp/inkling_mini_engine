@@ -174,7 +174,7 @@ struct GpuRunner {
 
     template <typename PcT>
     double bench_median_us(const Q4PipelineEntry& entry, const PcT& pc,
-                           uint32_t gx, uint32_t warmup = 5u, uint32_t iters = 25u) {
+                           uint32_t gx, uint32_t warmup = 5u, uint32_t iters = 65u) {
         for (uint32_t i = 0u; i < warmup; ++i) {
             (void)dispatch_once(entry, pc, gx);
         }
@@ -186,11 +186,32 @@ struct GpuRunner {
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vkResetCommandBuffer(cmd, 0u);
             vkBeginCommandBuffer(cmd, &bi);
+            // Cycle independent matrix planes through a >=128 MiB working set.
+            auto sample = pc;
+            if constexpr (requires { sample.w_nib_addr; sample.k_dim; sample.n_dim; }) {
+                const uint64_t bytes = uint64_t(pc.k_dim) * pc.n_dim;
+                const uint64_t offset = bytes * (i % ((160ull << 20) / bytes));
+                sample.w_nib_addr += offset;
+                sample.w_scl_addr += offset / 16;
+                if constexpr (requires { sample.w_k_nib_addr; }) {
+                    const uint64_t base = (i % 8u) * 2048ull;
+                    sample.w_k_nib_addr += base * 512;
+                    sample.w_v_nib_addr += base * 512;
+                    sample.w_idx_nib_addr += base * 640;
+                    sample.w_k_scl_addr += base * 32;
+                    sample.w_v_scl_addr += base * 32;
+                    sample.w_idx_scl_addr += base * 40;
+                }
+                if constexpr (requires { sample.w_z_nib_addr; }) {
+                    sample.w_z_nib_addr += offset / 2;
+                    sample.w_z_scl_addr += offset / 32;
+                }
+            }
             vkCmdResetQueryPool(cmd, qpool, 0u, 2u);
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 0u);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, entry.pipeline);
             vkCmdPushConstants(cmd, entry.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u,
-                               static_cast<uint32_t>(sizeof(PcT)), &pc);
+                               static_cast<uint32_t>(sizeof(PcT)), &sample);
             vkCmdDispatch(cmd, gx, 1u, 1u);
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, 1u);
             vkEndCommandBuffer(cmd);
@@ -507,11 +528,44 @@ int main() {
 
             std::vector<float> y_gpu(y_elems), y_ref(y_elems);
             Q4_EXPECT(runner.download(vk, stg, b_y.buf, y_elems * sizeof(float), y_gpu.data()));
+            if (dc.n_dim == 10240u && dc.k_dim == 2048u) {
+                // Reproduce the two production PLE dispatches into a fresh buffer.
+                GpuBuf split;
+                Q4_EXPECT(split.init_vram(vk, y_elems * sizeof(float)));
+                auto part = pc;
+                part.flags |= DENSE_FLAG_PLE_STRIDE_10240;
+                part.y_addr = split.bda;
+                part.n_dim = 8192u;
+                Q4_EXPECT(runner.dispatch_once(p1c.dense_q8_gemv_spec(m), part,
+                                               dense_q8_grid_x(part.n_dim, part.k_dim)));
+                part.y_addr += 8192ULL * sizeof(float);
+                part.w_nib_addr += 8192ULL * dc.k_dim;
+                part.w_scl_addr += 8192ULL * (dc.k_dim / 32u) * sizeof(uint16_t);
+                part.n_dim = 2048u;
+                Q4_EXPECT(runner.dispatch_once(p1c.dense_q8_gemv_spec(m), part,
+                                               dense_q8_grid_x(part.n_dim, part.k_dim)));
+                std::vector<float> actual(y_elems);
+                Q4_EXPECT(runner.download(vk, stg, split.buf, y_elems*sizeof(float), actual.data()));
+                Q4_EXPECT_MSG(std::memcmp(actual.data(), y_gpu.data(), y_elems*sizeof(float)) == 0,
+                              "Engram split key/value differs M=%u", m);
+            }
+            if (m > 1u) {
+                auto single = pc;
+                single.m_count = 1u;
+                std::vector<float> one(dc.n_dim);
+                for (uint32_t t = 0; t < m; ++t) {
+                    single.x_addr = b_x.bda + t * dc.k_dim * (dc.x_is_f16 ? 2u : 4u);
+                    Q4_EXPECT(runner.dispatch_once(p1c.dense_q8_gemv_spec(1), single, gx));
+                    Q4_EXPECT(runner.download(vk, stg, b_y.buf, dc.n_dim * sizeof(float), one.data()));
+                    Q4_EXPECT_MSG(std::memcmp(y_gpu.data() + t * dc.n_dim, one.data(),
+                                              dc.n_dim * sizeof(float)) == 0, "%s M=%u t=%u", dc.name, m, t);
+                }
+            }
             cpu_ref_q8_gemv(w, x_f32.data(), m, dc.out_scale, dc.act_mode, y_ref.data());
             check_parity_gate(dc.name, m, compare_vectors(y_gpu.data(), y_ref.data(), y_elems));
 
             // Slice 6 Part C: verify DENSE_FLAG_X_STRIDE_PAD64 (4096 -> 4160 float stride) is bit-identical to unpadded
-            if (dc.n_dim == 2048u && dc.k_dim == 4096u && !dc.x_is_f16) {
+            if ((use_one_row || dc.k_dim == 4096u) && !dc.x_is_f16) {
                 const uint32_t pad_stride = dc.k_dim + 64u;
                 std::vector<float> x_pad(static_cast<size_t>(m) * pad_stride, -999.0f);
                 for (uint32_t tm = 0u; tm < m; ++tm) {
@@ -526,7 +580,7 @@ int main() {
                 PcDenseNvfp4Gemv pc_pad = pc;
                 pc_pad.x_addr = b_xpad.bda;
                 pc_pad.y_addr = b_ypad.bda;
-                pc_pad.flags  = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_X_STRIDE_PAD64;
+                pc_pad.flags |= DENSE_FLAG_X_STRIDE_PAD64;
                 Q4_EXPECT(runner.dispatch_once(p1c.dense_q8_gemv_spec(m), pc_pad, gx));
                 std::vector<float> y_pad(y_elems);
                 Q4_EXPECT(runner.download(vk, stg, b_ypad.buf, y_elems * sizeof(float), y_pad.data()));
@@ -586,6 +640,26 @@ int main() {
                                   "hc_wup_combine_q8 M=%u MIRROR_TO_REBAR mismatch!", m);
                 }
 
+                // The GPU has a padded pitch. The CPU mirror must remain contiguous.
+                std::vector<float> hn_pad(m * 8256u, -999.f), mixed_pad(m * 2112u);
+                for (uint32_t t = 0; t < m; ++t)
+                    std::copy_n(h_norm.data() + t * 8192u, 8192u, hn_pad.data() + t * 8256u);
+                GpuBuf hn, mixed;
+                Q4_EXPECT(hn.init_vram(vk, hn_pad.size() * sizeof(float)));
+                Q4_EXPECT(mixed.init_vram(vk, mixed_pad.size() * sizeof(float)));
+                Q4_EXPECT(runner.upload(vk, stg, hn_pad.data(), hn_pad.size() * sizeof(float), hn.buf));
+                pc.h_norm_addr = hn.bda;
+                pc.mixed_out_addr = mixed.bda;
+                pc.flags |= 1u << 30;
+                Q4_EXPECT(runner.dispatch_once(p1c.hc_wup_combine_q8(m), pc, 512u));
+                Q4_EXPECT(runner.download(vk, stg, mixed.buf, mixed_pad.size() * sizeof(float), mixed_pad.data()));
+                for (uint32_t t = 0; t < m; ++t)
+                    Q4_EXPECT(std::memcmp(out_g.data() + t * 2048u, mixed_pad.data() + t * 2112u,
+                                          2048u * sizeof(float)) == 0);
+                if (mirror_on) {
+                    Q4_EXPECT(runner.download(vk, stg, b_mir.buf, mir_g.size() * sizeof(float), mir_g.data()));
+                    Q4_EXPECT(std::memcmp(out_g.data(), mir_g.data(), out_g.size() * sizeof(float)) == 0);
+                }
                 cpu_ref_q8_gemv(w_up, z256.data(), m, 1.0f, DENSE_ACT_SIGMOID, wup_ref.data());
                 for (uint32_t mi = 0u; mi < m; ++mi) {
                     for (uint32_t d = 0u; d < 2048u; ++d) {
@@ -630,11 +704,14 @@ int main() {
         for (uint32_t m = 1u; m <= 4u; ++m) {
             std::vector<float> x = make_outlier_activations(m, 2048u, rng);
             GpuBuf b_x, b_out_qkv, b_out_z, b_out_ba;
-            Q4_EXPECT(b_x.init_vram(vk, x.size() * sizeof(float)));
+            Q4_EXPECT(b_x.init_vram(vk, m * 2112u * sizeof(float)));
             Q4_EXPECT(b_out_qkv.init_vram(vk, static_cast<size_t>(m) * 8192u * sizeof(float)));
             Q4_EXPECT(b_out_z.init_vram(vk, static_cast<size_t>(m) * 4096u * sizeof(float)));
             Q4_EXPECT(b_out_ba.init_vram(vk, static_cast<size_t>(m) * 64u * sizeof(float)));
-            Q4_EXPECT(runner.upload(vk, stg, x.data(), x.size() * sizeof(float), b_x.buf));
+            std::vector<float> padded(m * 2112u, -999.f);
+            for (uint32_t t = 0; t < m; ++t)
+                std::copy_n(x.data() + t * 2048u, 2048u, padded.data() + t * 2112u);
+            Q4_EXPECT(runner.upload(vk, stg, padded.data(), padded.size() * sizeof(float), b_x.buf));
 
             PcGdnInprojNvfp4 pc{};
             pc.x_addr         = b_x.bda;
@@ -647,14 +724,14 @@ int main() {
             pc.n_dim          = 8192u;
             pc.k_dim          = 2048u;
             pc.tensor_scale   = 1.0f;
-            pc.flags          = GDN_INPROJ_FLAG_X_IS_FP32 | GDN_INPROJ_FLAG_SEPARATE_BA_F16 | GDN_INPROJ_FLAG_FUSE_Z;
+            pc.flags          = (1u << 30) | GDN_INPROJ_FLAG_X_IS_FP32 | GDN_INPROJ_FLAG_SEPARATE_BA_F16 | GDN_INPROJ_FLAG_FUSE_Z;
             pc.w_z_nib_addr   = b_z_q.bda;
             pc.w_z_scl_addr   = b_z_s.bda;
             pc.z_out_addr     = b_out_z.bda;
             pc.z_n_dim        = 4096u;
             pc.tensor_scale_z = 1.0f;
 
-            const uint32_t gx = (8192u + 3u) / 4u + (4096u + 3u) / 4u + 16u;
+            const uint32_t gx = 3088u;
             Q4_EXPECT(runner.dispatch_once(p1c.gdn_inproj_q8_spec(m), pc, gx));
 
             std::vector<float> qkv_g(m * 8192u), qkv_r(m * 8192u);
@@ -663,6 +740,22 @@ int main() {
             Q4_EXPECT(runner.download(vk, stg, b_out_qkv.buf, qkv_g.size() * sizeof(float), qkv_g.data()));
             Q4_EXPECT(runner.download(vk, stg, b_out_z.buf, z_g.size() * sizeof(float), z_g.data()));
             Q4_EXPECT(runner.download(vk, stg, b_out_ba.buf, ba_g.size() * sizeof(float), ba_g.data()));
+            if (m > 1) {
+                pc.flags &= ~(1u << 30);
+                pc.active_m = 1;
+                for (uint32_t t = 0; t < m; ++t) {
+                    pc.x_addr = b_x.bda + t * 2112u * sizeof(float);
+                    Q4_EXPECT(runner.dispatch_once(p1c.gdn_inproj_q8_spec(1), pc, 3088u));
+                    for (auto [buf, ref, len] : {std::tuple{b_out_qkv.buf, qkv_g.data(), 8192u},
+                                                std::tuple{b_out_z.buf, z_g.data(), 4096u},
+                                                std::tuple{b_out_ba.buf, ba_g.data(), 64u}}) {
+                        std::vector<float> one(len);
+                        Q4_EXPECT(runner.download(vk, stg, buf, len * sizeof(float), one.data()));
+                        Q4_EXPECT_MSG(std::memcmp(one.data(), ref + t * len, len * sizeof(float)) == 0,
+                                      "GDN M=%u slot=%u len=%u differs from M=1", m, t, len);
+                    }
+                }
+            }
 
             cpu_ref_q8_gemv(w_qkv, x.data(), m, 1.0f, DENSE_ACT_NONE, qkv_r.data());
             cpu_ref_q8_gemv(w_z,   x.data(), m, 1.0f, DENSE_ACT_NONE, z_r.data());
@@ -707,9 +800,12 @@ int main() {
             std::vector<float> x = make_outlier_activations(m, 2048u, rng);
             const size_t total_out = static_cast<size_t>(m) * 9856u;
             GpuBuf b_x, b_out;
-            Q4_EXPECT(b_x.init_vram(vk, x.size() * sizeof(float)));
+            Q4_EXPECT(b_x.init_vram(vk, m * 2112u * sizeof(float)));
             Q4_EXPECT(b_out.init_vram(vk, total_out * sizeof(float)));
-            Q4_EXPECT(runner.upload(vk, stg, x.data(), x.size() * sizeof(float), b_x.buf));
+            std::vector<float> padded(m * 2112u, -999.f);
+            for (uint32_t t = 0; t < m; ++t)
+                std::copy_n(x.data() + t * 2048u, 2048u, padded.data() + t * 2112u);
+            Q4_EXPECT(runner.upload(vk, stg, padded.data(), padded.size() * sizeof(float), b_x.buf));
 
             PcQsaQkvIdxNvfp4 pc{};
             pc.x_addr           = b_x.bda;
@@ -720,7 +816,7 @@ int main() {
             pc.n_dim            = 9856u;
             pc.k_dim            = 2048u;
             pc.tensor_scale     = 1.0f;
-            pc.flags            = QSA_QKVIDX_FLAG_X_IS_FP32 | QSA_QKVIDX_FLAG_MERGED_4PROJ;
+            pc.flags            = (1u << 30) | QSA_QKVIDX_FLAG_X_IS_FP32 | QSA_QKVIDX_FLAG_MERGED_4PROJ;
             pc.w_k_nib_addr     = b_kq.bda;
             pc.w_k_scl_addr     = b_ks.bda;
             pc.w_v_nib_addr     = b_vq.bda;
@@ -731,10 +827,27 @@ int main() {
             pc.tensor_scale_v   = 1.0f;
             pc.tensor_scale_idx = 1.0f;
 
-            Q4_EXPECT(runner.dispatch_once(p1c.qsa_qkv_idx_q8_spec(m), pc, (9856u + 3u) / 4u));
+            Q4_EXPECT(runner.dispatch_once(p1c.qsa_qkv_idx_q8_spec(m), pc, 2464u));
 
             std::vector<float> out_g(total_out), out_r(total_out, 0.0f);
             Q4_EXPECT(runner.download(vk, stg, b_out.buf, total_out * sizeof(float), out_g.data()));
+            if (m > 1) {
+                pc.flags &= ~(1u << 30);
+                pc.active_m = 1;
+                std::vector<float> one(9856);
+                for (uint32_t t = 0; t < m; ++t) {
+                    pc.x_addr = b_x.bda + t * 2112u * sizeof(float);
+                    Q4_EXPECT(runner.dispatch_once(p1c.qsa_qkv_idx_q8_spec(1), pc, 2464u));
+                    Q4_EXPECT(runner.download(vk, stg, b_out.buf, one.size() * sizeof(float), one.data()));
+                    uint32_t off = 0;
+                    for (uint32_t len : {8192u, 512u, 512u, 640u}) {
+                        Q4_EXPECT_MSG(std::memcmp(one.data() + off, out_g.data() + off * m + t * len,
+                                                  len * sizeof(float)) == 0,
+                                      "QSA M=%u slot=%u off=%u differs from M=1", m, t, off);
+                        off += len;
+                    }
+                }
+            }
             cpu_ref_q8_gemv(w_q,   x.data(), m, 1.0f, DENSE_ACT_NONE, out_r.data() + static_cast<size_t>(m) * 0u);
             cpu_ref_q8_gemv(w_k,   x.data(), m, 1.0f, DENSE_ACT_NONE, out_r.data() + static_cast<size_t>(m) * 8192u);
             cpu_ref_q8_gemv(w_v,   x.data(), m, 1.0f, DENSE_ACT_NONE, out_r.data() + static_cast<size_t>(m) * 8704u);
@@ -891,16 +1004,16 @@ int main() {
     // Pre-allocate reusable benchmark buffers (largest: 12288 * 2048 = 24 MiB Q8)
     GpuBuf b_bw_q, b_bw_s, b_bw_q2, b_bw_s2, b_bw_q3, b_bw_s3, b_bw_q4, b_bw_s4;
     GpuBuf b_bw_ba, b_bw_x, b_bw_y, b_bw_y2, b_bw_y3, b_bw_rp;
-    Q4_EXPECT(b_bw_q.init_vram(vk,  10240ULL * 4096ULL));
-    Q4_EXPECT(b_bw_s.init_vram(vk,  10240ULL * 128ULL * 2ULL));
-    Q4_EXPECT(b_bw_q2.init_vram(vk, 4096ULL  * 2048ULL));
-    Q4_EXPECT(b_bw_s2.init_vram(vk, 4096ULL  * 64ULL * 2ULL));
-    Q4_EXPECT(b_bw_q3.init_vram(vk, 512ULL   * 2048ULL));
-    Q4_EXPECT(b_bw_s3.init_vram(vk, 512ULL   * 64ULL * 2ULL));
-    Q4_EXPECT(b_bw_q4.init_vram(vk, 640ULL   * 2048ULL));
-    Q4_EXPECT(b_bw_s4.init_vram(vk, 640ULL   * 64ULL * 2ULL));
+    Q4_EXPECT(b_bw_q.init_vram(vk,  160ULL << 20));
+    Q4_EXPECT(b_bw_s.init_vram(vk,  10ULL << 20));
+    Q4_EXPECT(b_bw_q2.init_vram(vk, 80ULL << 20));
+    Q4_EXPECT(b_bw_s2.init_vram(vk, 5ULL << 20));
+    Q4_EXPECT(b_bw_q3.init_vram(vk, 8ULL * 512ULL   * 2048ULL));
+    Q4_EXPECT(b_bw_s3.init_vram(vk, 8ULL * 512ULL   * 64ULL * 2ULL));
+    Q4_EXPECT(b_bw_q4.init_vram(vk, 8ULL * 640ULL   * 2048ULL));
+    Q4_EXPECT(b_bw_s4.init_vram(vk, 8ULL * 640ULL   * 64ULL * 2ULL));
     Q4_EXPECT(b_bw_ba.init_vram(vk, 64ULL    * 2048ULL * 2ULL));
-    Q4_EXPECT(b_bw_x.init_vram(vk,  4ULL     * 8192ULL * sizeof(float)));
+    Q4_EXPECT(b_bw_x.init_vram(vk,  4ULL     * 8256ULL * sizeof(float)));
     Q4_EXPECT(b_bw_y.init_vram(vk,  33ULL    * 4ULL * 9856ULL * sizeof(float)));
     Q4_EXPECT(b_bw_y2.init_vram(vk, 4ULL     * 4096ULL * sizeof(float)));
     Q4_EXPECT(b_bw_y3.init_vram(vk, 4ULL     * 64ULL * sizeof(float)));
@@ -958,6 +1071,9 @@ int main() {
             pc.flags = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
             const double us = runner.bench_median_us(p1c.dense_q8_gemv_spec(m), pc, 256u);
             report_bench("dense_q8 [256,8192] HC W_down", q8_bytes(256, 8192), us, 81u);
+            pc.flags |= uint32_t(DENSE_FLAG_X_STRIDE_PAD64);
+            const double padded = runner.bench_median_us(p1c.dense_q8_gemv_spec(m), pc, 256u);
+            report_bench("dense_q8 [256,8192] HC W_down" " pad", q8_bytes(256, 8192), padded, 0u);
         }
         // 3. hc_wup_combine_q8 [8192, 256] fused W_up + Sigmoid + Combine (81x)
         {
@@ -978,9 +1094,12 @@ int main() {
             pc.flags = GDN_INPROJ_FLAG_X_IS_FP32 | GDN_INPROJ_FLAG_SEPARATE_BA_F16 | GDN_INPROJ_FLAG_FUSE_Z;
             pc.w_z_nib_addr = b_bw_q2.bda; pc.w_z_scl_addr = b_bw_s2.bda; pc.z_out_addr = b_bw_y2.bda;
             pc.z_n_dim = 4096u; pc.tensor_scale_z = 1.0f;
-            const uint32_t gx = (8192u + 3u) / 4u + (4096u + 3u) / 4u + 16u;
+            const uint32_t gx = 3088u;
             const double us = runner.bench_median_us(p1c.gdn_inproj_q8_spec(m), pc, gx);
             report_bench("gdn_inproj_q8 [12288,2048]+BA", q8_bytes(12288, 2048) + 64.0 * 2048.0 * 2.0, us, 30u);
+            pc.flags |= 1u << 30;
+            const double padded = runner.bench_median_us(p1c.gdn_inproj_q8_spec(m), pc, gx);
+            report_bench("gdn_inproj_q8 [12288,2048]+BA" " pad", q8_bytes(12288, 2048) + 64.0 * 2048.0 * 2.0, padded, 0u);
         }
         // 5. qsa_qkv_idx_q8 (10x)
         {
@@ -992,8 +1111,11 @@ int main() {
             pc.w_v_nib_addr = b_bw_q3.bda; pc.w_v_scl_addr = b_bw_s3.bda;
             pc.w_idx_nib_addr = b_bw_q4.bda; pc.w_idx_scl_addr = b_bw_s4.bda;
             pc.tensor_scale_k = pc.tensor_scale_v = pc.tensor_scale_idx = 1.0f;
-            const double us = runner.bench_median_us(p1c.qsa_qkv_idx_q8_spec(m), pc, (9856u + 3u) / 4u);
+            const double us = runner.bench_median_us(p1c.qsa_qkv_idx_q8_spec(m), pc, 2464u);
             report_bench("qsa_qkv_idx_q8 [9856,2048]", q8_bytes(9856, 2048), us, 10u);
+            pc.flags |= 1u << 30;
+            const double padded = runner.bench_median_us(p1c.qsa_qkv_idx_q8_spec(m), pc, 2464u);
+            report_bench("qsa_qkv_idx_q8 [9856,2048]" " pad", q8_bytes(9856, 2048), padded, 0u);
         }
         // 6. shared_expert_q8_gate_up_swiglu_q4 (40x)
         {

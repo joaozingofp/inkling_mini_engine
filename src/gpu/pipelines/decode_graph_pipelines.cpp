@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 #include "qwen4/routing_abi.h"
 
 namespace qwen4 {
 
 namespace {
+constexpr uint32_t kStridePad64 = 1u << 30;
 
 std::string join_path(const std::string& dir, const std::string& file) {
     if (dir.empty()) return file;
@@ -433,6 +435,13 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
         const uint32_t plan_prv = plan_cur ^ 1u;
         const bool is_qsa = ((L % 4u) == 3u);
 
+        // Only opt in when every HC producer and consumer supports padding.
+        const bool q8_input = is_qsa
+            ? lw.qsa_q_proj_is_q8 && lw.qsa_k_proj_is_q8 && lw.qsa_v_proj_is_q8 && lw.qsa_idx_qk_is_q8
+            : lw.gdn_inproj_qkv_is_q8 && lw.gdn_inproj_z_is_q8;
+        const uint32_t attn_pad = lw.attn_hc_wdown_is_q8 && lw.attn_hc_wup_is_q8 && q8_input ? kStridePad64 : 0u;
+        const uint32_t mlp_pad = lw.mlp_hc_wdown_is_q8 && lw.mlp_hc_wup_is_q8 ? kStridePad64 : 0u;
+
         const bool do_l1_ple = (L == 1u && params.ple_enabled && lw.ple_key_proj_nib != 0ULL);
 
         // --- Entry-L1 PLE: close L0 MoE -> X_1 FIRST, then run PLE on X_1 ---
@@ -459,6 +468,8 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
             // 1. engram_l1_poll_wait
             {
                 PcEngramL1PollWait pc{};
+                pc.cached_x = rt.ple_x_cached_bda;
+                pc.active_m = m;
                 pc.rebar_bda              = rt.rebar_bda;
                 pc.watchdog_timeout_ticks = params.engram_watchdog_ticks;
                 pc.target_engram_seq      = dyn_cb ? 0u : params.engram_target_seq;
@@ -466,13 +477,13 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                 pc.layer_id               = 1u;
                 pc.flags                  = dyn_cb ? ENGRAM_POLL_FLAG_DYNAMIC_STEP : ENGRAM_POLL_FLAG_NONE;
                 cmd_dispatch(cmd, p1c.engram_l1_poll_wait(), pc, 1u, 1u, 1u, dispatches,
-                             params.profile_hook, Q4KernelBucket::ENGRAM_L1_PLE);
+                             params.profile_hook, Q4KernelBucket::ENGRAM_L1_POLL);
                 cmd_compute_barrier(cmd);
             }
             {
                 // 2. Separate L1 PLE key_proj [8192, 2048] and value_proj [2048, 2048]
                 //    (2 dispatches uniform across M=1..4 via DENSE_FLAG_PLE_STRIDE_10240!)
-                const uint64_t x_ple = rt.rebar_bda + 0x10400ULL;
+                const uint64_t x_ple = rt.ple_x_cached_bda ? rt.ple_x_cached_bda : rt.rebar_bda + 0x10400ULL;
                 {
                     PcDenseNvfp4Gemv pc{};
                     pc.x_addr       = x_ple;
@@ -489,7 +500,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                     const auto& pipe = lw.ple_key_proj_is_q8 ? p1c.dense_q8_gemv(spec_m) : p1c.dense_nvfp4_gemv(spec_m);
                     const uint32_t gx = lw.ple_key_proj_is_q8 ? dense_q8_grid_x(8192u, kHiddenDim) : (8192u / 4u);
                     cmd_dispatch(cmd, pipe, pc, gx, 1u, 1u, dispatches,
-                                 params.profile_hook, Q4KernelBucket::ENGRAM_L1_PLE);
+                                 params.profile_hook, Q4KernelBucket::ENGRAM_L1_KEY_GEMV);
                 }
                 {
                     PcDenseNvfp4Gemv pc{};
@@ -507,7 +518,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                     const auto& pipe = lw.ple_val_proj_is_q8 ? p1c.dense_q8_gemv(spec_m) : p1c.dense_nvfp4_gemv(spec_m);
                     const uint32_t gx = lw.ple_val_proj_is_q8 ? dense_q8_grid_x(2048u, kHiddenDim) : (2048u / 4u);
                     cmd_dispatch(cmd, pipe, pc, gx, 1u, 1u, dispatches,
-                                 params.profile_hook, Q4KernelBucket::ENGRAM_L1_PLE);
+                                 params.profile_hook, Q4KernelBucket::ENGRAM_L1_VAL_GEMV);
                 }
                 cmd_compute_barrier(cmd);
             }
@@ -526,7 +537,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                 pc.norm_eps            = 1e-6f;
                 pc.flags               = ENGRAM_FUSE_FLAG_NONE;
                 cmd_dispatch(cmd, p1c.engram_l1_gate_conv_fuse(), pc, 1u, 1u, 1u, dispatches,
-                             params.profile_hook, Q4KernelBucket::ENGRAM_L1_PLE);
+                             params.profile_hook, Q4KernelBucket::ENGRAM_L1_GATE_CONV);
                 cmd_compute_barrier(cmd);
             }
         }
@@ -549,7 +560,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
             pc.target_req_seq          = dyn_cb ? (L > 0u ? (L - 1u) : 0u)
                                                 : (params.base_moe_req_seq + (L > 0u ? (L - 1u) : 0u));
             pc.poll_backoff_ticks      = params.poll_backoff_ticks;
-            pc.flags                   = HC_PRE_FLAG_NORM_AND_INJ |
+            pc.flags                   = attn_pad | HC_PRE_FLAG_NORM_AND_INJ |
                                          (merge_prev ? (HC_PRE_FLAG_MERGE_MOE | HC_PRE_FLAG_POLL_REBAR |
                                                         (dyn_cb ? HC_PRE_FLAG_DYNAMIC_REQ_SEQ : 0u)) : 0u);
             pc.norm_eps                = 1e-6f;
@@ -570,7 +581,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
             pc.k_dim        = 8192u;
             pc.tensor_scale = lw.attn_hc_wdown_is_q8 ? 0.25f : (lw.attn_hc_wdown_tensor_scale * 0.25f);
             pc.act_mode     = DENSE_ACT_SILU;
-            pc.flags        = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
+            pc.flags        = (attn_pad ? DENSE_FLAG_X_STRIDE_PAD64 : 0u) | DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
             const auto& pipe = lw.attn_hc_wdown_is_q8 ? p1c.dense_q8_gemv(spec_m) : p1c.dense_nvfp4_gemv(spec_m);
             const uint32_t gx = 256u;
             cmd_dispatch(cmd, pipe, pc, gx, 1u, 1u, dispatches,
@@ -589,7 +600,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
             pc.k_dim             = 256u;
             pc.hidden_dim        = kHiddenDim;
             pc.tensor_scale      = lw.attn_hc_wup_is_q8 ? 1.0f : lw.attn_hc_wup_tensor_scale;
-            pc.flags             = HC_WUP_COMBINE_FLAG_NONE;
+            pc.flags             = attn_pad | HC_WUP_COMBINE_FLAG_NONE;
             const auto& pipe     = lw.attn_hc_wup_is_q8 ? p1c.hc_wup_combine_q8(spec_m)
                                                         : p1c.hc_wup_combine_nvfp4(spec_m);
             const uint32_t gx    = lw.attn_hc_wup_is_q8 ? (kHiddenDim / 4u) : (kHiddenDim / 8u);
@@ -618,7 +629,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                 pc.n_dim          = 8192u;
                 pc.k_dim          = kHiddenDim;
                 pc.tensor_scale   = use_q8 ? 1.0f : lw.gdn_inproj_qkv_tensor_scale;
-                pc.flags          = GDN_INPROJ_FLAG_X_IS_FP32 | GDN_INPROJ_FLAG_SEPARATE_BA_F16 | GDN_INPROJ_FLAG_FUSE_Z;
+                pc.flags          = attn_pad | GDN_INPROJ_FLAG_X_IS_FP32 | GDN_INPROJ_FLAG_SEPARATE_BA_F16 | GDN_INPROJ_FLAG_FUSE_Z;
                 pc.w_z_nib_addr   = lw.gdn_inproj_z_nib;
                 pc.w_z_scl_addr   = lw.gdn_inproj_z_scl;
                 pc.z_out_addr     = rt.gdn_z_bda;
@@ -726,7 +737,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                 pc.n_dim            = 9856u;
                 pc.k_dim            = kHiddenDim;
                 pc.tensor_scale     = use_q8 ? 1.0f : lw.qsa_q_proj_tensor_scale;
-                pc.flags            = QSA_QKVIDX_FLAG_X_IS_FP32 | QSA_QKVIDX_FLAG_MERGED_4PROJ;
+                pc.flags            = attn_pad | QSA_QKVIDX_FLAG_X_IS_FP32 | QSA_QKVIDX_FLAG_MERGED_4PROJ;
                 pc.w_k_nib_addr     = lw.qsa_k_proj_nib;
                 pc.w_k_scl_addr     = lw.qsa_k_proj_scl;
                 pc.w_v_nib_addr     = lw.qsa_v_proj_nib;
@@ -779,7 +790,10 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                 pc.local_blocks      = params.qsa_local_blocks;
                 pc.score_stride      = (num_blocks + 3u) & ~3u;
                 pc.runtime_state_addr = host_in_bda;
-                if (params.use_indirect_m && rt.indirect_block_buffer != VK_NULL_HANDLE) {
+                if (m >= 3 && !std::getenv("Q4_SINGLE_QUERY_INDEXER")) {
+                    cmd_dispatch(cmd, p1c.qsa_indexer_score_hist(m), pc, 128u, 1u, 1u, dispatches,
+                                 params.profile_hook, Q4KernelBucket::QSA_ATTN_CHAIN);
+                } else if (params.use_indirect_m && rt.indirect_block_buffer != VK_NULL_HANDLE) {
                     cmd_dispatch_indirect(cmd, p1c.qsa_indexer_score_hist(), pc,
                                           rt.indirect_block_buffer, rt.indirect_block_offset,
                                           IND_CMD_QSA_IDX_HIST, dispatches,
@@ -888,7 +902,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
             pc.w_inj_or_wup_addr     = lw.mlp_hc_inject_fp16;
             pc.inj_or_mixed_out_addr = rt.hc_inj_mlp_bda[plan_cur];
             pc.active_m              = m;
-            pc.flags                 = HC_POST_FLAG_ADD_MIXER | HC_POST_FLAG_NORM_AND_INJ;
+            pc.flags                 = mlp_pad | HC_POST_FLAG_ADD_MIXER | HC_POST_FLAG_NORM_AND_INJ;
             pc.norm_eps              = 1e-6f;
             cmd_dispatch(cmd, p1c.hc_post_mixer_pre_moe(), pc, 1u, m, 1u, dispatches,
                          params.profile_hook, Q4KernelBucket::HC_POST_MIXER);
@@ -907,7 +921,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
             pc.k_dim        = 8192u;
             pc.tensor_scale = lw.mlp_hc_wdown_is_q8 ? 0.25f : (lw.mlp_hc_wdown_tensor_scale * 0.25f);
             pc.act_mode     = DENSE_ACT_SILU;
-            pc.flags        = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
+            pc.flags        = (mlp_pad ? DENSE_FLAG_X_STRIDE_PAD64 : 0u) | DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
             const auto& pipe = lw.mlp_hc_wdown_is_q8 ? p1c.dense_q8_gemv(spec_m) : p1c.dense_nvfp4_gemv(spec_m);
             const uint32_t gx = 256u;
             cmd_dispatch(cmd, pipe, pc, gx, 1u, 1u, dispatches,
@@ -926,7 +940,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
             pc.k_dim             = 256u;
             pc.hidden_dim        = kHiddenDim;
             pc.tensor_scale      = lw.mlp_hc_wup_is_q8 ? 1.0f : lw.mlp_hc_wup_tensor_scale;
-            pc.flags             = HC_WUP_COMBINE_FLAG_MIRROR_TO_REBAR;
+            pc.flags             = mlp_pad | HC_WUP_COMBINE_FLAG_MIRROR_TO_REBAR;
             const auto& pipe     = lw.mlp_hc_wup_is_q8 ? p1c.hc_wup_combine_q8(spec_m)
                                                        : p1c.hc_wup_combine_nvfp4(spec_m);
             const uint32_t gx    = lw.mlp_hc_wup_is_q8 ? (kHiddenDim / 4u) : (kHiddenDim / 8u);
@@ -946,7 +960,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
             pc.active_m             = m;
             pc.num_experts          = kExpertsPerLayer;
             pc.hidden_dim           = kHiddenDim;
-            pc.flags                = ROUTER_GEMV_FLAG_X_IS_FP32 | ROUTER_GEMV_FLAG_ONE_ROW_PER_WG |
+            pc.flags                = mlp_pad | ROUTER_GEMV_FLAG_X_IS_FP32 | ROUTER_GEMV_FLAG_ONE_ROW_PER_WG |
                                       (params.shared_gate_is_fp32 ? ROUTER_GEMV_FLAG_SHARED_GATE_FP32 : 0u);
             cmd_dispatch(cmd, p1c.router_fp16_gemv_q4(spec_m), pc, 256u, 1u, 1u, dispatches,
                          params.profile_hook, Q4KernelBucket::ROUTER_GEMV);
@@ -982,7 +996,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
             pc.swiglu_out_addr   = rt.moe_gate_up_bda;
             pc.active_m          = m;
             pc.slot_stride_bytes = kSlot4p5Bytes;
-            pc.flags             = MOE_FLAG_X_IS_FP32;
+            pc.flags             = mlp_pad | MOE_FLAG_X_IS_FP32;
             if (rt.indirect_block_buffer != VK_NULL_HANDLE) {
                 cmd_dispatch_indirect(cmd, p1c.moe_nvfp4_gate_up_swiglu_q4(spec_m), pc,
                                       rt.indirect_block_buffer, rt.indirect_block_offset,
@@ -1002,7 +1016,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                 spc.w_up_scl_addr     = lw.shared_up_scl;
                 spc.swiglu_out_addr   = rt.moe_gate_up_bda;
                 spc.active_m          = m;
-                spc.flags             = MOE_FLAG_X_IS_FP32;
+                spc.flags             = mlp_pad | MOE_FLAG_X_IS_FP32;
                 cmd_dispatch(cmd, p1c.shared_expert_q8_gate_up_swiglu_q4(spec_m), spc, 128u, 1u, 1u, dispatches,
                              params.profile_hook, Q4KernelBucket::SHARED_Q8_GATE_UP);
             }
@@ -1024,7 +1038,7 @@ Q4Status DecodeGraphPipelines::record_layer_range(VkCommandBuffer cmd,
                                       IND_CMD_MOE_DOWN_PROJ, dispatches,
                                       params.profile_hook, Q4KernelBucket::MOE_DOWN_PROJ);
             } else {
-                cmd_dispatch(cmd, p1c.moe_nvfp4_down_proj_q4(spec_m), pc, 128u, 9u, 1u, dispatches,
+                cmd_dispatch(cmd, p1c.moe_nvfp4_down_proj_q4(spec_m), pc, 512u, 9u, 1u, dispatches,
                              params.profile_hook, Q4KernelBucket::MOE_DOWN_PROJ);
             }
             if (lw.shared_expert_is_q8) {
@@ -1062,6 +1076,8 @@ Q4Status DecodeGraphPipelines::record_final_head(VkCommandBuffer cmd,
     uint32_t dispatches = 0u;
     const uint32_t m = std::clamp(params.active_m, 1u, 4u);
     const uint32_t spec_m = (m <= kSpecMCount) ? m : 0u;
+    const uint32_t final_pad = weights.global.final_hc_wdown_is_q8 &&
+                               weights.global.final_hc_wup_is_q8 ? kStridePad64 : 0u;
     const uint32_t l39_plan_idx = 39u & 1u;
 
     // 1. Final HC Stage 0: Poll L39 CPU MoE + Merge L39 partials + hc_norm(X_40)
@@ -1079,7 +1095,7 @@ Q4Status DecodeGraphPipelines::record_final_head(VkCommandBuffer cmd,
         pc.active_m                = m;
         pc.target_req_seq          = dyn_cb ? 39u : (params.base_moe_req_seq + 39u);
         pc.poll_backoff_ticks      = params.poll_backoff_ticks;
-        pc.flags                   = FINAL_HC_FLAG_POLL_REBAR | FINAL_HC_FLAG_MERGE_MOE | FINAL_HC_FLAG_NORM_ONLY |
+        pc.flags                   = final_pad | FINAL_HC_FLAG_POLL_REBAR | FINAL_HC_FLAG_MERGE_MOE | FINAL_HC_FLAG_NORM_ONLY |
                                      (dyn_cb ? FINAL_HC_FLAG_DYNAMIC_REQ_SEQ : 0u);
         pc.norm_eps                = 1e-6f;
         cmd_dispatch(cmd, final_hc_collapse_q4_, pc, 1u, 1u, 1u, dispatches,
@@ -1100,7 +1116,7 @@ Q4Status DecodeGraphPipelines::record_final_head(VkCommandBuffer cmd,
         pc.tensor_scale = weights.global.final_hc_wdown_is_q8 ? 0.25f
                                                               : (weights.global.final_hc_wdown_tensor_scale * 0.25f);
         pc.act_mode     = DENSE_ACT_SILU;
-        pc.flags        = DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
+        pc.flags        = (final_pad ? DENSE_FLAG_X_STRIDE_PAD64 : 0u) | DENSE_FLAG_X_IS_FP32 | DENSE_FLAG_ONE_ROW_PER_WG;
         const auto& pipe = weights.global.final_hc_wdown_is_q8 ? p1c.dense_q8_gemv(spec_m)
                                                                : p1c.dense_nvfp4_gemv(spec_m);
         const uint32_t gx = 256u;
@@ -1120,7 +1136,8 @@ Q4Status DecodeGraphPipelines::record_final_head(VkCommandBuffer cmd,
         pc.k_dim             = 256u;
         pc.hidden_dim        = kHiddenDim;
         pc.tensor_scale      = weights.global.final_hc_wup_is_q8 ? 1.0f : weights.global.final_hc_wup_tensor_scale;
-        pc.flags             = HC_WUP_COMBINE_FLAG_NONE;
+        // Bit 29 pads only the norm input. LM and MTP consume packed h_final.
+        pc.flags             = final_pad ? (1u << 29) : 0u;
         const auto& pipe     = weights.global.final_hc_wup_is_q8 ? p1c.hc_wup_combine_q8(spec_m)
                                                                  : p1c.hc_wup_combine_nvfp4(spec_m);
         const uint32_t gx    = weights.global.final_hc_wup_is_q8 ? (kHiddenDim / 4u) : (kHiddenDim / 8u);
@@ -1163,7 +1180,7 @@ Q4Status DecodeGraphPipelines::record_final_head(VkCommandBuffer cmd,
         pc.active_m          = m;
         pc.vocab_size        = params.vocab_size;
         pc.num_stage1_wgs    = kLmHeadStage1Wgs;
-        pc.stage             = 0u;
+        pc.stage             = params.exact_top64 ? 2u : 0u;
         if (params.use_indirect_m && rt.indirect_block_buffer != VK_NULL_HANDLE) {
             cmd_dispatch_indirect(cmd, lm_head_argmax_topk_q4_, pc,
                                   rt.indirect_block_buffer, rt.indirect_block_offset,
@@ -1175,7 +1192,7 @@ Q4Status DecodeGraphPipelines::record_final_head(VkCommandBuffer cmd,
         }
         cmd_compute_barrier(cmd);
 
-        pc.stage = 1u;
+        pc.stage = params.exact_top64 ? 3u : 1u;
         if (params.use_indirect_m && rt.indirect_block_buffer != VK_NULL_HANDLE) {
             cmd_dispatch_indirect(cmd, lm_head_argmax_topk_q4_, pc,
                                   rt.indirect_block_buffer, rt.indirect_block_offset,
@@ -1489,7 +1506,7 @@ Q4Status DecodeGraphPipelines::record_mtp_draft(VkCommandBuffer cmd,
                                   rt.indirect_block_buffer, rt.indirect_block_offset,
                                   IND_CMD_MOE_DOWN_PROJ, dispatches);
         } else {
-            cmd_dispatch(cmd, p1c.moe_nvfp4_down_proj_q4(1u), md, 128u, 9u, 1u, dispatches);
+            cmd_dispatch(cmd, p1c.moe_nvfp4_down_proj_q4(1u), md, 512u, 9u, 1u, dispatches);
         }
         if (mw.shared_expert_is_q8) {
             PcSharedExpertQ8DownProj spc{};
@@ -1540,11 +1557,11 @@ Q4Status DecodeGraphPipelines::record_mtp_draft(VkCommandBuffer cmd,
         am.logits_addr = rt.lm_logits_bda; am.partial_vals_addr = rt.lm_partial_vals_bda;
         am.partial_ids_addr = rt.lm_partial_ids_bda; am.lm_out_addr = rt.rebar_bda + 0x5CF40ULL;
         am.active_m = m; am.vocab_size = lm_v; am.num_stage1_wgs = kLmHeadStage1Wgs;
-        am.stage = 0u;
+        am.stage = params.exact_top64 ? 2u : 0u;
         am.shortlist_ids_addr = use_shortlist ? params.draft_shortlist_ids_bda : 0ULL;
         cmd_dispatch(cmd, lm_head_argmax_topk_q4_, am, kLmHeadStage1Wgs, m, 1u, dispatches);
         cmd_compute_barrier(cmd);
-        am.stage = 1u;
+        am.stage = params.exact_top64 ? 3u : 1u;
         cmd_dispatch(cmd, lm_head_argmax_topk_q4_, am, 1u, m, 1u, dispatches);
     }
 

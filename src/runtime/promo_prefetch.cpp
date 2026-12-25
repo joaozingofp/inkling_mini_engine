@@ -17,6 +17,7 @@ void PromoPrefetchController::init(const PromoPrefetchConfig& cfg, uint32_t tota
     if (cfg_.headless_lfu_age_period == 0u) {
         cfg_.headless_lfu_age_period = kHeadlessLfuDefaultAgePeriod;
     }
+    has_elastic_ = false;
     base_vram_hot_slots_  = total_vram_hot_slots;
     total_vram_hot_slots_ = total_vram_hot_slots;
     reset_all();
@@ -29,6 +30,9 @@ void PromoPrefetchController::reset_all() noexcept {
                                      ? std::min<uint64_t>(cfg_.headless_lfu_cadence, 8ULL)
                                      : cfg_.headless_lfu_cadence;
     headless_next_age_token_   = cfg_.headless_lfu_age_period;
+    pressure = {};
+    protected_until_.fill(0);
+    blocked_exit_cap = blocked_asym_shadow = mid_decode_slab_evictions = 0;
     heat_.fill(0u);
     pending_promos_.clear();
     quarantine_ring_.fill(UINT32_MAX);
@@ -134,7 +138,8 @@ void PromoPrefetchController::maybe_age_headless_heat() noexcept {
 }
 
 void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
-                                                        std::vector<HeadlessSwapPair>* out_swaps) const noexcept {
+                                                        std::vector<HeadlessSwapPair>* out_swaps,
+                                                        uint32_t native_slots) noexcept {
     if (out_swaps == nullptr) return;
     out_swaps->clear();
     if (!headless_lfu_active()) return;
@@ -145,16 +150,26 @@ void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
     struct RankedSlot {
         uint32_t layer  = 0u;
         uint32_t expert = 0u;
-        uint16_t heat   = 0u;
+        double heat = 0;
     };
 
-    // Keep only top-K hottest RAM 4.5-bpw candidates and bottom-K coldest UNLOCKED VRAM victims
-    // (covering both evictable base L2..L39 VRAM and active elastic VRAM slots)
-    // using fixed-size stack arrays (zero heap allocations, 100% deterministic tie-breaking).
-    RankedSlot top_cands[kHeadlessLfuMaxSwapsCap]{};
-    uint32_t   num_cands = 0u;
-    RankedSlot bot_victims[kHeadlessLfuMaxSwapsCap]{};
-    uint32_t   num_victims = 0u;
+    // Keep independent shortlists so a blocked exit or Q3 pair cannot
+    // hide a legal interior or native swap.
+    struct Queue {
+        RankedSlot slots[kHeadlessLfuMaxSwapsCap]{};
+        uint32_t count = 0, next = 0;
+        void add(RankedSlot slot, uint32_t limit, bool candidate) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& x = slots[i];
+                if (slot.heat == x.heat ? ert_flat_index(slot.layer, slot.expert) < ert_flat_index(x.layer, x.expert)
+                                        : (candidate ? slot.heat > x.heat : slot.heat < x.heat))
+                    std::swap(slots[i], slot);
+            }
+            if (count < limit) slots[count++] = slot;
+        }
+    };
+    Queue candidates[2], victims[4];
+    uint32_t exits = 0, capacity = 0;
 
     auto cand_better = [](const RankedSlot& a, const RankedSlot& b) noexcept -> bool {
         if (a.heat != b.heat) return a.heat > b.heat;
@@ -168,7 +183,7 @@ void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
     };
 
     const bool allow_exit_ram4p5 = ert.allow_exit_boundary_ram4p5();
-    const bool elastic_only_victims = (total_vram_hot_slots_ > base_vram_hot_slots_);
+    const bool elastic_only_victims = has_elastic_ || total_vram_hot_slots_ > base_vram_hot_slots_;
     for (uint32_t l = 2u; l < cfg_.num_layers; ++l) {
         const bool is_exit_bnd = is_exit_boundary_layer(l, cfg_.num_layers);
         for (uint32_t e = 0u; e < kExpertsPerLayer; ++e) {
@@ -187,19 +202,14 @@ void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
                     ert.ram_slot_ptr(l, e) == nullptr) {
                     continue;
                 }
-                const RankedSlot s{l, e, h};
-                if (num_cands < max_k) {
-                    top_cands[num_cands++] = s;
-                    for (uint32_t i = num_cands - 1u; i > 0u && cand_better(top_cands[i], top_cands[i - 1u]); --i) {
-                        std::swap(top_cands[i], top_cands[i - 1u]);
-                    }
-                } else if (cand_better(s, top_cands[max_k - 1u])) {
-                    top_cands[max_k - 1u] = s;
-                    for (uint32_t i = max_k - 1u; i > 0u && cand_better(top_cands[i], top_cands[i - 1u]); --i) {
-                        std::swap(top_cands[i], top_cands[i - 1u]);
-                    }
-                }
+                const RankedSlot s{l, e, score(l, e)};
+                candidates[is_exit_bnd].add(s, max_k, true);
             } else if (tier == Q4ExpertTier::LOC_VRAM_SLOT) {
+                if (ert_get_vram_slot(ent) >= base_vram_hot_slots_ &&
+                    ert_get_vram_slot(ent) < total_vram_hot_slots_) {
+                    ++capacity;
+                    exits += is_exit_bnd;
+                }
                 // HQ-3 strict: NEVER evict PINNED slots (L00-L01) or L38-L39 when exit unpin is disabled.
                 if (lock != Q4ErtLockState::UNLOCKED ||
                     fmt != static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW) ||
@@ -207,7 +217,7 @@ void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
                     continue;
                 }
                 const uint32_t vslot = ert_get_vram_slot(ent);
-                if (vslot >= total_vram_hot_slots_) {
+                if (vslot >= total_vram_hot_slots_ || protected_hot(l, e)) {
                     continue;
                 }
                 // Slice 6 Part B: When elastic shadow slots are active, restrict fast LFU victims
@@ -218,38 +228,49 @@ void PromoPrefetchController::select_headless_lfu_swaps(const ErtTable& ert,
                         continue;
                     }
                 }
-                const RankedSlot s{l, e, h};
-                if (num_victims < max_k) {
-                    bot_victims[num_victims++] = s;
-                    for (uint32_t i = num_victims - 1u; i > 0u && victim_better(bot_victims[i], bot_victims[i - 1u]); --i) {
-                        std::swap(bot_victims[i], bot_victims[i - 1u]);
-                    }
-                } else if (victim_better(s, bot_victims[max_k - 1u])) {
-                    bot_victims[max_k - 1u] = s;
-                    for (uint32_t i = max_k - 1u; i > 0u && victim_better(bot_victims[i], bot_victims[i - 1u]); --i) {
-                        std::swap(bot_victims[i], bot_victims[i - 1u]);
-                    }
+                const RankedSlot s{l, e, score(l, e)};
+                const bool slab = elastic_only_victims && ert_get_ram_slot(ent) >= native_slots;
+                if (slab && (headless_committed_tokens_ < protected_until_[ert_flat_index(l, e)] + 96u || headless_committed_tokens_ < 128u)) {
+                    ++blocked_asym_shadow;
+                    continue;
                 }
+                victims[2 * slab + is_exit_bnd].add(s, max_k, false);
             }
         }
     }
 
-    const uint32_t pairs = std::min(num_cands, num_victims);
-    for (uint32_t i = 0u; i < pairs; ++i) {
-        const uint32_t ch = top_cands[i].heat;
-        const uint32_t vh = bot_victims[i].heat;
-        // Slice 6 Part B: >= 1.5x hysteresis (cand_heat * 2 >= victim_heat * 3) + >= +2 delta
-        if (ch < vh + 2u || (ch * 2u) < (vh * 3u)) {
-            break;
+    while (out_swaps->size() < max_k) {
+        Queue* best_c = nullptr;
+        Queue* best_v = nullptr;
+        for (unsigned ci = 0; ci < 2; ++ci) {
+            auto& cq = candidates[ci];
+            if (cq.next == cq.count) continue;
+            const auto& c = cq.slots[cq.next];
+            for (unsigned vi = 0; vi < 4; ++vi) {
+                auto& vq = victims[vi];
+                if (vq.next == vq.count) continue;
+                const auto& v = vq.slots[vq.next];
+                const bool slab = (vi & 2u) != 0;
+                const bool grows_exit = capacity && ci == 1 && !(vi & 1u);
+                if (!allow_mid_swap(c.heat, v.heat, slab,
+                                    protected_until_[ert_flat_index(v.layer, v.expert)],
+                                    grows_exit, exits, capacity)) continue;
+                if (!best_c || cand_better(c, best_c->slots[best_c->next]) ||
+                    (best_c == &cq && victim_better(v, best_v->slots[best_v->next]))) {
+                    best_c = &cq;
+                    best_v = &vq;
+                }
+            }
         }
-        out_swaps->push_back(HeadlessSwapPair{
-            bot_victims[i].layer,
-            bot_victims[i].expert,
-            top_cands[i].layer,
-            top_cands[i].expert,
-            top_cands[i].heat,
-            bot_victims[i].heat,
-        });
+        if (!best_c) break;
+        const auto c = best_c->slots[best_c->next++];
+        const auto v = best_v->slots[best_v->next++];
+        if (capacity) {
+            exits -= is_exit_boundary_layer(v.layer, cfg_.num_layers);
+            exits += is_exit_boundary_layer(c.layer, cfg_.num_layers);
+        }
+        out_swaps->push_back({v.layer, v.expert, c.layer, c.expert,
+                              expert_heat(c.layer, c.expert), expert_heat(v.layer, v.expert)});
     }
 }
 

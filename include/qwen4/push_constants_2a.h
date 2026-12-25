@@ -134,18 +134,20 @@ struct alignas(8) PcHcPrefillOps {
     uint64_t norm_w_addr;       // +0x10: [8192] FP32 or FP16 (+1.0)
     uint64_t w_inj_or_wup_addr; // +0x18: [4, 8192] FP16 W_inj OR [seq_len, 4, 2048] FP32 w_up
     uint64_t mixer_out_addr;    // +0x20: [seq_len, 2048] FP32/FP16 sublayer output
-    uint64_t inj_addr;          // +0x28: [seq_len, 4] FP32 (in for ADD_MIXER, out for NORM_AND_INJ)
+    uint64_t inj_addr;          // +0x28: [seq_len, 4] FP32 (in for ADD_MIXER; out for NORM_AND_INJ if inj_out_addr==0)
     uint64_t mixed_out_addr;    // +0x30: [seq_len, 2048] FP32/FP16 (out for COMBINE_WUP)
     uint32_t seq_len;           // +0x38
     float    norm_eps;          // +0x3C
     uint32_t flags;             // +0x40: Q4HcPrefillFlags
     uint32_t pad0;              // +0x44
+    uint64_t inj_out_addr;      // +0x48: [seq_len, 4] FP32 optional separate out for fused ADD_MIXER|NORM_AND_INJ
 };
-static_assert(sizeof(PcHcPrefillOps) == 72u, "PcHcPrefillOps size mismatch");
+static_assert(sizeof(PcHcPrefillOps) == 80u, "PcHcPrefillOps size mismatch");
 static_assert(sizeof(PcHcPrefillOps) <= 128u, "PcHcPrefillOps exceeds 128 B");
 static_assert(alignof(PcHcPrefillOps) == 8u, "PcHcPrefillOps align mismatch");
 static_assert(offsetof(PcHcPrefillOps, mixer_out_addr) == 0x20u, "mixer_out_addr offset");
 static_assert(offsetof(PcHcPrefillOps, seq_len) == 0x38u, "seq_len offset");
+static_assert(offsetof(PcHcPrefillOps, inj_out_addr) == 0x48u, "inj_out_addr offset");
 
 // Flags for PcPlePrefillGateConv
 enum Q4PlePrefillFlags : uint32_t {

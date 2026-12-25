@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 #include <string>
@@ -326,7 +327,7 @@ void print_isa_row(const char* name, const Q4IsaAuditReport& a) {
 
 int main() {
     std::printf("===============================================================================\n");
-    std::printf("Decode Slice 7: moe_nvfp4_* Roofline & 7-Mask Parity + router_top8 0-ULP Audit\n");
+    std::printf("Decode Slice 10: moe_nvfp4_* Roofline & 15-Mask Parity + router_top8 0-ULP Audit\n");
     std::printf("===============================================================================\n");
 
     VkContext vk;
@@ -334,14 +335,15 @@ int main() {
     SingleLayerPipelines p1c;
     Runner runner;
     std::string err;
+    const char* isa_dir = std::getenv("QWEN4_TEST_ISA_DIR");
     if (!is_ok(vk.init({}, &err)) || !is_ok(stg.init(vk, &err)) ||
-        !is_ok(p1c.init(vk.device(), QWEN4_SHADER_DIR, "")) || !runner.init(vk)) {
+        !is_ok(p1c.init(vk.device(), QWEN4_SHADER_DIR, isa_dir ? isa_dir : "")) || !runner.init(vk)) {
         std::fprintf(stderr, "FATAL init: %s\n", err.c_str());
         return 1;
     }
 
     // 1. ACO ISA Audit Table
-    std::printf("\n[Section 1] ACO ISA Audit (moe_nvfp4_* M=0..3 + router_top8_ert_dispatch)\n");
+    std::printf("\n[Section 1] ACO ISA Audit (moe_nvfp4_* M=0..4 + router_top8_ert_dispatch)\n");
     std::printf("  Pipeline                           Wave VGPR SGPR LDS_B Spills Scratch Waves Cyc\n");
     for (uint32_t m = 0u; m <= 4u; ++m) {
         char nm[64];
@@ -373,7 +375,7 @@ int main() {
     std::vector<float> x_host(4u * kHiddenDim);
     // Dispatch grid.x constants matching router_top8_ert_dispatch_q4.comp (Slice 9 Part B)
     constexpr uint32_t kGateUpGridX = 512u;
-    constexpr uint32_t kDownGridX   = 128u;
+    constexpr uint32_t kDownGridX   = 512u;
 
     for (uint32_t m = 0u; m < 4u; ++m) {
         for (uint32_t i = 0u; i < kHiddenDim; ++i) {
@@ -500,13 +502,13 @@ int main() {
 
     // 3. Cold-VRAM 48-Expert Roofline Micro-Bench (85.1 MiB > 32 MiB L2 -> pure GDDR6!)
     std::printf("\n[Section 3] Cold-VRAM 48-Expert Roofline Micro-Bench (85.1 MiB > 32 MiB Infinity Cache)\n");
-    constexpr uint32_t kNumColdExperts = 64u; // 64 * 1.69 MiB = 108.3 MiB (3.4x L2)
+    constexpr uint32_t kNumColdExperts = 256u; // 144 MiB of down planes
     GpuBuf b_pool, b_cx, b_cmid, b_cout, b_cplan;
-    expect(b_pool.init_vram(vk, static_cast<uint64_t>(kNumColdExperts) * kSlot4p5Bytes), "alloc 64-expert cold pool");
+    expect(b_pool.init_vram(vk, static_cast<uint64_t>(kNumColdExperts) * kSlot4p5Bytes), "alloc 256-expert cold pool");
     expect(b_cx.init_vram(vk, 4ULL * kHiddenDim * sizeof(float)), "alloc cold x");
     expect(b_cmid.init_vram(vk, 33ULL * 4ULL * kMoeInterDim * sizeof(float)), "alloc cold mid");
     expect(b_cout.init_vram(vk, 33ULL * 4ULL * kHiddenDim * sizeof(float)), "alloc cold out");
-    expect(b_cplan.init_vram(vk, sizeof(Q4RoutingPlan) * 40u), "alloc cold plan");
+    expect(b_cplan.init_vram(vk, sizeof(Q4RoutingPlan) * 80u), "alloc cold plan");
 
     // 24 experts per dispatch, 2 plans = 48 unique cold experts
     constexpr uint32_t kPerDisp = 24u;
@@ -528,7 +530,7 @@ int main() {
                     else if (r < 8u) msk = (r == 5u) ? 0b011u : ((r == 6u) ? 0b101u : 0b110u);
                     else             msk = (1u << m) - 1u;
                 }
-                plans[p].slots[s].active_mask = msk;
+                plans[p].slots[s].active_mask = msk & ((1u << m) - 1u);
                 for (uint32_t t = 0u; t < m; ++t) plans[p].slots[s].weight[t] = 0.25f;
             }
         }
@@ -599,14 +601,15 @@ int main() {
     run_cold_case("all-active (0b1111)", 4u, 0b1111u);
     run_cold_case("mixed-real (50/30/20)", 3u, 0u);
 
-    // 3B. Realistic 40-Layer Per-Layer Cold Benchmark (40 dispatches x N_exp in {2,4,6,8}, M in {1..4})
+    // 3B. Realistic 40-Layer Per-Layer Cold Benchmark (40 dispatches x N_exp in {4,6,8,10}, M in {1..4})
     std::printf("\n[Section 3B] Realistic 40-Layer Per-Layer Cold MoE Bench (grid.x: gu=%u dn=%u)\n",
                 kGateUpGridX, kDownGridX);
-    const uint32_t kNExpCases[4] = {2u, 4u, 6u, 8u};
+    const uint32_t kNExpCases[4] = {4u, 6u, 8u, 10u};
     for (uint32_t n_exp : kNExpCases) {
         for (uint32_t m = 1u; m <= 4u; ++m) {
-            std::vector<Q4RoutingPlan> plans40(40u);
-            for (uint32_t l = 0u; l < 40u; ++l) {
+            std::vector<Q4RoutingPlan> plans40(80u);
+            // Rotate the 160-expert case across both halves of the pool.
+            for (uint32_t l = 0u; l < 80u; ++l) {
                 plans40[l].active_m = m;
                 plans40[l].num_vram_experts = n_exp;
                 plans40[l].total_dispatched = n_exp;
@@ -620,11 +623,11 @@ int main() {
                         else if (r < 8u) msk = (r == 5u) ? 0b0011u : ((r == 6u) ? 0b0101u : 0b0110u);
                         else             msk = (1u << m) - 1u;
                     }
-                    plans40[l].slots[s].active_mask = msk;
+                    plans40[l].slots[s].active_mask = msk & ((1u << m) - 1u);
                     for (uint32_t t = 0u; t < m; ++t) plans40[l].slots[s].weight[t] = 0.25f;
                 }
             }
-            expect(is_ok(stg.upload_to_vram(vk, plans40.data(), sizeof(Q4RoutingPlan) * 40u,
+            expect(is_ok(stg.upload_to_vram(vk, plans40.data(), sizeof(Q4RoutingPlan) * 80u,
                                             b_cplan.buf, 0ULL, 0u, &err)), "upload 40L plans");
 
             auto bench_40l = [&](bool is_down) -> double {
@@ -643,7 +646,7 @@ int main() {
                         if (!is_down) {
                             PcMoeNvfp4GateUpSwiglu pc{};
                             pc.x_addr            = b_cx.bda;
-                            pc.routing_plan_addr = b_cplan.bda + l * sizeof(Q4RoutingPlan);
+                            pc.routing_plan_addr = b_cplan.bda + ((rep & 1u) * 40u + l) * sizeof(Q4RoutingPlan);
                             pc.expert_arena_base = b_pool.bda;
                             pc.swiglu_out_addr   = b_cmid.bda;
                             pc.active_m          = m;
@@ -656,7 +659,7 @@ int main() {
                         } else {
                             PcMoeNvfp4DownProj pc{};
                             pc.swiglu_in_addr     = b_cmid.bda;
-                            pc.routing_plan_addr  = b_cplan.bda + l * sizeof(Q4RoutingPlan);
+                            pc.routing_plan_addr  = b_cplan.bda + ((rep & 1u) * 40u + l) * sizeof(Q4RoutingPlan);
                             pc.expert_arena_base  = b_pool.bda;
                             pc.down_partials_addr = b_cout.bda;
                             pc.active_m           = m;

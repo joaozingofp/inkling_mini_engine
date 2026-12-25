@@ -66,7 +66,7 @@ void load_x32_x64(uint m, uint k_off, bool x_is_f32, out f16vec2 xv[16]) {
     const f16vec2 k64 = f16vec2(float16_t(64.0));
     if (x_is_f32) {
         Vec4RO x32 = Vec4RO(pc.x_addr);
-        uint base = (m * QWEN4_HIDDEN_DIM + k_off) >> 2;
+        uint base = (m * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + k_off) >> 2;
         [[unroll]] for (uint j = 0u; j < 8u; ++j) {
             vec4 v = x32.data[base + j];
             xv[j * 2u + 0u] = f16vec2(float16_t(v.x), float16_t(v.y)) * k64;
@@ -74,7 +74,7 @@ void load_x32_x64(uint m, uint k_off, bool x_is_f32, out f16vec2 xv[16]) {
         }
     } else {
         Uvec4RO x16 = Uvec4RO(pc.x_addr);
-        uint base = (m * QWEN4_HIDDEN_DIM + k_off) >> 3;
+        uint base = (m * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + k_off) >> 3;
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
             uvec4 v = x16.data[base + j];
             xv[j * 4u + 0u] = unpackFloat2x16(v.x) * k64;
@@ -89,7 +89,7 @@ void load_x16_x64(uint m, uint k_off, bool x_is_f32, out f16vec2 xv[8]) {
     const f16vec2 k64 = f16vec2(float16_t(64.0));
     if (x_is_f32) {
         Vec4RO x32 = Vec4RO(pc.x_addr);
-        uint base = (m * QWEN4_HIDDEN_DIM + k_off) >> 2;
+        uint base = (m * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + k_off) >> 2;
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
             vec4 v = x32.data[base + j];
             xv[j * 2u + 0u] = f16vec2(float16_t(v.x), float16_t(v.y)) * k64;
@@ -97,7 +97,7 @@ void load_x16_x64(uint m, uint k_off, bool x_is_f32, out f16vec2 xv[8]) {
         }
     } else {
         Uvec4RO x16 = Uvec4RO(pc.x_addr);
-        uint base = (m * QWEN4_HIDDEN_DIM + k_off) >> 3;
+        uint base = (m * (QWEN4_HIDDEN_DIM + ((pc.flags & (1u << 30)) != 0u ? 64u : 0u)) + k_off) >> 3;
         [[unroll]] for (uint j = 0u; j < 2u; ++j) {
             uvec4 v = x16.data[base + j];
             xv[j * 4u + 0u] = unpackFloat2x16(v.x) * k64;

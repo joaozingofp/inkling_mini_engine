@@ -252,6 +252,33 @@ void run_section1_unit_parity(WorkerPool& pool,
                 avx2_cold3p5_expert_swiglu(pool, q3, x_real, M, mid_fp32, y_fp32);
                 avx2_cold3p5_expert_swiglu_i8(pool, q3, x_real, x_real_q8, M, &scratch, y_i8);
             }
+            if (M >= 3) {
+                // A shared cold expert is a legal route. The synchronous scheduler
+                // switches to FP32 at mask 1111, while each half sees at most two.
+                alignas(64) float split[4 * kHiddenDim]{};
+                alignas(64) float deferred[4 * kHiddenDim]{};
+                for (int start : {0, 2}) {
+                    const int count = start ? M-2 : 2;
+                    const int8_t* q[4] = {x_real_q8.q[start], x_real_q8.q[start+1]};
+                    const float* scales[4] = {x_real_q8.s[start], x_real_q8.s[start+1]};
+                    const auto offset = start * kHiddenDim;
+                    if (!fmt) {
+                        avx2_nvfp4_expert_swiglu_i8(pool, nv, nullptr, q, scales, count, &scratch, split+offset, true);
+                        avx2_nvfp4_expert_swiglu(pool, nv, x_real+offset, count, mid_fp32, deferred+offset, true);
+                    } else {
+                        avx2_cold3p5_expert_swiglu_i8(pool, q3, nullptr, q, scales, count, &scratch, split+offset, true);
+                        avx2_cold3p5_expert_swiglu(pool, q3, x_real+offset, count, mid_fp32, deferred+offset, true);
+                    }
+                }
+                const auto bytes = M * kHiddenDim * sizeof(float);
+                const auto* synced = M == 4 ? y_fp32 : y_i8;
+                const auto metrics = compare_vectors(synced, split, M * kHiddenDim);
+                std::printf("[split] %s M=%d immediate_equal=%d max_abs=%.9g same_format_equal=%d\n",
+                            name, M, !std::memcmp(synced, split, bytes), metrics.maxd,
+                            !std::memcmp(synced, M == 4 ? deferred : split, bytes));
+                Q4_EXPECT(!std::memcmp(y_i8, split, bytes));
+                Q4_EXPECT(!std::memcmp(y_fp32, deferred, bytes));
+            }
             const AccMetrics sw = compare_vectors(y_fp32, y_i8, M * static_cast<int>(kHiddenDim));
             Q4_EXPECT_MSG(sw.nans == 0, "%s M=%d SwiGLU had %d NaNs", name, M, sw.nans);
             Q4_EXPECT_MSG(sw.cos >= 0.9998, "%s M=%d SwiGLU cos=%.6f < 0.9998", name, M, sw.cos);
@@ -746,6 +773,10 @@ int main(int argc, char** argv) {
     const bool has_real_assets = std::ifstream(kRealQ4kPath).good() &&
                                  std::ifstream(kRealEngramPath).good() &&
                                  std::ifstream(kOptCHq3Manifest).good();
+    if (std::getenv("Q4_CPU_FIXTURES_ONLY")) {
+        std::printf("[SECTION 3] Explicit desktop fixture run, no model launch.\n");
+        return g_failures ? 1 : 0;
+    }
     if (!has_real_assets) {
         std::printf("\n[SECTION 3] SKIPPED (real .q4k / .engram / manifest not accessible at %s)\n", kRealQ4kPath);
         return 0;

@@ -723,6 +723,17 @@ void run_slice_b_decode_parity_case(const VkContext& vk,
 
     // Indexer + Sparse Attention + sigmoid(gate) + O_proj + HC post
     std::vector<std::vector<uint32_t>> ref_scores_u32(active_m, std::vector<uint32_t>(num_blks, 0u));
+    if (pos_base >= 105000u) {
+        for (uint32_t token : {1000u, 65000u, 131900u}) {
+            if (token >= pos_base) continue;
+            const auto b = token / 4u;
+            float key[128];
+            for (unsigned d = 0; d < 128; ++d) key[d] = 16.f * ref_q_idx[0][d];
+            auto& page = idx_pages_host[b / 512u];
+            ref_quant_k_idx_fp8(key, page.k_idx_e4m3[b % 512u], page.k_idx_scale_fp16[b % 512u]);
+            idx_pages_ref[b / 512u] = page;
+        }
+    }
     std::vector<std::vector<uint32_t>> ref_sel_blks(active_m);
     const double inv_sqrt_128 = 1.0 / std::sqrt(128.0);
     const double inv_sqrt_256 = 1.0 / 16.0;
@@ -857,7 +868,11 @@ void run_slice_b_decode_parity_case(const VkContext& vk,
     for (uint32_t i = 0u; i < num_idx_pgs; ++i) idx_bdas[i] = idx_pages_gpu.bda + static_cast<uint64_t>(i) * kQsaIdxPageBytes;
 
     Q4_EXPECT(is_ok(exec.upload_host_to_vram(x_init.data(), x_init.size() * sizeof(float), x_gpu.buf, 0)));
-    Q4_EXPECT(is_ok(exec.upload_host_to_vram(kv_pages_host.data(), kv_pages_host.size(), kv_pages_gpu.buf, 0)));
+    constexpr size_t chunk = 8u << 20;
+    for (size_t off = 0; off < kv_pages_host.size(); off += chunk) {
+        Q4_EXPECT(is_ok(exec.upload_host_to_vram(kv_pages_host.data() + off,
+            std::min(chunk, kv_pages_host.size() - off), kv_pages_gpu.buf, off)));
+    }
     Q4_EXPECT(is_ok(exec.upload_host_to_vram(kv_bdas.data(), kv_bdas.size() * sizeof(uint64_t), kv_bda_gpu.buf, 0)));
     Q4_EXPECT(is_ok(exec.upload_host_to_vram(idx_pages_host.data(), idx_pages_host.size() * sizeof(Q4QsaIdxPage512), idx_pages_gpu.buf, 0)));
     Q4_EXPECT(is_ok(exec.upload_host_to_vram(idx_bdas.data(), idx_bdas.size() * sizeof(uint64_t), idx_bda_gpu.buf, 0)));
@@ -942,8 +957,12 @@ void run_slice_b_decode_parity_case(const VkContext& vk,
             }
         }
         // When num_blks <= k_top, ALL blocks 0..num_blks-1 must be selected in exact ascending order!
-        if (num_blks <= k_top) {
-            for (uint32_t i = 0u; i < num_blks; ++i) {
+        for (uint32_t token : {1000u, 65000u, 131900u}) {
+            if (pos_base >= 105000u && token < pos_base)
+                Q4_EXPECT(std::binary_search(sel_gpu.begin(), sel_gpu.end(), token / 4u));
+        }
+        if (num_blks <= k_top || pos_base >= 105000u) {
+            for (uint32_t i = 0u; i < std::min(num_blks, k_top); ++i) {
                 Q4_EXPECT_MSG(sel_gpu[m * 512u + i] == ref_sel_blks[m][i],
                               "Top-512 block mismatch m=%u i=%u: gpu=%u ref=%u", m, i, sel_gpu[m * 512u + i], ref_sel_blks[m][i]);
             }
@@ -1628,6 +1647,102 @@ void test_slice_b_rooflines(const VkContext& vk,
 
 } // namespace
 
+static void test_multi_query(const VkContext& vk, LayerExecutor& exec, const SingleLayerPipelines& pipes) {
+    for (unsigned m : {3u, 4u}) {
+        const auto& a = pipes.qsa_indexer_score_hist(m).audit;
+        const auto candidate = pipes.qsa_indexer_score_hist(m).pipeline;
+        std::fprintf(stderr, "[multi] M=%u wave=%u VGPR=%u waves=%u spills=%u/%u scratch=%u LDS=%u cycles=%u passed=%d\n",
+                     m, a.subgroup_size, a.vgprs_used, a.waves_per_simd, a.spilled_vgprs, a.spilled_sgprs,
+                     a.scratch_bytes, a.lds_bytes, a.hw_reg_shader_cycles_count, int(a.passed));
+        Q4_EXPECT(a.passed && a.vgprs_used <= 64 && a.waves_per_simd == 16);
+        constexpr unsigned layers = 10, pages = 129, stride = 66048;
+        GpuBuf idx, table, q, scores, hist, ids;
+        Q4_EXPECT(idx.init_vram(vk, layers * pages * kQsaIdxPageBytes));
+        Q4_EXPECT(table.init_vram(vk, layers * pages * 8));
+        Q4_EXPECT(q.init_vram(vk, m * 1024));
+        Q4_EXPECT(scores.init_vram(vk, layers * m * stride * 4));
+        Q4_EXPECT(hist.init_vram(vk, layers * m * 8192));
+        Q4_EXPECT(ids.init_vram(vk, m * 2048));
+        std::vector<uint64_t> addresses(layers * pages);
+        for (unsigned i = 0; i < addresses.size(); ++i)
+            addresses[i] = idx.bda + i * kQsaIdxPageBytes;
+        Q4_EXPECT(is_ok(exec.upload_host_to_vram(addresses.data(), addresses.size()*8, table.buf, 0)));
+        std::vector<uint16_t> query(m * 512);
+        for (unsigned i = 0; i < query.size(); ++i) query[i] = 0x2000 + (i * 337 % 4096);
+        Q4_EXPECT(is_ok(exec.upload_host_to_vram(query.data(), query.size()*2, q.buf, 0)));
+        std::vector<uint8_t> keys(pages * kQsaIdxPageBytes);
+        uint32_t seed = 42;
+        for (unsigned i = 0; i < keys.size(); ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            keys[i] = (i % kQsaIdxPageBytes < 65536 ? (seed >> 24) & 0x80 : 0) | (0x20 + seed % 29);
+        }
+        for (unsigned l = 0; l < layers; ++l)
+            Q4_EXPECT(is_ok(exec.upload_host_to_vram(keys.data(), keys.size(), idx.buf, l * keys.size())));
+        for (unsigned pos : {0u, 17u, 2048u, 65536u, 105000u, 110000u, 110003u, 132000u, 264000u, 264001u}) {
+            if (pos == 264001) {
+                std::fill(keys.begin(), keys.end(), 0);
+                Q4_EXPECT(is_ok(exec.upload_host_to_vram(keys.data(), keys.size(), idx.buf, 0)));
+            }
+            unsigned blocks = (pos+m+3)/4;
+            auto dispatch = [&](VkCommandBuffer cmd, bool multi, bool parity) {
+                auto& pipe = pipes.qsa_indexer_score_hist();
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, multi ? candidate : pipe.pipeline);
+                for (unsigned l = 0; l < (parity ? 1u : layers); ++l) {
+                    PcQsaIndexerScoreHist pc{};
+                    pc.idx_page_bda_addr = table.bda + l * pages * 8;
+                    pc.q_idx_addr = q.bda;
+                    pc.scores_u32_addr = scores.bda + l * m * stride * 4;
+                    pc.hist_global_addr = hist.bda + l * m * 8192;
+                    pc.num_blocks = blocks;
+                    pc.pos_base = pos;
+                    pc.sink_blocks = 4;
+                    pc.local_blocks = 64;
+                    pc.score_stride = stride;
+                    vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                    vkCmdDispatch(cmd, 128, multi ? 1 : m, 1);
+                }
+                if (!parity) return;
+                exec.cmd_compute_barrier(cmd);
+                auto& top = pipes.qsa_indexer_top512_select();
+                PcQsaIndexerTop512Select t{};
+                t.scores_u32_addr = scores.bda;
+                t.hist_global_addr = hist.bda;
+                t.out_blk_ids_addr = ids.bda;
+                t.num_blocks = blocks;
+                t.score_stride = stride;
+                t.k_top = 512;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, top.pipeline);
+                vkCmdPushConstants(cmd, top.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(t), &t);
+                vkCmdDispatch(cmd, 1, m, 1);
+            };
+            auto read = [&](bool multi) {
+                std::vector<unsigned> result(m*(stride+512), 0);
+                Q4_EXPECT(is_ok(exec.upload_host_to_vram(result.data(), m*8192, hist.buf, 0)));
+                Q4_EXPECT(is_ok(exec.upload_host_to_vram(result.data(), m*stride*4, scores.buf, 0)));
+                Q4_EXPECT(is_ok(exec.upload_host_to_vram(result.data(), m*2048, ids.buf, 0)));
+                double us;
+                Q4_EXPECT(is_ok(exec.benchmark_kernel_us([&](auto cmd){dispatch(cmd, multi, true);}, 0, 1, &us)));
+                Q4_EXPECT(is_ok(exec.read_vram_to_host(scores.buf, 0, result.data(), m*stride*4)));
+                Q4_EXPECT(is_ok(exec.read_vram_to_host(ids.buf, 0, result.data()+m*stride, m*2048)));
+                return result;
+            };
+            auto base = read(false);
+            auto trial = read(true);
+            Q4_EXPECT(!std::memcmp(base.data(), trial.data(), base.size()*4));
+            if (pos >= 2048) Q4_EXPECT(base[0] == UINT32_MAX);
+            if (pos && pos != 110000 && pos != 264000) continue;
+            std::vector<double> times[2];
+            for (unsigned i = 0; i < 4; ++i) for (bool multi : {false,true,true,false}) {
+                double us;
+                Q4_EXPECT(is_ok(exec.benchmark_kernel_us([&](auto cmd){dispatch(cmd,multi,false);},2,5,&us)));
+                times[multi].push_back(us);
+            }
+            std::fprintf(stderr, "[multi] M=%u pos=%u 10L %.2f -> %.2f us\n",
+                         m, pos, median_us(times[0]), median_us(times[1]));
+        }
+    }
+}
+
 int main() {
     std::printf("=== Milestone 1C: Slice B (QSA Decode + Prefill FA-2) End-to-End Parity ===\n");
     Q4_EXPECT(is_mxcsr_daz_ftz_clear());
@@ -1656,6 +1771,7 @@ int main() {
     Q4_EXPECT_MSG(is_ok(exec.init(vk, rebar, ert, workers, pipes, &staging, nullptr, nullptr, &err)),
                   "LayerExecutor::init failed: %s", err.c_str());
 
+    test_multi_query(vk, exec, pipes);
     SplitMix64 rng(0x511CEB01ULL);
     SliceBGpuBundle bundle;
     if (!bundle.build_and_upload(vk, exec, rng)) {
@@ -1672,6 +1788,10 @@ int main() {
     }
 
     // 3. Long-context & edge cases: q_pos=264,191, 66k zero-ties, num_blocks % 4 != 0
+    for (uint32_t pos : {105000u, 132000u}) {
+        SplitMix64 long_rng(pos);
+        run_slice_b_decode_parity_case(vk, exec, rebar, bundle, 1u, pos, 8u, false, long_rng);
+    }
     test_slice_b_edge_cases(vk, exec, pipes, rng);
 
     // 4. Forced MTP rejections at pos_base % 4 != 0: 11-layer QSA partial-block tails 0-ULP (memcmp==0)

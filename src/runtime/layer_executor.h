@@ -203,6 +203,7 @@ struct SliceARunParams {
 
     // Entry-L1 PLE / Engram (runs before Layer-1 attn HC when enabled)
     bool            enable_engram_l1         = false;
+    VkDeviceAddress ple_x_cached_bda = 0; // Optional cached staging, [4, 2048]
     VkDeviceAddress engram_conv_in_bda       = 0; // [9, 8192] FP32 (288 KiB, read-only)
     VkDeviceAddress engram_conv_out_bda      = 0; // [9, 8192] FP32 (288 KiB)
     VkDeviceAddress engram_conv_replay_bda   = 0; // optional [3, 8192] FP32 replay

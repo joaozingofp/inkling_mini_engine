@@ -80,6 +80,9 @@ public:
     uint32_t num_slots_4p5() const noexcept { return num_slots_4p5_; }
     uint32_t num_slots_3p5() const noexcept { return num_slots_3p5_; }
     uint64_t total_pool_bytes() const noexcept { return total_pool_bytes_; }
+    uint64_t metadata_bytes() const noexcept {
+        return sizeof(*this) + slices_.capacity() * sizeof(UringPoolSlice);
+    }
     uint32_t slots_per_full_slice() const noexcept {
         return (slot_format_ == Q4ExpertFormatId::NVFP4_4_5BPW) ? kSlots4p5Per1GiBSlice : kSlots3p5Per1GiBSlice;
     }

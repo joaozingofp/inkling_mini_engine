@@ -44,6 +44,7 @@ struct CliOptions {
     std::string      telemetry_json_path;
     std::string      shader_dir;
     uint32_t         mtp_depth      = 2u; // Default depth-2 (M=3) for Headless
+    bool auto_depth = false;
     bool             mtp_depth_set  = false;
     float            mtp_p_min      = 0.80f; // Stage-1 gate for adaptive M=2 <-> M=3 when mtp_depth==2
     bool             mtp_p_min_set  = false;
@@ -83,6 +84,7 @@ struct CliOptions {
     // Milestone 1F: Option C-HQ3 ERT manifest & TinyLFU policy
     std::string      ert_manifest_path;
     std::string      ert_state_path;
+    bool stall_weighted_lfu = true;
     uint32_t         ram_4p5_budget                     = 2000u;
     bool             ram_4p5_budget_set                 = false;
     bool             unpin_cold_exit_boundary_to_ram4p5 = true;
@@ -96,6 +98,12 @@ struct CliOptions {
     // Phase 2A Slice 3: chunked prefill (default ON for prompt.size() > 16 unless --dump-logits)
     bool             prefill_fast                       = true;
     // Step 0: opt-in per-kernel-family GPU timestamp profiler (M=1,2,3; zero overhead when OFF)
+    uint32_t         profile_seq_len = 0;
+    bool             profile_position_set = false;
+    unsigned replay_m = 0;
+    std::string replay_failure;
+    uint32_t replay_cold = 0, replay_cached = 0;
+    bool profile_cpu_layers = false, diag_first = false, profile_i8_m4 = false;
     bool             profile_kernels                    = false;
     // Slice 4A / Slice 6: Elastic bidirectional VRAM arena (+934 ram_4p5 shadow slots),
     // prefill-guided elastic warmup, & draft-only shortlist
@@ -113,7 +121,7 @@ void print_usage(const char* prog) {
         "  --engram <path.engram>        Path to companion .engram v1 file\n"
         "  --no-engram                   Disable .engram loading\n"
         "  --mode <headless-32k|headless-264k|wayland-32k>  Runtime profile\n"
-        "  --mtp-depth <0|1|2|3>         MTP draft depth (default 2 Headless, 0 Wayland)\n"
+        "  --mtp-depth <0|1|2|3|auto>         MTP draft depth (default 2 Headless, 0 Wayland)\n"
         "  --mtp-p-min <F>               Stage-1 adaptive M=2<->M=3 draft0 gate (default 0.80 for depth=2, 0.0=off)\n"
         "  --mtp-joint-p-min <F>         Stage-2 adaptive M=2<->M=3 joint p0*p1 gate (default 0.60 for depth=2, 0.0=off)\n"
         "  --pld / --no-pld              Enable/disable zero-VRAM Core-0 Prompt-Lookup Decoding (default ON)\n"
@@ -140,6 +148,10 @@ void print_usage(const char* prog) {
         "  --uniform-4p5                 Evaluate all non-VRAM interior experts in 4.5-bpw NVFP4 (HQ-3 ref)\n"
         "  --no-stop-eos                 Do not stop early on eos_token_id (248044)\n"
         "  --ert-manifest <path.json>    Option C-HQ3 ERT priority manifest JSON (M1F)\n"
+        "  --replay-split <cold> <cached> Replay prior M1 turn before long suffix prefill\n"
+        "  --replay-failure <output.u32>  Prefill --tokens-in, force output, dump last 16 target rows\n"
+        "  --replay-m <1..4>             Replay input tokens in fixed batches at --profile-seq-len\n"
+        "  --[no-]stall-weighted-lfu     Weight expert heat by exposed wait (default on)\n"
         "  --ram-4p5-budget <N>          4.5-bpw RAM slot budget when manifest supplied (default 2000)\n"
         "  --no-unpin-exit-boundary      Keep all L38-L39 exit-boundary experts pinned in VRAM\n"
         "  --enable-headless-lfu         Enable Headless TinyLFU RAM-DMA swapping (M1F)\n"
@@ -151,7 +163,11 @@ void print_usage(const char* prog) {
         "  --cpu-moe-fp32                Force legacy FP32 AVX2 CPU MoE path (default in Slice 1)\n"
         "  --prefill-fast                Use Phase 2A chunked prefill for prompts > 16 tokens (default)\n"
         "  --prefill-serial              Force M=1 serial prompt feeding via step_decode\n"
-        "  --profile-kernels             Run per-kernel-family GPU timestamp profile for M=1,2,3 and exit\n"
+        "  --profile-seq-len N           Synthetic profile position (omit to keep prompt)\n"
+        "  --diag-first-token            Compare two prefills and sequential M1, then exit\n"
+        "  --profile-cpu-int8-m4         Profile only, enable M4 INT8 CPU groups for A/B\n"
+        "  --profile-cpu-layers          Include per-layer CPU service and poll costs\n"
+        "  --profile-kernels             Run per-kernel-family GPU timestamp profile for M=1,2,3,4 and exit\n"
         "  --chat                        Interactive multi-turn chat REPL (loads model-card gen defaults)\n"
         "  --repl                        Persistent line-protocol server mode for qwen4_tty_chat.py\n"
         "  --top-p <P>                   Nucleus sampling top-p (0.01..1.0, chat default 0.95 / 0.80)\n"
@@ -231,7 +247,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             const char* v = need("--mode"); if (!v) return false; opts.mode_str = v;
         } else if (arg == "--mtp-depth") {
             const char* v = need("--mtp-depth"); if (!v) return false;
-            opts.mtp_depth = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+            opts.auto_depth = std::string(v) == "auto";
+            opts.mtp_depth = opts.auto_depth ? 3u : static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
             opts.mtp_depth_set = true;
         } else if (arg == "--mtp-p-min") {
             const char* v = need("--mtp-p-min"); if (!v) return false;
@@ -337,6 +354,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.ram_4p5_budget_set = true;
         } else if (arg == "--no-unpin-exit-boundary") {
             opts.unpin_cold_exit_boundary_to_ram4p5 = false;
+        } else if (arg == "--stall-weighted-lfu" || arg == "--no-stall-weighted-lfu") {
+            opts.stall_weighted_lfu = arg == "--stall-weighted-lfu";
         } else if (arg == "--enable-headless-lfu") {
             opts.enable_headless_lfu_promo = true;
         } else if (arg == "--lfu-cadence") {
@@ -364,8 +383,39 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.prefill_fast = true;
         } else if (arg == "--prefill-serial") {
             opts.prefill_fast = false;
+        } else if (arg == "--replay-split") {
+            for (auto* value : {&opts.replay_cold, &opts.replay_cached}) {
+                const char* v = need("--replay-split");
+                if (!v || *v < '1' || *v > '9') return false;
+                char* end = nullptr;
+                const auto n = std::strtoul(v, &end, 10);
+                if (*end || n > UINT32_MAX) return false;
+                *value = static_cast<uint32_t>(n);
+            }
+            if (opts.replay_cold >= opts.replay_cached) return false;
+        } else if (arg == "--replay-failure") {
+            const char* v = need("--replay-failure"); if (!v || !*v) return false;
+            opts.replay_failure = v;
+        } else if (arg == "--replay-m") {
+            const char* v = need("--replay-m");
+            if (!v || v[0] < '1' || v[0] > '4' || v[1]) return false;
+            opts.replay_m = v[0] - '0';
+        } else if (arg == "--diag-first-token") {
+            opts.diag_first = true;
+        } else if (arg == "--profile-cpu-int8-m4") {
+            opts.profile_i8_m4 = opts.profile_cpu_layers = opts.profile_kernels = true;
+        } else if (arg == "--profile-cpu-layers") {
+            opts.profile_cpu_layers = opts.profile_kernels = true;
         } else if (arg == "--profile-kernels") {
             opts.profile_kernels = true;
+        } else if (arg == "--profile-seq-len") {
+            const char* v = need("--profile-seq-len");
+            if (!v || !*v) return false;
+            char* end = nullptr;
+            const auto n = std::strtoul(v, &end, 10);
+            if (*end || n > kQsaMaxSeqLen - 4u) return false;
+            opts.profile_seq_len = static_cast<uint32_t>(n);
+            opts.profile_position_set = true;
         } else if (arg == "--chat") {
             opts.chat_mode = true;
         } else if (arg == "--repl") {
@@ -384,7 +434,7 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             return false;
         }
     }
-    return true;
+    return !opts.replay_cached || !opts.replay_failure.empty();
 }
 
 void write_telemetry_json(const std::string& path,
@@ -1719,9 +1769,9 @@ int run_repl_server(DecodeScheduler& scheduler,
                                 draft_p.stream_id = 0u;
                                 const float* sl_logits = use_sl_draft ? scheduler.mapped_last_logits(0u) : nullptr;
                                 if (use_sl_draft && sl_logits != nullptr) {
-                                    d0 = sample_draft_shortlist(
+                                    d0 = sample_and_build_processed_distribution(
                                         sl_logits, sl_ids, sl_k, kVocabSize,
-                                        draft_p, scratch, scratch.spec_q.data(), &draft_prob0);
+                                        draft_p, scratch, scratch.spec_q.data(), &draft_prob0, 1.f, 0.f, scratch.proposals[0]);
                                 } else {
                                     std::fill(scratch.spec_draft_logits.begin(),
                                               scratch.spec_draft_logits.end(),
@@ -1732,12 +1782,7 @@ int run_repl_server(DecodeScheduler& scheduler,
                                             scratch.spec_draft_logits[id] = draft_lm.top64_logits[i];
                                         }
                                     }
-                                    build_processed_distribution(
-                                        scratch.spec_draft_logits.data(), kVocabSize,
-                                        draft_p, scratch, scratch.spec_q.data());
-                                    d0 = sample_from_logits(
-                                        scratch.spec_draft_logits.data(), kVocabSize,
-                                        draft_p, scratch, &draft_prob0);
+                                    d0 = sample_and_build_processed_distribution(scratch.spec_draft_logits.data(), nullptr, kVocabSize, kVocabSize, draft_p, scratch, scratch.spec_q.data(), &draft_prob0, 1.f, 0.f, scratch.proposals[0]);
                                 }
                                 draft_ok = true;
 
@@ -1768,9 +1813,9 @@ int run_repl_server(DecodeScheduler& scheduler,
                                             draft1_p.extra_generated_count  = 1u;
                                             const float* sl_logits1 = use_sl_draft ? scheduler.mapped_last_logits(0u) : nullptr;
                                             if (use_sl_draft && sl_logits1 != nullptr) {
-                                                d1 = sample_draft_shortlist(
+                                                d1 = sample_and_build_processed_distribution(
                                                     sl_logits1, sl_ids, sl_k, kVocabSize,
-                                                    draft1_p, scratch, scratch.spec_q1.data(), &draft_prob1);
+                                                    draft1_p, scratch, scratch.spec_q1.data(), &draft_prob1, draft_prob0, mtp.mtp_joint_p_min(), scratch.proposals[1]);
                                             } else {
                                                 std::fill(scratch.spec_draft_logits.begin(),
                                                           scratch.spec_draft_logits.end(),
@@ -1781,15 +1826,9 @@ int run_repl_server(DecodeScheduler& scheduler,
                                                         scratch.spec_draft_logits[id] = draft_lm1.top64_logits[i];
                                                     }
                                                 }
-                                                build_processed_distribution(
-                                                    scratch.spec_draft_logits.data(), kVocabSize,
-                                                    draft1_p, scratch, scratch.spec_q1.data());
-                                                d1 = sample_from_logits(
-                                                    scratch.spec_draft_logits.data(), kVocabSize,
-                                                    draft1_p, scratch, &draft_prob1);
+                                                d1 = sample_and_build_processed_distribution(scratch.spec_draft_logits.data(), nullptr, kVocabSize, kVocabSize, draft1_p, scratch, scratch.spec_q1.data(), &draft_prob1, draft_prob0, mtp.mtp_joint_p_min(), scratch.proposals[1]);
                                             }
-                                            const float jp_min = mtp.mtp_joint_p_min();
-                                            if (jp_min > 0.0f && (draft_prob0 * draft_prob1) < jp_min) {
+                                            if (d1 == UINT32_MAX) {
                                                 mtp.record_mtp_d1_dropped();
                                             } else {
                                                 eff_drafts = 2u;
@@ -1857,7 +1896,9 @@ int run_repl_server(DecodeScheduler& scheduler,
 
                                 SamplingParams verify_p = make_sampling_params(pos_base + 1u, in_think);
                                 verify_p.stream_id = 1u;
-                                const SpeculativeVerify2Result sv = speculative_verify_2draft(
+                                const SpeculativeVerify2Result sv = used_pld
+                    ? speculative_verify_2draft_dirac(row0, row1, row2, kVocabSize, d0, d1, verify_p, scratch)
+                    : speculative_verify_2draft(
                                     row0, row1, row2, kVocabSize,
                                     scratch.spec_q.data(), scratch.spec_q1.data(),
                                     d0, d1, verify_p, scratch);
@@ -2143,6 +2184,7 @@ int main(int argc, char** argv) {
     init_p.config.ert_manifest_path    = opts.ert_manifest_path;
     init_p.config.ram_4p5_budget       = opts.ram_4p5_budget;
     init_p.config.unpin_cold_exit_boundary_to_ram4p5 = opts.unpin_cold_exit_boundary_to_ram4p5;
+    if (opts.diag_first) opts.enable_headless_lfu_promo = false;
     init_p.config.enable_headless_lfu_promo          = opts.enable_headless_lfu_promo;
     init_p.config.lfu_promo_cadence                  = opts.lfu_promo_cadence;
     init_p.config.lfu_max_swaps                      = opts.lfu_max_swaps;
@@ -2150,6 +2192,7 @@ int main(int argc, char** argv) {
     init_p.config.allow_nvme_promo_headless          = opts.allow_nvme_promo_headless;
 
     init_p.ert_manifest_path                  = opts.ert_manifest_path;
+    init_p.stall_weighted_lfu = opts.stall_weighted_lfu;
     init_p.ram_4p5_budget                     = opts.ram_4p5_budget;
     init_p.unpin_cold_exit_boundary_to_ram4p5 = opts.unpin_cold_exit_boundary_to_ram4p5;
     init_p.enable_headless_lfu_promo          = opts.enable_headless_lfu_promo;
@@ -2199,6 +2242,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "DecodeScheduler::init failed (%s): %s\n", q4_status_name(st), err.c_str());
         return 1;
     }
+    std::fprintf(stderr, "[queue] sdma=%s\n", scheduler.vk().has_dedicated_sdma_queue() ? "dedicated" : "fallback");
     if (!opts.ert_state_path.empty()) {
         uint32_t warmed = 0u;
         st = scheduler.load_ert_state(opts.ert_state_path, &warmed, &err);
@@ -2207,7 +2251,157 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!opts.dump_logits_path.empty()) {
+    if (!opts.replay_failure.empty()) {
+        if (opts.ram_4p5_budget_set && !opts.ert_manifest_path.empty() && opts.elastic_vram &&
+            scheduler.telemetry().ram_4p5_active_slots != opts.ram_4p5_budget) {
+            std::fprintf(stderr, "Replay stopped before prefill: requested %u RAM slots, effective %u\n",
+                         opts.ram_4p5_budget, scheduler.telemetry().ram_4p5_active_slots);
+            return 1;
+        }
+        // Row j predicts output[j]. The sampled token itself is never fed
+        // before measuring its target distribution.
+        std::ifstream f(opts.replay_failure, std::ios::binary | std::ios::ate);
+        const auto bytes = f.tellg();
+        if (!f || opts.tokens_in_path.empty() || opts.dump_logits_path.empty() ||
+            opts.replay_m || opts.profile_seq_len || opts.diag_first || opts.chat_mode || opts.repl_mode ||
+            bytes < 64 || bytes % 4 != 0 ||
+            prompt_tokens.size() + size_t(bytes / 4) > scheduler.config().max_context_tokens) {
+            std::fprintf(stderr, "Invalid failure replay inputs or incompatible options\n");
+            return 1;
+        }
+        std::vector<uint32_t> output(size_t(bytes / 4));
+        f.seekg(0);
+        f.read(reinterpret_cast<char*>(output.data()), bytes);
+        auto invalid = [](uint32_t v) { return v >= kVocabSize; };
+        if (!f || std::any_of(output.begin(), output.end(), invalid) ||
+            std::any_of(prompt_tokens.begin(), prompt_tokens.end(), invalid)) return 1;
+        const bool report_progress = std::getenv("Q4_REPLAY_PROGRESS") != nullptr;
+        const auto prefill_range = [&](uint32_t begin, uint32_t end) {
+            PrefillStats stats{};
+            if (is_ok(scheduler.prefill_tokens(prompt_tokens.data() + begin, end - begin, &stats, &err)))
+                return true;
+            std::fprintf(stderr, "Failure prefill: %s\n", err.c_str());
+            return false;
+        };
+        const auto prompt_end = static_cast<uint32_t>(prompt_tokens.size());
+        if (opts.replay_cached) {
+            // LiveEngineBackend feeds suffixes of 32 or fewer via batched decode.
+            if (opts.replay_cached >= prompt_end || prompt_end - opts.replay_cached <= 32u) {
+                std::fprintf(stderr, "Split replay requires a suffix longer than 32 tokens\n");
+                return 1;
+            }
+            std::fprintf(stderr, "[progress] Split cold=%u cached=%u suffix=%u\n",
+                         opts.replay_cold, opts.replay_cached, prompt_end - opts.replay_cached);
+            if (!prefill_range(0, opts.replay_cold)) return 1;
+            auto next = std::chrono::steady_clock::now();
+            for (uint32_t i = opts.replay_cold; i < opts.replay_cached; ++i) {
+                if (report_progress && std::chrono::steady_clock::now() >= next) {
+                    std::fprintf(stderr, "[progress] Prior M1 turn %u/%u tokens\n",
+                                 i - opts.replay_cold, opts.replay_cached - opts.replay_cold);
+                    next = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                }
+                DecodeStepOutput prior{};
+                if (!is_ok(scheduler.step_decode(&prompt_tokens[i], 1, &prior, true, &err, true))) {
+                    std::fprintf(stderr, "Prior M1 failed at %u: %s\n", i, err.c_str());
+                    return 1;
+                }
+            }
+        }
+        if (!prefill_range(opts.replay_cached, prompt_end)) return 1;
+        std::ofstream dump(opts.dump_logits_path, std::ios::binary);
+        if (!dump) return 1;
+        std::vector<float> first;
+        const auto replay_start = std::chrono::steady_clock::now();
+        auto next_report = replay_start;
+        for (size_t i = 0; i < output.size(); ++i) {
+            if (report_progress && std::chrono::steady_clock::now() >= next_report) {
+                const auto now = std::chrono::steady_clock::now();
+                const double seconds = std::chrono::duration<double>(now - replay_start).count();
+                std::fprintf(stderr, "[progress] Replay %zu/%zu tokens (%.1f%%), %.1fs elapsed\n",
+                             i, output.size(), 100.0 * i / output.size(), seconds);
+                next_report = now + std::chrono::seconds(5);
+            }
+            DecodeStepOutput step{};
+            if (i && !is_ok(scheduler.step_decode(&output[i-1], 1, &step, true, &err, true, false, false))) {
+                std::fprintf(stderr, "Failure replay at %zu: %s\n", i, err.c_str());
+                return 1;
+            }
+            if (i < output.size()-16) continue;
+            if (!i && !is_ok(scheduler.read_last_logits(0, &first, &err))) return 1;
+            const auto* row = i ? scheduler.mapped_last_logits(0) : first.data();
+            if (!row || !std::all_of(row, row+kVocabSize, [](float x) { return std::isfinite(x); })) return 1;
+            dump.write(reinterpret_cast<const char*>(row), kVocabSize*sizeof(float));
+        }
+        dump.close();
+        scheduler.report_residency();
+        std::fprintf(stderr, "[failure_replay] start=%zu rows=16\n", prompt_tokens.size()+output.size()-16);
+        return dump && !scheduler.telemetry().promo_nvme_count ? 0 : 1;
+    }
+    if (opts.replay_m) {
+        const auto count = prompt_tokens.size();
+        if (!count || count + opts.profile_seq_len > scheduler.config().max_context_tokens ||
+            std::any_of(prompt_tokens.begin(), prompt_tokens.end(), [](auto id){return id >= kVocabSize;})) return 1;
+        const bool dump = !opts.dump_logits_path.empty();
+        std::ofstream replay_file;
+        if (dump) {
+            replay_file.open(opts.dump_logits_path, std::ios::binary);
+            if (!replay_file) return 1;
+        }
+        // Synthetic position uses the same empty KV convention as --profile-kernels.
+        if (!is_ok(scheduler.ensure_kv_capacity(opts.profile_seq_len, &err))) return 1;
+        scheduler.set_seq_len(opts.profile_seq_len);
+        DecodeScheduler::LayerCosts costs{};
+        scheduler.layer_costs = &costs;
+        const auto start = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < count; i += opts.replay_m) {
+            DecodeStepOutput step{};
+            const auto m = std::min<size_t>(count-i, opts.replay_m);
+            if (!is_ok(scheduler.step_decode(&prompt_tokens[i], m, &step, true, &err, dump, false, dump))) {
+                std::fprintf(stderr, "Replay failed at %zu %s\n", i, err.c_str());
+                return 1;
+            }
+            if (dump) {
+                std::vector<uint32_t> ids(kVocabSize);
+                for (uint32_t j = 0; j < kVocabSize; ++j) ids[j] = j;
+                for (unsigned row = 0; row < m; ++row) {
+                    const float* logits = scheduler.mapped_last_logits(row);
+                    if (!logits || !std::all_of(logits, logits+kVocabSize, [](float x) { return std::isfinite(x); }))
+                        return 1;
+                    std::partial_sort(ids.begin(), ids.begin()+64, ids.end(), [&](auto a, auto b) {
+                        return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+                    });
+                    for (unsigned k = 0; k < 64; ++k) {
+                        if (ids[k] != step.lm_out[row].top64_ids[k] ||
+                            std::memcmp(logits+ids[k], &step.lm_out[row].top64_logits[k], sizeof(float))) {
+                            std::fprintf(stderr, "Top-64 mismatch at token %zu rank %u\n", i+row, k);
+                            return 1;
+                        }
+                    }
+                    replay_file.write(reinterpret_cast<const char*>(logits), kVocabSize*sizeof(float));
+                }
+            }
+        }
+        if (dump) {
+            replay_file.close();
+            if (!replay_file) return 1;
+        }
+        scheduler.layer_costs = nullptr;
+        const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        const auto& t = scheduler.telemetry();
+        const auto counters = scheduler.turn_counters();
+        size_t groups = 0, compact = 0;
+        for (const auto& layer : costs) {
+            groups += layer.unique;
+            compact += layer.assignments - layer.native_assignments;
+        }
+        scheduler.report_residency();
+        std::fprintf(stderr, "[replay] pos=%u m=%u tokens=%zu tok_s=%.2f gpu_ms=%.3f wait_ms_per_token=%.4f "
+            "cpu_groups=%zu native_fraction=%.6f promo_ms=%.3f ram4p5_promos=%llu\n", opts.profile_seq_len,
+            opts.replay_m, count, 1000.*count/ms, counters.gpu, counters.wait/count, groups,
+            1.-double(compact)/(count*40*kTopK), t.promo_ms, (unsigned long long)t.promo_ram_dma_count);
+        return t.total_disk_misses || t.hq2_promo_violations || t.promo_nvme_count ? 1 : 0;
+    }
+    if (!opts.diag_first && !opts.dump_logits_path.empty()) {
         if (prompt_tokens.size() < 2u) {
             std::fprintf(stderr, "ERROR: --dump-logits requires at least 2 prompt tokens\n");
             return 1;
@@ -2303,9 +2497,25 @@ int main(int argc, char** argv) {
             cur_tok = pout.lm_out[0].argmax_id;
         }
 
+        if (opts.profile_position_set) {
+            if (opts.profile_seq_len == 0u && !is_ok(scheduler.reset_sequence(&err))) {
+                std::fprintf(stderr, "Profile reset failed %s\n", err.c_str());
+                return 1;
+            }
+            if (opts.profile_seq_len + 4u > scheduler.config().max_context_tokens ||
+                !is_ok(scheduler.ensure_kv_capacity(opts.profile_seq_len + 4u, &err))) {
+                std::fprintf(stderr, "Invalid profile position or allocation failure %s\n", err.c_str());
+                return 1;
+            }
+            scheduler.set_seq_len(opts.profile_seq_len);
+            std::fprintf(stderr, "Synthetic profile position %u\n", scheduler.seq_len());
+        }
         const uint32_t prof_toks[4] = {cur_tok, 314u, 9338u, 1280u};
         std::array<KernelProfileResult, 4> res{};
         for (uint32_t m = 1u; m <= 4u; ++m) {
+            DecodeScheduler::LayerCosts costs{};
+            scheduler.profile_i8_m4 = opts.profile_i8_m4;
+            if (opts.profile_cpu_layers) scheduler.layer_costs = &costs;
             constexpr int kSamples = 3;
             std::vector<KernelProfileResult> samples(kSamples);
             for (int s = 0; s < kSamples; ++s) {
@@ -2314,6 +2524,18 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "ERROR: profile_decode_step M=%u sample %d failed (%s): %s\n",
                                  m, s, q4_status_name(st), err.c_str());
                     return 1;
+                }
+            }
+            scheduler.layer_costs = nullptr;
+            if (opts.profile_cpu_layers) {
+                std::printf("M=%u mean of %d: layer unique_exp total_assign fmt45/35 m_eff1/2/3/4 cpu_us overlap_est_us wait_us nonkernel_us\n", m, kSamples);
+                for (unsigned j = 2; j < 40; ++j) {
+                    const auto& v = costs[j];
+                    constexpr double n = kSamples;
+                    std::printf("L%02u %.1f %.1f %.1f/%.1f %.1f/%.1f/%.1f/%.1f %.2f %.2f %.2f %.2f\n",
+                        j, v.unique/n, v.assignments/n, v.fmt45/n, (v.unique-v.fmt45)/n,
+                        v.masks[0]/n, v.masks[1]/n, v.masks[2]/n, v.masks[3]/n, v.service_us/n,
+                        std::max(0., v.service_us-v.wait_us)/n, v.wait_us/n, (v.service_us-v.kernels_us)/n);
                 }
             }
             KernelProfileResult med{};
@@ -2379,7 +2601,10 @@ int main(int argc, char** argv) {
             {Q4KernelBucket::MOE_DOWN_PROJ,      "moe_nvfp4_down_proj (40x)",                                   0.0},
             {Q4KernelBucket::SHARED_Q8_GATE_UP,  "shared_q8_gate_up_swiglu (40x)",                             85.0},
             {Q4KernelBucket::SHARED_Q8_DOWN_PROJ,"shared_q8_down_proj (40x)",                                  42.5},
-            {Q4KernelBucket::ENGRAM_L1_PLE,      "engram_l1_ple (poll+kv+fuse)",                                0.0},
+            {Q4KernelBucket::ENGRAM_L1_POLL, "engram_l1_poll", 0.0},
+            {Q4KernelBucket::ENGRAM_L1_KEY_GEMV, "engram_l1_key_gemv", 0.0},
+            {Q4KernelBucket::ENGRAM_L1_VAL_GEMV, "engram_l1_val_gemv", 0.0},
+            {Q4KernelBucket::ENGRAM_L1_GATE_CONV, "engram_l1_gate_conv", 0.0},
             {Q4KernelBucket::FINAL_HC_COLLAPSE,  "final_hc_collapse_q4 (raw)",                                  0.0},
             {Q4KernelBucket::LM_HEAD_Q8,         "lm_head_q8_gemv_q4 (515.4 MiB)",                            515.39},
             {Q4KernelBucket::LM_HEAD_ARGMAX,     "lm_head_argmax_topk (2x)",                                    0.0},
@@ -2499,8 +2724,70 @@ int main(int argc, char** argv) {
 
     std::vector<uint32_t> generated;
     PrefillStats pstats{};
+    mtp.auto_depth = opts.auto_depth;
     const bool run_fast_prefill = opts.prefill_fast && (prompt_tokens.size() > 16u);
+    if (opts.diag_first) {
+        scheduler.diag_first = true;
+        auto crc = [](const void* data, size_t bytes) {
+            uint32_t sum = ~0u;
+            auto* p = static_cast<const unsigned char*>(data);
+            while (bytes--) {
+                sum ^= *p++;
+                for (int b=0; b<8; ++b) sum = (sum >> 1) ^ ((0u-(sum&1u)) & 0x82f63b78u);
+            }
+            return ~sum;
+        };
+        if (prompt_tokens.empty()) return 1;
+        std::vector<float> reference;
+        for (unsigned pass=0; pass<3; ++pass) {
+            if (!is_ok(scheduler.reset_sequence(&err))) return 1;
+            if (pass < 2) {
+                if (!is_ok(scheduler.prefill_tokens(prompt_tokens.data(), prompt_tokens.size(), &pstats, &err))) return 1;
+            } else {
+                DecodeStepOutput step{};
+                for (auto token : prompt_tokens)
+                    if (!is_ok(scheduler.step_decode(&token, 1, &step, true, &err))) return 1;
+            }
+            std::vector<float> logits;
+            if (!is_ok(scheduler.read_last_logits(0, &logits, &err))) return 1;
+            if (!pass) {
+                reference = logits;
+                if (!opts.dump_logits_path.empty()) {
+                    std::ofstream file(opts.dump_logits_path, std::ios::binary);
+                    file.write(reinterpret_cast<const char*>(logits.data()), logits.size()*sizeof(float));
+                    file.close();
+                    if (!file) return 1;
+                }
+            }
+            float worst = 0;
+            unsigned where = 0, changed = 0;
+            std::vector<unsigned> ids;
+            for (unsigned i=0; i<logits.size(); ++i) {
+                if (!std::isfinite(logits[i])) return 1;
+                ids.push_back(i);
+                changed += std::memcmp(&logits[i], &reference[i], sizeof(float)) != 0;
+                const float diff = std::abs(logits[i]-reference[i]);
+                if (diff > worst) { worst = diff; where = i; }
+            }
+            std::partial_sort(ids.begin(), ids.begin()+10, ids.end(), [&](unsigned a,unsigned b) {
+                return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+            });
+            std::printf("[first_token] pass=%u greedy=%d temp=%g depth=%u prompt_crc=%08x logits_crc=%08x changed=%u max_abs=%g id=%u",
+                pass, opts.greedy, opts.temperature, opts.mtp_depth, crc(prompt_tokens.data(),prompt_tokens.size()*4),
+                crc(logits.data(),logits.size()*4), changed, worst, where);
+            for (unsigned i=0;i<10;++i) std::printf(" %u:%.9g",ids[i],logits[ids[i]]);
+            std::puts("");
+            if (pass < 2 && pstats.last_lm_out.argmax_id != ids.front()) {
+                std::fprintf(stderr,"Mailbox argmax=%u, full logits argmax=%u\n",
+                    pstats.last_lm_out.argmax_id, ids.front());
+                return 1;
+            }
+            if (pass == 1 && changed) return 1;
+        }
+        return 0;
+    }
     const bool run_exact_stochastic = (!opts.greedy && opts.temperature > 1e-6f);
+    DepthPolicy stochastic_policy;
     if (!run_exact_stochastic) {
         st = mtp.generate(prompt_tokens, opts.max_new_tokens, opts.stop_on_eos, &generated, &err,
                           run_fast_prefill, &pstats);
@@ -2510,7 +2797,7 @@ int main(int argc, char** argv) {
         }
     } else {
         // Slice 5: Exact full-vocab 0-KLD stochastic decode loop with two-stage M=2 <-> M=3
-        // (q0(d0) >= p0_min, q0(d0)*q1(d1) >= joint_p_min), 48k shortlist drafting, PLD, and
+        // (pre-draw max q0 and joint max q0 * max q1), 48k shortlist drafting, PLD, and
         // zero-fence piggybacked 3-slot mapped_last_logits(0..2) verification.
         st = scheduler.reset_sequence(&err);
         if (!is_ok(st)) {
@@ -2531,6 +2818,13 @@ int main(int argc, char** argv) {
         base_p.presence_penalty = opts.presence_penalty;
         base_p.seed             = opts.seed;
 
+        const bool compact = can_use_gpu_topk64(base_p) && !std::getenv("Q4_FORCE_FULL_LOGITS");
+        std::fprintf(stderr, "[sampling] gpu_top64=%d\n", int(compact));
+        DecodeStepOutput vout{};
+        if (compact) {
+            base_p.compact_rows = vout.lm_out;
+            base_p.compact_count = 4;
+        }
         auto make_p = [&](uint32_t sp, uint32_t sid) -> SamplingParams {
             SamplingParams p = base_p;
             p.seq_pos = sp;
@@ -2555,7 +2849,7 @@ int main(int argc, char** argv) {
             } else {
                 for (uint32_t i = 0u; i < pre_n; ++i) {
                     DecodeStepOutput pout{};
-                    st = scheduler.step_decode(&prompt_tokens[i], 1u, &pout, true, &err, false);
+                    st = scheduler.step_decode(&prompt_tokens[i], 1u, &pout, true, &err, false, true);
                     if (!is_ok(st)) {
                         std::fprintf(stderr, "prompt step_decode failed (%s): %s\n", q4_status_name(st), err.c_str());
                         return 1;
@@ -2572,15 +2866,15 @@ int main(int argc, char** argv) {
 
         if (opts.max_new_tokens > 0u) {
             const auto v0 = std::chrono::steady_clock::now();
-            DecodeStepOutput first_out{};
-            st = scheduler.step_decode(&cur_tok, 1u, &first_out, true, &err, /*copy_logits_to_host=*/true);
+            auto& first_out = vout;
+            st = scheduler.step_decode(&cur_tok, 1u, &first_out, true, &err, !compact, false, compact);
             if (!is_ok(st)) {
                 std::fprintf(stderr, "first step_decode failed (%s): %s\n", q4_status_name(st), err.c_str());
                 return 1;
             }
             const double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - v0).count();
             scheduler.record_mtp_round_timing(0.0, v_ms, 0.0, 1u, 1u);
-            const float* r0 = scheduler.mapped_last_logits(0u);
+            const float* r0 = compact ? vout.lm_out[0].top64_logits : scheduler.mapped_last_logits(0u);
             if (r0 == nullptr) {
                 st = scheduler.read_last_logits(0u, &fb_logits0, &err);
                 if (!is_ok(st)) return 1;
@@ -2593,7 +2887,10 @@ int main(int argc, char** argv) {
         }
 
         bool stopped = (!generated.empty() && is_eos(generated.back()));
+        auto& policy = stochastic_policy;
         while (!stopped && generated.size() < opts.max_new_tokens) {
+            const auto round_start = std::chrono::steady_clock::now();
+            if (opts.auto_depth) mtp.set_mtp_depth(3);
             const uint32_t remaining = opts.max_new_tokens - static_cast<uint32_t>(generated.size());
             const uint32_t pos_base = scheduler.seq_len();
             uint32_t lfu_rem = 0u;
@@ -2606,15 +2903,15 @@ int main(int argc, char** argv) {
 
             if (!can_m2) {
                 const auto v0 = std::chrono::steady_clock::now();
-                DecodeStepOutput sout{};
-                st = scheduler.step_decode(&cur_tok, 1u, &sout, true, &err, /*copy_logits_to_host=*/true);
+                auto& sout = vout;
+                st = scheduler.step_decode(&cur_tok, 1u, &sout, true, &err, !compact, false, compact);
                 if (!is_ok(st)) {
                     std::fprintf(stderr, "step_decode M=1 failed (%s): %s\n", q4_status_name(st), err.c_str());
                     return 1;
                 }
                 const double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - v0).count();
                 scheduler.record_mtp_round_timing(0.0, v_ms, 0.0, 1u, 1u);
-                const float* r0 = scheduler.mapped_last_logits(0u);
+                const float* r0 = compact ? vout.lm_out[0].top64_logits : scheduler.mapped_last_logits(0u);
                 if (r0 == nullptr) {
                     st = scheduler.read_last_logits(0u, &fb_logits0, &err);
                     if (!is_ok(st)) return 1;
@@ -2639,14 +2936,25 @@ int main(int argc, char** argv) {
             float draft_prob1 = 0.0f;
             double draft_ms = 0.0;
 
+            const unsigned available = std::min({mtp.mtp_depth(), remaining-1u, max_ctx-pos_base-1u,
+                lfu_rem ? lfu_rem-1u : 3u});
+            PromptLookupResult pr{};
             if (mtp.pld_enabled()) {
                 const auto& hist = scheduler.token_history();
                 cli_pld.sync(hist.data(), hist.size());
-                const PromptLookupResult pr = cli_pld.lookup(hist.data(), hist.size(), cur_tok, 1u);
-                if (pr.count > 0u) {
-                    d0 = pr.tokens[0];
-                    used_pld = true;
-                }
+                pr = cli_pld.lookup(hist.data(), hist.size(), cur_tok, available);
+            }
+            unsigned match = pr.matched_n >= 4 ? pr.count : std::min(pr.count, 1u);
+            if (opts.auto_depth) {
+                policy.refresh(scheduler);
+                mtp.set_mtp_depth(policy.choose(available, match));
+                used_pld = policy.lookup;
+            } else used_pld = match != 0;
+            if (used_pld) {
+                eff_drafts = match;
+                d0 = pr.tokens[0];
+                if (match >= 2) d1 = pr.tokens[1];
+                if (match >= 3) d2 = pr.tokens[2];
             }
 
             if (!used_pld) {
@@ -2655,24 +2963,16 @@ int main(int argc, char** argv) {
                 const uint32_t* sl_ids = scheduler.draft_shortlist_ids();
                 const bool use_sl = (sl_k > 0u && sl_ids != nullptr);
                 Q4LmHeadOut dlm0{};
-                st = scheduler.run_mtp_draft_step(cur_tok, pos_base, &dlm0, &err, 0u, anchor_slot, use_sl);
+                st = scheduler.run_mtp_draft_step(cur_tok, pos_base, &dlm0, &err, 0u, anchor_slot, !compact, compact);
                 if (!is_ok(st)) {
                     std::fprintf(stderr, "run_mtp_draft_step(d0) failed (%s): %s\n", q4_status_name(st), err.c_str());
                     return 1;
                 }
                 SamplingParams dp0 = make_p(pos_base + 1u, 0u);
-                const float* sl0 = use_sl ? scheduler.mapped_last_logits(0u) : nullptr;
-                if (use_sl && sl0 != nullptr) {
-                    d0 = sample_draft_shortlist(sl0, sl_ids, sl_k, kVocabSize, dp0, scratch, scratch.spec_q.data(), &draft_prob0);
-                } else {
-                    std::fill(scratch.spec_draft_logits.begin(), scratch.spec_draft_logits.end(),
-                              -std::numeric_limits<float>::infinity());
-                    for (uint32_t i = 0u; i < kRebarTopKLogits; ++i) {
-                        if (dlm0.top64_ids[i] < kVocabSize) scratch.spec_draft_logits[dlm0.top64_ids[i]] = dlm0.top64_logits[i];
-                    }
-                    build_processed_distribution(scratch.spec_draft_logits.data(), kVocabSize, dp0, scratch, scratch.spec_q.data());
-                    d0 = sample_from_logits(scratch.spec_draft_logits.data(), kVocabSize, dp0, scratch, &draft_prob0);
-                }
+                const float* sl0 = compact ? dlm0.top64_logits : scheduler.mapped_last_logits(0u);
+                if (!sl0) return 1;
+                d0 = sample_and_build_processed_distribution(sl0, compact ? dlm0.top64_ids : sl_ids,
+                    compact ? 64u : (use_sl ? sl_k : kVocabSize), kVocabSize, dp0, scratch, scratch.spec_q.data(), &draft_prob0, 1.f, 0.f, scratch.proposals[0]);
 
                 const bool can_m3 = mtp.mtp_depth() >= 2u && remaining >= 3u &&
                                     (pos_base + 3u <= max_ctx) && (lfu_rem == 0u || lfu_rem >= 3u);
@@ -2681,7 +2981,7 @@ int main(int argc, char** argv) {
                         mtp.record_mtp_d1_skipped();
                     } else {
                         Q4LmHeadOut dlm1{};
-                        st = scheduler.run_mtp_draft_step(d0, pos_base + 1u, &dlm1, &err, 1u, anchor_slot, use_sl);
+                        st = scheduler.run_mtp_draft_step(d0, pos_base + 1u, &dlm1, &err, 1u, anchor_slot, !compact, compact);
                         if (!is_ok(st)) {
                             std::fprintf(stderr, "run_mtp_draft_step(d1) failed (%s): %s\n", q4_status_name(st), err.c_str());
                             return 1;
@@ -2689,19 +2989,11 @@ int main(int argc, char** argv) {
                         SamplingParams dp1 = make_p(pos_base + 2u, 0u);
                         dp1.extra_generated_ids[0] = d0;
                         dp1.extra_generated_count  = 1u;
-                        const float* sl1 = use_sl ? scheduler.mapped_last_logits(0u) : nullptr;
-                        if (use_sl && sl1 != nullptr) {
-                            d1 = sample_draft_shortlist(sl1, sl_ids, sl_k, kVocabSize, dp1, scratch, scratch.spec_q1.data(), &draft_prob1);
-                        } else {
-                            std::fill(scratch.spec_draft_logits.begin(), scratch.spec_draft_logits.end(),
-                                      -std::numeric_limits<float>::infinity());
-                            for (uint32_t i = 0u; i < kRebarTopKLogits; ++i) {
-                                if (dlm1.top64_ids[i] < kVocabSize) scratch.spec_draft_logits[dlm1.top64_ids[i]] = dlm1.top64_logits[i];
-                            }
-                            build_processed_distribution(scratch.spec_draft_logits.data(), kVocabSize, dp1, scratch, scratch.spec_q1.data());
-                            d1 = sample_from_logits(scratch.spec_draft_logits.data(), kVocabSize, dp1, scratch, &draft_prob1);
-                        }
-                        if (mtp.mtp_joint_p_min() > 0.0f && (draft_prob0 * draft_prob1) < mtp.mtp_joint_p_min()) {
+                        const float* sl1 = compact ? dlm1.top64_logits : scheduler.mapped_last_logits(0u);
+                        if (!sl1) return 1;
+                        d1 = sample_and_build_processed_distribution(sl1, compact ? dlm1.top64_ids : sl_ids,
+                            compact ? 64u : (use_sl ? sl_k : kVocabSize), kVocabSize, dp1, scratch, scratch.spec_q1.data(), &draft_prob1, draft_prob0, mtp.mtp_joint_p_min(), scratch.proposals[1]);
+                        if (d1 == UINT32_MAX) {
                             mtp.record_mtp_d1_dropped();
                         } else {
                             eff_drafts = 2u;
@@ -2711,7 +3003,7 @@ int main(int argc, char** argv) {
                                                 ((draft_prob0 * draft_prob1) >= 0.72f);
                             if (can_m4) {
                                 Q4LmHeadOut dlm2{};
-                                st = scheduler.run_mtp_draft_step(d1, pos_base + 2u, &dlm2, &err, 2u, anchor_slot, use_sl);
+                                st = scheduler.run_mtp_draft_step(d1, pos_base + 2u, &dlm2, &err, 2u, anchor_slot, !compact, compact);
                                 if (!is_ok(st)) {
                                     std::fprintf(stderr, "run_mtp_draft_step(d2) failed (%s): %s\n", q4_status_name(st), err.c_str());
                                     return 1;
@@ -2721,20 +3013,11 @@ int main(int argc, char** argv) {
                                 dp2.extra_generated_ids[1] = d1;
                                 dp2.extra_generated_count  = 2u;
                                 float draft_prob2 = 1.0f;
-                                const float* sl2 = use_sl ? scheduler.mapped_last_logits(0u) : nullptr;
-                                if (use_sl && sl2 != nullptr) {
-                                    d2 = sample_draft_shortlist(sl2, sl_ids, sl_k, kVocabSize, dp2, scratch, scratch.spec_q2.data(), &draft_prob2);
-                                } else {
-                                    std::fill(scratch.spec_draft_logits.begin(), scratch.spec_draft_logits.end(),
-                                              -std::numeric_limits<float>::infinity());
-                                    for (uint32_t i = 0u; i < kRebarTopKLogits; ++i) {
-                                        if (dlm2.top64_ids[i] < kVocabSize) scratch.spec_draft_logits[dlm2.top64_ids[i]] = dlm2.top64_logits[i];
-                                    }
-                                    build_processed_distribution(scratch.spec_draft_logits.data(), kVocabSize, dp2, scratch, scratch.spec_q2.data());
-                                    d2 = sample_from_logits(scratch.spec_draft_logits.data(), kVocabSize, dp2, scratch, &draft_prob2);
-                                }
-                                if (mtp.mtp_d2_joint_p_min() > 0.0f &&
-                                    (draft_prob0 * draft_prob1 * draft_prob2) < mtp.mtp_d2_joint_p_min()) {
+                                const float* sl2 = compact ? dlm2.top64_logits : scheduler.mapped_last_logits(0u);
+                                if (!sl2) return 1;
+                                d2 = sample_and_build_processed_distribution(sl2, compact ? dlm2.top64_ids : sl_ids,
+                                    compact ? 64u : (use_sl ? sl_k : kVocabSize), kVocabSize, dp2, scratch, scratch.spec_q2.data(), &draft_prob2, draft_prob0*draft_prob1, mtp.mtp_d2_joint_p_min(), scratch.proposals[2]);
+                                if (d2 == UINT32_MAX) {
                                     mtp.record_mtp_d2_dropped();
                                 } else {
                                     eff_drafts = 3u;
@@ -2749,15 +3032,14 @@ int main(int argc, char** argv) {
             const uint32_t verify_tokens[4] = {cur_tok, d0, d1, d2};
             const uint32_t eff_m = 1u + eff_drafts;
             const auto v_t0 = std::chrono::steady_clock::now();
-            DecodeStepOutput vout{};
-            st = scheduler.step_decode(verify_tokens, eff_m, &vout, false, &err, /*copy_logits_to_host=*/true);
+            st = scheduler.step_decode(verify_tokens, eff_m, &vout, false, &err, !compact, false, compact);
             if (!is_ok(st)) {
                 std::fprintf(stderr, "verify step_decode failed (%s): %s\n", q4_status_name(st), err.c_str());
                 return 1;
             }
             const double verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - v_t0).count();
 
-            const float* row0 = scheduler.mapped_last_logits(0u);
+            const float* row0 = compact ? vout.lm_out[0].top64_logits : scheduler.mapped_last_logits(0u);
             if (row0 == nullptr) {
                 st = scheduler.read_last_logits(0u, &fb_logits0, &err);
                 if (!is_ok(st)) return 1;
@@ -2770,14 +3052,16 @@ int main(int argc, char** argv) {
             bool full_acc = false;
 
             if (eff_drafts == 3u) {
-                const float* row1 = scheduler.mapped_last_logits(1u);
-                const float* row2 = scheduler.mapped_last_logits(2u);
-                const float* row3 = scheduler.mapped_last_logits(3u);
+                const float* row1 = compact ? vout.lm_out[1].top64_logits : scheduler.mapped_last_logits(1u);
+                const float* row2 = compact ? vout.lm_out[2].top64_logits : scheduler.mapped_last_logits(2u);
+                const float* row3 = compact ? vout.lm_out[3].top64_logits : scheduler.mapped_last_logits(3u);
                 std::vector<float> fb_logits3;
                 if (row1 == nullptr) { st = scheduler.read_last_logits(1u, &fb_logits1, &err); if (!is_ok(st)) return 1; row1 = fb_logits1.data(); }
                 if (row2 == nullptr) { st = scheduler.read_last_logits(2u, &fb_logits2, &err); if (!is_ok(st)) return 1; row2 = fb_logits2.data(); }
                 if (row3 == nullptr) { st = scheduler.read_last_logits(3u, &fb_logits3, &err); if (!is_ok(st)) return 1; row3 = fb_logits3.data(); }
-                const SpeculativeVerify3Result sv = speculative_verify_3draft(
+                const SpeculativeVerify3Result sv = used_pld
+                    ? speculative_verify_3draft_dirac(row0, row1, row2, row3, kVocabSize, d0, d1, d2, make_p(pos_base + 1u, 1u), scratch)
+                    : speculative_verify_3draft(
                     row0, row1, row2, row3, kVocabSize,
                     scratch.spec_q.data(), scratch.spec_q1.data(), scratch.spec_q2.data(),
                     d0, d1, d2, make_p(pos_base + 1u, 1u), scratch);
@@ -2795,11 +3079,13 @@ int main(int argc, char** argv) {
                 }
                 full_acc = (commit_n == 4u && sv.accepted_count == 4u);
             } else if (eff_drafts == 2u) {
-                const float* row1 = scheduler.mapped_last_logits(1u);
-                const float* row2 = scheduler.mapped_last_logits(2u);
+                const float* row1 = compact ? vout.lm_out[1].top64_logits : scheduler.mapped_last_logits(1u);
+                const float* row2 = compact ? vout.lm_out[2].top64_logits : scheduler.mapped_last_logits(2u);
                 if (row1 == nullptr) { st = scheduler.read_last_logits(1u, &fb_logits1, &err); if (!is_ok(st)) return 1; row1 = fb_logits1.data(); }
                 if (row2 == nullptr) { st = scheduler.read_last_logits(2u, &fb_logits2, &err); if (!is_ok(st)) return 1; row2 = fb_logits2.data(); }
-                const SpeculativeVerify2Result sv = speculative_verify_2draft(
+                const SpeculativeVerify2Result sv = used_pld
+                    ? speculative_verify_2draft_dirac(row0, row1, row2, kVocabSize, d0, d1, make_p(pos_base + 1u, 1u), scratch)
+                    : speculative_verify_2draft(
                     row0, row1, row2, kVocabSize,
                     scratch.spec_q.data(), scratch.spec_q1.data(),
                     d0, d1, make_p(pos_base + 1u, 1u), scratch);
@@ -2834,7 +3120,7 @@ int main(int argc, char** argv) {
                         commit_n = 2u;
                         full_acc = true;
                         if (generated.size() < opts.max_new_tokens) {
-                            const float* row1 = scheduler.mapped_last_logits(1u);
+                            const float* row1 = compact ? vout.lm_out[1].top64_logits : scheduler.mapped_last_logits(1u);
                             if (row1 == nullptr) { st = scheduler.read_last_logits(1u, &fb_logits1, &err); if (!is_ok(st)) return 1; row1 = fb_logits1.data(); }
                             const uint32_t bonus = sample_from_logits(row1, kVocabSize, make_p(pos_base + 2u, 0u), scratch);
                             generated.push_back(bonus);
@@ -2868,6 +3154,8 @@ int main(int argc, char** argv) {
             scheduler.record_mtp_round_timing(draft_ms, verify_ms, rb_ms, emitted_now, eff_m);
             scheduler.commit_tokens(verify_tokens, commit_n);
             anchor_slot = (commit_n > 0u) ? (commit_n - 1u) : 0u;
+            if (opts.auto_depth) policy.observe(eff_drafts, emitted_now,
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-round_start).count(), used_pld, acc_drafts, draft_ms, verify_ms, rb_ms);
             mtp.record_speculative_step(eff_drafts, acc_drafts, emitted_now, full_acc, !full_acc, used_pld);
         }
         const double gen_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gen_t0).count();
@@ -2876,10 +3164,12 @@ int main(int argc, char** argv) {
     if (run_fast_prefill) {
         std::fprintf(stderr,
                      "[prefill] tokens=%u ms=%.2f tok/s=%.2f max_submit_ms=%.2f restore_ms=%.2f "
-                     "borrowed_slots=%u dedicated_sdma=%d (dense=%.1f gdn=%.1f qsa=%.1f moe_gpu=%.1f moe_h2d=%.1f engram=%.1f)\n",
+                     "borrowed_slots=%u prefetch_ring_mib=%.1f submits=%u dedicated_sdma=%d engram_wait_ms=%.2f "
+                     "(dense=%.1f gdn=%.1f qsa=%.1f moe_gpu=%.1f moe_h2d=%.1f engram=%.1f)\n",
                      pstats.tokens_prefilled, pstats.total_ms, pstats.prefill_tok_s,
                      pstats.max_submit_ms, pstats.restore_ms, pstats.borrowed_vram_slots,
-                     pstats.dedicated_sdma ? 1 : 0,
+                     pstats.prefetch_ring_mib, pstats.total_submits, pstats.dedicated_sdma ? 1 : 0,
+                     pstats.engram_wait_ms,
                      pstats.dense_ms, pstats.gdn_ms, pstats.qsa_ms,
                      pstats.moe_compute_ms, pstats.moe_h2d_ms, pstats.engram_ms);
     }
@@ -2889,7 +3179,14 @@ int main(int argc, char** argv) {
         std::printf("%s%u", (i == 0u) ? " " : ",", generated[i]);
     }
     std::printf("\n");
+    std::fflush(stdout);
 
+    scheduler.report_residency();
+    if (opts.auto_depth) (run_exact_stochastic ? stochastic_policy : mtp.policy).report();
+    const auto counters = scheduler.turn_counters();
+    std::fprintf(stderr, "[generation] wait_ms_per_token=%.4f l2_l39_hit=%.2f%%\n",
+        counters.wait / std::max<size_t>(1, generated.size()),
+        100. * counters.hits / std::max<uint64_t>(1, counters.hits + counters.misses));
     const Q4DecodeTelemetry& tel = scheduler.telemetry();
     const MtpStats& ms           = mtp.stats();
     const double committed_tok_s = (ms.gen_wall_ms > 0.0)

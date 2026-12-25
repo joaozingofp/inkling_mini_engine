@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "qwen4/decode_graph_abi.h"
@@ -176,13 +177,83 @@ void print_slice3_isa_table(const DecodeScheduler& sched) {
 }
 
 void print_prefill_stats(const char* tag, const PrefillStats& ps) {
-    std::printf("[%s] tokens=%u B_chunk=%u borrowed_slots=%u submits=%u sdma=%d dedicated_sdma=%d total=%.2f ms (%.2f tok/s) "
-                "max_submit=%.2f ms restore=%.2f ms | dense=%.1f gdn=%.1f qsa=%.1f moe_gpu=%.1f moe_h2d=%.1f engram=%.1f\n",
-                tag, ps.tokens_prefilled, ps.macro_chunk_size, ps.borrowed_vram_slots, ps.total_submits,
-                ps.used_async_sdma ? 1 : 0, ps.dedicated_sdma ? 1 : 0,
-                ps.total_ms, ps.prefill_tok_s, ps.max_submit_ms, ps.restore_ms,
+    std::printf("[%s] tokens=%u B_chunk=%u borrowed_slots=%u prefetch_ring_mib=%.1f submits=%u sdma=%d dedicated_sdma=%d "
+                "total=%.2f ms (%.2f tok/s) max_submit=%.2f ms restore=%.2f ms engram_wait_ms=%.2f | "
+                "dense=%.1f gdn=%.1f qsa=%.1f moe_gpu=%.1f moe_h2d=%.1f engram=%.1f\n",
+                tag, ps.tokens_prefilled, ps.macro_chunk_size, ps.borrowed_vram_slots, ps.prefetch_ring_mib,
+                ps.total_submits, ps.used_async_sdma ? 1 : 0, ps.dedicated_sdma ? 1 : 0,
+                ps.total_ms, ps.prefill_tok_s, ps.max_submit_ms, ps.restore_ms, ps.engram_wait_ms,
                 ps.dense_ms, ps.gdn_ms, ps.qsa_ms, ps.moe_compute_ms, ps.moe_h2d_ms, ps.engram_ms);
     std::fflush(stdout);
+}
+
+// Phase 2A Slice 4B: Verify bit-exact (memcmp == 0) Engram row parity between synchronous full-sequence
+// fetch_chunk and multi-chunk async background thread (local QD=64 io_uring) across chunk boundaries
+// with EOS segment-reset tokens (eos_token_id = 248044) at boundaries!
+bool verify_async_engram_multichunk_parity() {
+    if (!file_readable(kRealEngramPath)) {
+        std::printf("[AsyncEngram] Skipped (engram file not readable)\n");
+        return true;
+    }
+    io::EngramReader reader_sync;
+    io::EngramReader reader_async;
+    std::string err;
+    if (!is_ok(reader_sync.open(kRealEngramPath, io::EngramRowCache::kWaylandSetsLog2, true, &err)) ||
+        !is_ok(reader_async.open(kRealEngramPath, io::EngramRowCache::kWaylandSetsLog2, true, &err))) {
+        std::fprintf(stderr, "[AsyncEngram] FAIL: open failed: %s\n", err.c_str());
+        return false;
+    }
+
+    const uint32_t test_lens[2] = {2307u, 4096u};
+    for (uint32_t seq_len : test_lens) {
+        std::vector<uint32_t> toks = make_prompt(seq_len);
+        // Inject EOS segment-boundary resets near and across the 2048 chunk boundary
+        if (seq_len > 2050u) {
+            toks[2046u] = kEosTokenId;
+            toks[2048u] = kEosTokenId;
+        }
+        std::vector<float> rows_sync(static_cast<size_t>(seq_len) * kHiddenDim, 0.0f);
+        std::vector<float> rows_async(static_cast<size_t>(seq_len) * kHiddenDim, 0.0f);
+        const uint32_t init_ctx[2] = {kEosTokenId, kEosTokenId};
+        uint32_t sync_next_ctx[2]{};
+        {
+            io::UringPool sync_pool{};
+            if (!is_ok(reader_sync.fetch_chunk(sync_pool, toks.data(), seq_len, init_ctx,
+                                               rows_sync.data(), sync_next_ctx, nullptr, &err))) {
+                std::fprintf(stderr, "[AsyncEngram] FAIL: sync fetch_chunk(%u) failed: %s\n", seq_len, err.c_str());
+                return false;
+            }
+        }
+        uint32_t cur_ctx[2] = {init_ctx[0], init_ctx[1]};
+        constexpr uint32_t kChunk = 2048u;
+        for (uint32_t c0 = 0u; c0 < seq_len; c0 += kChunk) {
+            const uint32_t cn = std::min(kChunk, seq_len - c0);
+            uint32_t next_ctx[2]{};
+            Q4Status bg_st = Q4Status::OK;
+            std::string bg_err;
+            std::thread t([&]() {
+                io::UringPool bg_pool{};
+                bg_st = reader_async.fetch_chunk(bg_pool, toks.data() + c0, cn, cur_ctx,
+                                                 rows_async.data() + static_cast<size_t>(c0) * kHiddenDim,
+                                                 next_ctx, nullptr, &bg_err);
+            });
+            t.join();
+            if (!is_ok(bg_st)) {
+                std::fprintf(stderr, "[AsyncEngram] FAIL: async fetch_chunk(%u @ %u) failed: %s\n",
+                             seq_len, c0, bg_err.c_str());
+                return false;
+            }
+            cur_ctx[0] = next_ctx[0];
+            cur_ctx[1] = next_ctx[1];
+        }
+        const bool rows_eq = (std::memcmp(rows_sync.data(), rows_async.data(),
+                                          rows_sync.size() * sizeof(float)) == 0);
+        const bool ctx_eq  = (cur_ctx[0] == sync_next_ctx[0] && cur_ctx[1] == sync_next_ctx[1]);
+        std::printf("[AsyncEngram Parity seq_len=%u] memcmp=%s ctx=%s\n",
+                    seq_len, rows_eq ? "0 (PASS)" : "DIFF (FAIL)", ctx_eq ? "MATCH" : "DIFF");
+        if (!rows_eq || !ctx_eq) return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -213,6 +284,11 @@ int main(int argc, char** argv) {
     if (use_wl_fallback) {
         std::printf("[MEM-GUARD] MemAvailable=%.2f GiB < 12.20 GiB -> using WAYLAND_32K (~5.8 GiB RSS) for Phase 1 & 2 (run on Headless TTY for full HL32k/HL264k).\n",
                     mem_avail_gib);
+    }
+
+    if (!verify_async_engram_multichunk_parity()) {
+        std::fprintf(stderr, "FAIL: Async multi-chunk Engram parity check failed!\n");
+        return 1;
     }
 
     // ========================================================================

@@ -65,7 +65,7 @@ public:
                                VkDeviceMemory* out_mem,
                                VkDeviceAddress* out_bda,
                                void** out_mapped = nullptr,
-                               std::string* err = nullptr) const;
+                               std::string* err = nullptr, bool share_transfer = false) const;
 
     // Helper: submits a one-shot buffer copy command and waits for fence completion.
     Q4Status copy_buffer_sync(VkBuffer src,

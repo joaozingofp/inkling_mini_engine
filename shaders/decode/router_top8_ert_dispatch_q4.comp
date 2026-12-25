@@ -351,7 +351,7 @@ void main() {
         // Indirect dispatch commands: cmds[0] = gate_up_swiglu, cmds[1] = down_proj
         uint ind_disp = ((pc.flags & ROUTER_DISP_FLAG_SHARED_Q8_SEPARATE) != 0u) ? num_vram : total_disp;
         ind.cmds[0] = Q4IndirectDispatchCmd(512u, ind_disp, 1u, 0u);
-        ind.cmds[1] = Q4IndirectDispatchCmd(128u, ind_disp, 1u, 0u);
+        ind.cmds[1] = Q4IndirectDispatchCmd(512u, ind_disp, 1u, 0u);
 
         // Update layer telemetry log & ring GPU -> CPU doorbell if any CPU misses
         if (SPEC_IS_MTP == 0u && pc.rebar_bda != 0ul) {

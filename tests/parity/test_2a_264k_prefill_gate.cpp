@@ -140,12 +140,13 @@ bool run_case(Q4RuntimeProfile prof,
     const uint64_t swap_kib = DecodeScheduler::query_process_vm_swap_kib();
     const auto& tel0        = sched.telemetry();
     std::printf("[%s] tokens=%u total=%.2f ms (%.2f tok/s) | dense=%.1f gdn=%.1f qsa=%.1f moe_gpu=%.1f "
-                "moe_h2d=%.1f engram=%.1f restore=%.1f | max_submit=%.2f ms submits=%u dedicated_sdma=%d "
-                "swap=%llu KiB hq2=%llu dyn_alloc=%llu\n",
+                "moe_h2d=%.1f engram=%.1f engram_wait_ms=%.2f restore=%.1f | max_submit=%.2f ms submits=%u "
+                "borrowed_slots=%u prefetch_ring_mib=%.1f dedicated_sdma=%d swap=%llu KiB hq2=%llu dyn_alloc=%llu\n",
                 label, ps.tokens_prefilled, ps.total_ms, ps.prefill_tok_s,
                 ps.dense_ms, ps.gdn_ms, ps.qsa_ms, ps.moe_compute_ms,
-                ps.moe_h2d_ms, ps.engram_ms, ps.restore_ms,
-                ps.max_submit_ms, ps.total_submits, ps.dedicated_sdma ? 1 : 0,
+                ps.moe_h2d_ms, ps.engram_ms, ps.engram_wait_ms, ps.restore_ms,
+                ps.max_submit_ms, ps.total_submits, ps.borrowed_vram_slots,
+                ps.prefetch_ring_mib, ps.dedicated_sdma ? 1 : 0,
                 static_cast<unsigned long long>(swap_kib),
                 static_cast<unsigned long long>(tel0.hq2_promo_violations),
                 static_cast<unsigned long long>(tel0.dynamic_vk_allocs));
@@ -302,8 +303,9 @@ bool run_case(Q4RuntimeProfile prof,
 } // namespace
 
 int main(int argc, char** argv) {
-    bool full_264k   = false;
-    bool strict_tdr  = is_headless_tty_env();
+    bool full_264k    = false;
+    bool quick_32k_m2 = false;
+    bool strict_tdr   = is_headless_tty_env();
     std::string kvc_dir = "/home/marcos/Downloads/qwen4_store";
     // Leave 128 tokens of headroom below the 32k context cap for the
     // post-prefill .kvc gen_8tok + 16 x M=2 steady-state decode + MTP draft.
@@ -312,6 +314,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--full-264k") == 0) {
             full_264k = true;
+        } else if (std::strcmp(argv[i], "--quick-32k-m2") == 0) {
+            quick_32k_m2 = true;
         } else if (std::strcmp(argv[i], "--strict-tdr") == 0) {
             strict_tdr = true;
         } else if (std::strcmp(argv[i], "--lengths") == 0 && i + 1 < argc) {
@@ -331,6 +335,87 @@ int main(int argc, char** argv) {
     std::printf("Env: %s | MemAvailable=%.2f GiB | full_264k=%d | kvc_dir=%s\n",
                 is_headless_tty_env() ? "HEADLESS_TTY" : "DESKTOP_COMPOSITOR",
                 mem_avail_gib, full_264k ? 1 : 0, kvc_dir.c_str());
+
+    if (quick_32k_m2) {
+        std::printf("\n--- Quick 32k M=1 -> MTP Draft -> M=2 Verify Diagnostic (HL264k Elastic VRAM, desktop RAM-safe) ---\n");
+        std::fflush(stdout);
+        DecodeScheduler sched;
+        std::string err;
+        auto ip = make_init_params(Q4RuntimeProfile::HEADLESS_264K, 1u);
+        ip.force_uniform_4p5_cpu = true;
+        ip.ram_4p5_budget = 0u; // < 1 GiB RAM -> desktop safe!
+        Q4Status st = sched.init(ip, &err);
+        if (!is_ok(st)) {
+            std::fprintf(stderr, "[quick-32k-m2] init failed (%s): %s\n", q4_status_name(st), err.c_str());
+            return 1;
+        }
+        // Jump to exact seq_len = 32,768 boundary (same as post-prefill HL264k_32k!)
+        st = sched.ensure_kv_capacity(32768u, &err);
+        if (!is_ok(st)) {
+            std::fprintf(stderr, "[quick-32k-m2] ensure_kv_capacity(32768) FAILED: %s\n", err.c_str());
+            sched.shutdown();
+            return 1;
+        }
+        sched.set_seq_len(32768u);
+
+        uint32_t cur = 1024u;
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            DecodeStepOutput so{};
+            st = sched.step_decode(&cur, 1u, &so, true, &err);
+            if (!is_ok(st)) {
+                std::fprintf(stderr, "[quick-32k-m2] M=1 step %u (pos=%u) FAILED: %s\n",
+                             k, sched.seq_len(), err.c_str());
+                sched.shutdown();
+                return 1;
+            }
+            cur = so.lm_out[0].argmax_id;
+        }
+        std::printf("[quick-32k-m2] 8x M=1 (32768..32775) OK -> seq_len=%u elastic_slots=%u\n",
+                    sched.seq_len(), sched.telemetry().elastic_vram_slots);
+        std::fflush(stdout);
+
+        MtpOrchestrator mtp;
+        mtp.init(&sched, 1u, true, 0.0f, 64u, 0x20261217ULL);
+        for (uint32_t step = 0u; step < 4u; ++step) {
+            MtpStepResult mr{};
+            st = mtp.step(cur, &mr, &err);
+            if (!is_ok(st)) {
+                std::fprintf(stderr, "[quick-32k-m2] M=2 step %u (pos=%u) FAILED: %s\n",
+                             step, sched.seq_len(), err.c_str());
+                sched.shutdown();
+                return 1;
+            }
+            for (uint32_t t : mr.emitted_tokens) cur = t;
+            std::printf("[quick-32k-m2] M=2 step %u OK -> seq_len=%u (emitted=%zu)\n",
+                        step, sched.seq_len(), mr.emitted_tokens.size());
+            std::fflush(stdout);
+        }
+
+        // Also test exact 264,064 boundary
+        st = sched.ensure_kv_capacity(kQsaMaxSeqLen - 128u, &err);
+        if (!is_ok(st)) {
+            std::fprintf(stderr, "[quick-32k-m2] ensure_kv_capacity(264064) FAILED: %s\n", err.c_str());
+            sched.shutdown();
+            return 1;
+        }
+        sched.set_seq_len(kQsaMaxSeqLen - 128u);
+        for (uint32_t step = 0u; step < 2u; ++step) {
+            MtpStepResult mr{};
+            st = mtp.step(cur, &mr, &err);
+            if (!is_ok(st)) {
+                std::fprintf(stderr, "[quick-32k-m2] 264k M=2 step %u (pos=%u) FAILED: %s\n",
+                             step, sched.seq_len(), err.c_str());
+                sched.shutdown();
+                return 1;
+            }
+            for (uint32_t t : mr.emitted_tokens) cur = t;
+            std::printf("[quick-32k-m2] 264k M=2 step %u OK -> seq_len=%u\n", step, sched.seq_len());
+            std::fflush(stdout);
+        }
+        sched.shutdown();
+        std::printf("[quick-32k-m2] ALL PASS\n");
+        return 0;
+    }
 
     if (full_264k) {
         // 264,064 = 4,126 KV pages + all 129 indexer pages, leaving 128 tokens of headroom

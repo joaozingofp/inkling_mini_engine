@@ -43,7 +43,7 @@ public:
 
     // Looks up the most recent prior occurrence of the 4-gram (fallback 3-gram)
     // ending with `anchor_token` right after `history[0..len)`.
-    // Proposes up to `max_draft` (clamped to 1..2; 2 tokens only on 4-gram match)
+    // Proposes up to `max_draft` (up to 3 tokens on a 4-gram match)
     // continuation tokens.
     PromptLookupResult lookup(const uint32_t* history,
                               size_t len,

@@ -1,4 +1,7 @@
 #pragma once
+#include <atomic>
+#include <span>
+#include <future>
 
 #include <vulkan/vulkan.h>
 
@@ -47,6 +50,7 @@ namespace qwen4::runtime {
 // ============================================================================
 
 struct DecodeSchedulerInitParams {
+    std::string    committed_trace_path;
     std::string    q4k_path;
     std::string    engram_path;          // Optional if engram_enabled == false
     std::string    shader_dir;           // Empty => QWEN4_SHADER_DIR
@@ -58,6 +62,7 @@ struct DecodeSchedulerInitParams {
     uint32_t       max_vram_slots_override = 0u;   // 0 = auto from VRAM arena budget
     // Milestone 1F boot-time mirror of Option C-HQ3 ERT & TinyLFU policy
     std::string    ert_manifest_path;
+    bool           stall_weighted_lfu = true;
     uint32_t       ram_4p5_budget                     = 2000u;
     bool           unpin_cold_exit_boundary_to_ram4p5 = true;
     bool           enable_headless_lfu_promo          = false;
@@ -106,10 +111,24 @@ struct KernelProfileResult {
     std::array<uint32_t, static_cast<size_t>(Q4KernelBucket::COUNT)> bucket_count{};
 };
 
+struct TurnBoundaryPromoStats {
+    uint32_t nvme_promoted = 0u;
+    uint32_t ram_promoted  = 0u;
+    double   elapsed_ms    = 0.0;
+};
+
 class DecodeScheduler {
 public:
     DecodeScheduler() noexcept = default;
     ~DecodeScheduler();
+    bool device_lost() const noexcept { return device_lost_.load(); }
+    struct TurnCounters {
+        uint64_t hits{}, misses{};
+        double gpu{}, wait{}, draft{}, round{};
+    };
+    TurnCounters turn_counters() const noexcept {
+        return {l2_l39_vram_hits_, l2_l39_cpu_misses_, gpu_sum_, wait_sum_, draft_sum_, round_sum_};
+    }
 
     DecodeScheduler(const DecodeScheduler&) = delete;
     DecodeScheduler& operator=(const DecodeScheduler&) = delete;
@@ -169,7 +188,10 @@ public:
                          DecodeStepOutput* out,
                          bool auto_commit_state = true,
                          std::string* err = nullptr,
-                         bool copy_logits_to_host = false);
+                         bool copy_logits_to_host = false,
+                         bool feeding_prompt = false, bool exact_top64 = false);
+    void report_residency() const;
+    void flush_committed_trace();
 
     // Phase 2A Slice 3: 40-layer chunked prefill (B_chunk <= 2,048, B_sub = 256, transient VRAM tail
     // borrow/restore, double-buffered cold MoE streaming). For `count <= 16`, bypasses borrow/restore
@@ -182,6 +204,14 @@ public:
     const PrefillOrchestrator& prefill_orchestrator() const noexcept { return prefill_orch_; }
 
     // Opt-in single-step non-static CB kernel-family GPU profiler (zero overhead when unused).
+    struct LayerCost {
+        unsigned native_assignments{}, unique{}, assignments{}, fmt45{}, masks[4]{};
+        double service_us{}, wait_us{}, kernels_us{};
+    };
+    using LayerCosts = std::array<LayerCost, 40>;
+    bool diag_first = false;
+    bool profile_i8_m4 = false;
+    LayerCosts* layer_costs = nullptr;
     Q4Status profile_decode_step(const uint32_t* token_ids,
                                  uint32_t active_m,
                                  KernelProfileResult* out,
@@ -193,6 +223,19 @@ public:
     Q4Status save_ert_state(const std::string& path, std::string* err = nullptr) const;
     Q4Status load_ert_state(const std::string& path, uint32_t* out_warmed = nullptr, std::string* err = nullptr);
 
+    // Quiescent turn-boundary slab_4p5 NVMe + ram_4p5 promotion into elastic VRAM (0 B extra DDR4).
+    // Must ONLY be called when GPU/CPU/Engram are completely idle between turns.
+    Q4Status run_turn_boundary_slab4p5_promo(uint32_t max_promos,
+                                             TurnBoundaryPromoStats* out = nullptr,
+                                             std::string* err = nullptr);
+
+    // Shadow-format invariant: ram_slot < num_slots_4p5 -> NVFP4_4_5BPW (0), else Q3_SYM_E4M3 (1).
+    uint8_t ram_shadow_format(uint32_t ram_slot) const noexcept {
+        return (ram_slot < uring_pool_.num_slots_4p5())
+            ? static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW)
+            : static_cast<uint8_t>(Q4ExpertFormatId::Q3_SYM_E4M3);
+    }
+
     // Executes one 1-layer QSA MTP draft step (layer 40) from `draft_token_id` + hidden state.
     // `draft_step_idx == 0` reads `anchor_slot` (a-1) from main X_40/h_final; `draft_step_idx >= 1`
     // chains from the previous MTP draft hidden state.
@@ -202,7 +245,7 @@ public:
                                 std::string* err = nullptr,
                                 uint32_t draft_step_idx = 0u,
                                 uint32_t anchor_slot = 0u,
-                                bool copy_logits_to_host = false);
+                                bool copy_logits_to_host = false, bool exact_top64 = false);
 
     // Live sysfs GPU DPM clock/power-level query (pp_dpm_sclk, pp_dpm_mclk, power_dpm_force_performance_level).
     static GpuDpmStatus query_gpu_dpm_status(const std::string& drm_card_path = "/sys/class/drm/card1/device");
@@ -216,6 +259,7 @@ public:
                               std::string* err = nullptr);
 
     // Reads back full [M, vocab_size] FP32 logits from the most recent step_decode().
+    Q4Status read_m1_head_input(std::span<float> out, std::string* err) const;
     Q4Status read_last_logits(uint32_t m_idx, std::vector<float>* out_logits, std::string* err = nullptr) const;
 
     // Zero-fence pointer into persistent HOST_CACHED MemType[5] staging buffer when the most
@@ -278,6 +322,7 @@ public:
                                  uint32_t verified_m = 0u) noexcept;
 
 private:
+    friend struct ElasticResetTest;
     struct VramBuf {
         VkBuffer        buf   = VK_NULL_HANDLE;
         VkDeviceMemory  mem   = VK_NULL_HANDLE;
@@ -327,10 +372,17 @@ private:
     bool                initialized_           = false;
     bool                force_uniform_4p5_cpu_ = false;
     bool                cpu_moe_int8_act_      = false;
+    bool                session_lfu_warmed_ = false;
     bool                enable_prefill_warmup_ = true;
     bool                mtp_used_since_reset_  = false;
     Q4DecodeConfig      cfg_{};
     Q4DecodeTelemetry   telemetry_{};
+    double gpu_sum_{}, wait_sum_{}, draft_sum_{}, round_sum_{};
+    std::atomic<bool> device_lost_{false};
+    VkResult checked(VkResult result) noexcept {
+        if (result == VK_ERROR_DEVICE_LOST) device_lost_.store(true);
+        return result;
+    }
     uint64_t            l2_l39_vram_hits_      = 0ULL;
     uint64_t            l2_l39_cpu_misses_     = 0ULL;
     uint64_t            mtp_rounds_timed_      = 0ULL;
@@ -351,6 +403,10 @@ private:
     io::EngramReader        engram_{};
     io::UringPool           uring_pool_{};
     PromoPrefetchController promo_{};
+    bool collect_pressure_ = false;
+
+    Q4Status record_tail_placement(uint32_t cap, VkBuffer temp, VkDeviceSize offset);
+
 
     // Host FP16 token embedding table (970 MiB, 4 KiB-aligned)
     uint16_t* embed_table_       = nullptr;
@@ -388,6 +444,7 @@ private:
         uint32_t vram_slot     = kErtInvalidVramSlot;
         uint32_t ram_slot      = kErtInvalidRamSlot;
         void*    ram_ptr       = nullptr;
+        uint8_t  ram_format_id = static_cast<uint8_t>(Q4ExpertFormatId::NVFP4_4_5BPW);
         bool     is_bnd        = false;
         bool     active        = false;
     };
@@ -425,6 +482,7 @@ private:
         VkCommandBuffer cb                  = VK_NULL_HANDLE;
         uint32_t        dispatches          = 0u;
         bool            recorded            = false;
+        bool            exact_top64         = false;
         bool            copy_logits_to_host = false;
     };
     StaticCbSlot    cb_headless_m1_[kStaticCbPingPongCount]{};
@@ -466,6 +524,15 @@ private:
     uint64_t                      lfu_observe_calls_    = 0ULL;
 
     // Optional .q4rtr trace buffers
+    void queue_trace_shard() noexcept;
+    void finish_trace_write() noexcept;
+    Q4Status write_trace(const std::string& path, const std::vector<Q4rtrLayerRecord>& records,
+                         const std::vector<Q4rtrTokenMeta>& tokens, bool exclusive, std::string* err) const;
+    std::future<bool> trace_write_;
+    std::vector<Q4rtrLayerRecord> pending_records_;
+    std::vector<Q4rtrTokenMeta> pending_tokens_;
+    std::string committed_trace_path_;
+    uint64_t trace_part_ = 0;
     std::vector<Q4rtrLayerRecord> trace_records_;
     std::vector<Q4rtrTokenMeta>   trace_token_meta_;
 

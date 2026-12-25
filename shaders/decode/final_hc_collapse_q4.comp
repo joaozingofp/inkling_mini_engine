@@ -237,7 +237,7 @@ void main() {
                 [[unroll]] for (uint k = 0u; k < 2u; ++k) {
                     uint d4 = tid + k * 256u;
                     vec4 nw = nw_v4.data[s * 512u + d4];
-                    hn_v4.data[base4 + d4] = vec4(
+                    hn_v4.data[base4 + d4 + m * ((pc.flags & (1u << 30)) != 0u ? 16u : 0u)] = vec4(
                         qwen4_rmsnorm_weight_plus_one(xv[k].x, inv_rms, nw.x),
                         qwen4_rmsnorm_weight_plus_one(xv[k].y, inv_rms, nw.y),
                         qwen4_rmsnorm_weight_plus_one(xv[k].z, inv_rms, nw.z),

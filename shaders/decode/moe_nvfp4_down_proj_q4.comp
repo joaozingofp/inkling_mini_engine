@@ -12,8 +12,7 @@
 #include "nvfp4_unpack.glslh"
 
 // Decode Slice 9 Part B: moe_nvfp4_down_proj_q4.comp
-// - WG=(32,1,1), Indirect grid=(128, total_dispatched, 1) (16 rows/WG = 2,048 hidden dims).
-//   Swept 4/8/16 rows/WG on 40-layer {2,4,6,8}-expert cold bench: 16 rows/WG wins (reuses xv 16x!).
+// One Wave32 handles four rows. The indirect dispatch covers 512 groups.
 // - Zero FP16 pre-scale on unnormalized SwiGLU intermediates (0 NaN even for |swiglu_in| > 4000!).
 // - 0-ULP identical across M=1..4 & all 15 active_mask subsets; 0 B LDS, <= 64 VGPR, 16 waves/SIMD32, 0 spills.
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -131,8 +130,11 @@ float reduce16(float v) {
     return v;
 }
 
+const uint ROWS_PER_WG = 4u;
+
 void main() {
-    uint row0     = gl_WorkGroupID.x * 16u; // 0..2032 (16 rows/WG, grid.x = 128)
+    uint row0     = gl_WorkGroupID.x * ROWS_PER_WG;
+    if (row0 >= QWEN4_HIDDEN_DIM) return;
     uint slot_idx = gl_WorkGroupID.y;       // 0..total_dispatched-1
     uint lane     = gl_LocalInvocationID.x;
     uint sub_id   = lane >> 4;              // 0..1 (2 rows in parallel!)
@@ -158,7 +160,7 @@ void main() {
 
     for (uint m = 0u; m < m_lim; ++m) {
         if ((active_mask & (1u << m)) == 0u) {
-            if (lane < 16u) {
+            if (lane < ROWS_PER_WG) {
                 dp_wo.data[(slot_idx * m_lim + m) * QWEN4_HIDDEN_DIM + row0 + lane] = 0.0;
             }
         }
@@ -171,7 +173,7 @@ void main() {
         float scale_w = ts_down * slot.weight[0];
         uint out_base = slot_idx * QWEN4_HIDDEN_DIM + row0;
 
-        [[unroll]] for (uint r = 0u; r < 16u; r += 4u) {
+        [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r += 4u) {
             uint rowA = row0 + r + sub_id;
             uint rowB = row0 + r + 2u + sub_id;
             uvec4 pA = dn.data[rowA * 16u + sub_lane];
@@ -193,7 +195,7 @@ void main() {
             load_h32(slot_idx, m0, 2u, sub_lane, in_is_f32, xv0);
             float sw0 = ts_down * slot.weight[m0];
             uint out_base0 = (slot_idx * 2u + m0) * QWEN4_HIDDEN_DIM + row0;
-            [[unroll]] for (uint r = 0u; r < 16u; r += 4u) {
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r += 4u) {
                 uint rowA = row0 + r + sub_id;
                 uint rowB = row0 + r + 2u + sub_id;
                 uvec4 pA = dn.data[rowA * 16u + sub_lane];
@@ -217,7 +219,7 @@ void main() {
             uint out_base0 = (slot_idx * 2u + 0u) * QWEN4_HIDDEN_DIM + row0;
             uint out_base1 = (slot_idx * 2u + 1u) * QWEN4_HIDDEN_DIM + row0;
 
-            [[unroll]] for (uint r = 0u; r < 16u; r += 2u) {
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r += 2u) {
                 uint row = row0 + r + sub_id;
                 uvec4 p  = dn.data[row * 16u + sub_lane];
                 uint  s  = uint(ds.data[row * 16u + sub_lane]);
@@ -239,7 +241,7 @@ void main() {
             load_h32(slot_idx, m0, 3u, sub_lane, in_is_f32, xv0);
             float sw0 = ts_down * slot.weight[m0];
             uint out_base0 = (slot_idx * 3u + m0) * QWEN4_HIDDEN_DIM + row0;
-            [[unroll]] for (uint r = 0u; r < 16u; r += 4u) {
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r += 4u) {
                 uint rowA = row0 + r + sub_id;
                 uint rowB = row0 + r + 2u + sub_id;
                 uvec4 pA = dn.data[rowA * 16u + sub_lane];
@@ -264,7 +266,7 @@ void main() {
             float sw1 = ts_down * slot.weight[m1];
             uint out_base0 = (slot_idx * 3u + m0) * QWEN4_HIDDEN_DIM + row0;
             uint out_base1 = (slot_idx * 3u + m1) * QWEN4_HIDDEN_DIM + row0;
-            [[unroll]] for (uint r = 0u; r < 16u; r += 2u) {
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r += 2u) {
                 uint row = row0 + r + sub_id;
                 uvec4 p  = dn.data[row * 16u + sub_lane];
                 uint  s  = uint(ds.data[row * 16u + sub_lane]);
@@ -278,7 +280,7 @@ void main() {
             }
         } else {
             Uvec2RO dn2 = Uvec2RO(slot_bda + SLOT_OFF_DOWN_NIB);
-            for (uint pass = 0u; pass < 4u; ++pass) {
+            for (uint pass = 0u; pass < ROWS_PER_WG / 4u; ++pass) {
                 uint rowA = row0 + pass * 4u + sub_id;
                 uint rowB = row0 + pass * 4u + 2u + sub_id;
                 vec3 accA = vec3(0.0);
@@ -324,7 +326,7 @@ void main() {
             load_h32(slot_idx, m0, 4u, sub_lane, in_is_f32, xv0);
             float sw0 = ts_down * slot.weight[m0];
             uint out_base0 = (slot_idx * 4u + m0) * QWEN4_HIDDEN_DIM + row0;
-            [[unroll]] for (uint r = 0u; r < 16u; r += 4u) {
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r += 4u) {
                 uint rowA = row0 + r + sub_id;
                 uint rowB = row0 + r + 2u + sub_id;
                 uvec4 pA = dn.data[rowA * 16u + sub_lane];
@@ -349,7 +351,7 @@ void main() {
             float sw1 = ts_down * slot.weight[m1];
             uint out_base0 = (slot_idx * 4u + m0) * QWEN4_HIDDEN_DIM + row0;
             uint out_base1 = (slot_idx * 4u + m1) * QWEN4_HIDDEN_DIM + row0;
-            [[unroll]] for (uint r = 0u; r < 16u; r += 2u) {
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r += 2u) {
                 uint row = row0 + r + sub_id;
                 uvec4 p  = dn.data[row * 16u + sub_lane];
                 uint  s  = uint(ds.data[row * 16u + sub_lane]);
@@ -367,7 +369,7 @@ void main() {
             uint m1  = findLSB(rem);
             uint m2  = findMSB(rem);
             Uvec2RO dn2 = Uvec2RO(slot_bda + SLOT_OFF_DOWN_NIB);
-            for (uint pass = 0u; pass < 4u; ++pass) {
+            for (uint pass = 0u; pass < ROWS_PER_WG / 4u; ++pass) {
                 uint rowA = row0 + pass * 4u + sub_id;
                 uint rowB = row0 + pass * 4u + 2u + sub_id;
                 vec3 accA = vec3(0.0);
@@ -403,18 +405,38 @@ void main() {
                 }
             }
         } else {
-            // Single-pass 16B coalesced weight loads, rolled token loop -> <= 64 VGPR (16 waves/SIMD32), 0-ULP!
-            [[dont_unroll]] for (uint r = 0u; r < 16u; r += 2u) {
-                uint row = row0 + r + sub_id;
-                uvec4 p  = dn.data[row * 16u + sub_lane];
-                uint  s  = uint(ds.data[row * 16u + sub_lane]);
-                [[dont_unroll]] for (uint m = 0u; m < 4u; ++m) {
-                    f16vec2 xv[16];
-                    load_h32(slot_idx, m, 4u, sub_lane, in_is_f32, xv);
-                    float dm = reduce16(dot32_pk_f16_norm(p, s, xv));
-                    if (sub_lane == 0u) {
-                        dp_wo.data[(slot_idx * 4u + m) * QWEN4_HIDDEN_DIM + row] = dm * (ts_down * slot.weight[m]);
+            // Prefetch both row pairs, sharing each decoded E2M1 pair
+            // across all four tokens in the same order as dot32_pk_f16_norm.
+            uint rowA = row0 + sub_id;
+            uint rowB = rowA + 2u;
+            uvec4 pa = dn.data[rowA * 16u + sub_lane];
+            uvec4 pb = dn.data[rowB * 16u + sub_lane];
+            uint sa = uint(ds.data[rowA * 16u + sub_lane]);
+            uint sb = uint(ds.data[rowB * 16u + sub_lane]);
+            vec4 a = vec4(0.0), b = vec4(0.0);
+            [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                uvec2 wa = h == 0u ? pa.xy : pa.zw;
+                uvec2 wb = h == 0u ? pb.xy : pb.zw;
+                float fa = unpack_1_e4m3_scale_x16_f32((sa >> (8u * h)) & 255u);
+                float fb = unpack_1_e4m3_scale_x16_f32((sb >> (8u * h)) & 255u);
+                [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                    f16vec2 xv[8];
+                    load_h16(slot_idx, t, 4u, sub_lane * 32u + h * 16u, in_is_f32, xv);
+                    f16vec2 da = f16vec2(0.0), db = f16vec2(0.0);
+                    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                        da = fma(unpack_2_e2m1_norm_fast(wa[i >> 2] >> ((i & 3u) * 8u)), xv[i], da);
+                        db = fma(unpack_2_e2m1_norm_fast(wb[i >> 2] >> ((i & 3u) * 8u)), xv[i], db);
                     }
+                    a[t] += (float(da.x) + float(da.y)) * fa;
+                    b[t] += (float(db.x) + float(db.y)) * fb;
+                }
+            }
+            [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                float va = reduce16(a[t]), vb = reduce16(b[t]);
+                if (sub_lane == 0u) {
+                    uint dst = (slot_idx * 4u + t) * QWEN4_HIDDEN_DIM;
+                    dp_wo.data[dst + rowA] = va * (ts_down * slot.weight[t]);
+                    dp_wo.data[dst + rowB] = vb * (ts_down * slot.weight[t]);
                 }
             }
         }
@@ -425,7 +447,7 @@ void main() {
             load_h32(slot_idx, m, m_lim, sub_lane, in_is_f32, xv);
             float sw = ts_down * slot.weight[m];
             uint out_base = (slot_idx * m_lim + m) * QWEN4_HIDDEN_DIM + row0;
-            [[unroll]] for (uint r = 0u; r < 16u; r += 2u) {
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; r += 2u) {
                 uint row = row0 + r + sub_id;
                 uvec4 p  = dn.data[row * 16u + sub_lane];
                 uint  s  = uint(ds.data[row * 16u + sub_lane]);

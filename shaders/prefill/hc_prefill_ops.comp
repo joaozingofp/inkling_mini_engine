@@ -33,7 +33,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8)  writeonly buffer U
 layout(buffer_reference, std430, buffer_reference_align = 4)  buffer          F32RW   { float data[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer F32RO   { float data[]; };
 
-// Exact mirror of qwen4::PcHcPrefillOps (72 B, push_constants_2a.h)
+// Exact mirror of qwen4::PcHcPrefillOps (80 B, push_constants_2a.h)
 layout(push_constant) uniform PC {
     uint64_t x_addr;
     uint64_t h_norm_addr;
@@ -46,6 +46,7 @@ layout(push_constant) uniform PC {
     float    norm_eps;
     uint     flags;
     uint     pad0;
+    uint64_t inj_out_addr;
 } pc;
 
 shared float s_wave[32]; // 128 B LDS
@@ -102,8 +103,9 @@ void main() {
     uint tok_base4 = t * 2048u; // 8,192 floats = 2,048 vec4s
 
     // 1. Optional ADD_MIXER: X[t, s, d] += inj[t, s] * mixer_out[t, d]
-    //    Fused with NORM_AND_INJ sum-of-squares to avoid re-reading X!
+    //    Fused with NORM_AND_INJ sum-of-squares and kept in registers (xv_reg[8]) to avoid re-reading X!
     float sq_sum = 0.0;
+    vec4 xv_reg[8];
     if (do_add) {
         Vec4RW x_rw = Vec4RW(pc.x_addr);
         float inj_s = F32RO(pc.inj_addr).data[t * 4u + stream_s];
@@ -115,6 +117,7 @@ void main() {
             vec4 mv = load_mixer4(mix_base4 + d4, mix_f16);
             xv = fma(vec4(inj_s), mv, xv);
             x_rw.data[x_s_base4 + d4] = xv;
+            xv_reg[i] = xv;
             if (do_norm) sq_sum += dot(xv, xv);
         }
     } else if (do_norm) {
@@ -123,6 +126,7 @@ void main() {
         [[unroll]] for (uint i = 0u; i < 8u; ++i) {
             uint d4 = i * 64u + local_t;
             vec4 xv = x_ro.data[x_s_base4 + d4];
+            xv_reg[i] = xv;
             sq_sum += dot(xv, xv);
         }
     }
@@ -136,21 +140,20 @@ void main() {
         float inv_rms = qwen4_rmsnorm_inv_rms(s_tot, INV_2048, pc.norm_eps);
         barrier();
 
-        Vec4RO x_ro  = Vec4RO(pc.x_addr);
         Vec4RW hn_rw = Vec4RW(pc.h_norm_addr);
         uint x_s_base4 = tok_base4 + stream_s * 512u;
         uint nw_s_base4 = stream_s * 512u;
 
-        bool compute_inj = (pc.w_inj_or_wup_addr != 0ul) && (pc.inj_addr != 0ul);
+        uint64_t eff_inj_out = (pc.inj_out_addr != 0ul) ? pc.inj_out_addr : pc.inj_addr;
+        bool compute_inj = (pc.w_inj_or_wup_addr != 0ul) && (eff_inj_out != 0ul);
         float dot_inj[4] = float[4](0.0, 0.0, 0.0, 0.0);
         Uvec2RO winj = Uvec2RO(pc.w_inj_or_wup_addr);
 
         [[unroll]] for (uint i = 0u; i < 8u; ++i) {
             uint d4 = i * 64u + local_t;
             uint ch4 = nw_s_base4 + d4;
-            vec4 xv = x_ro.data[x_s_base4 + d4];
             vec4 nw = load_norm_w4(ch4, nw_f16);
-            vec4 hn = qwen4_rmsnorm_weight_plus_one_v4(xv, inv_rms, nw);
+            vec4 hn = qwen4_rmsnorm_weight_plus_one_v4(xv_reg[i], inv_rms, nw);
             hn_rw.data[x_s_base4 + d4] = hn;
             if (compute_inj) {
                 [[unroll]] for (uint k = 0u; k < 4u; ++k) {
@@ -161,7 +164,7 @@ void main() {
         }
 
         if (compute_inj) {
-            F32RW inj_rw = F32RW(pc.inj_addr);
+            F32RW inj_rw = F32RW(eff_inj_out);
             [[unroll]] for (uint k = 0u; k < 4u; ++k) {
                 float sum_k = wg_reduce_sum(dot_inj[k], wave_id, lane);
                 if (tid == 0u) {
